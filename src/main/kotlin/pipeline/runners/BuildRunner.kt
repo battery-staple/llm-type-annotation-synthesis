@@ -306,7 +306,8 @@ class GradleBuildRunner(
         val timeoutSeconds = maxOf(60L, config.agent.timeoutMs / 1000L)
         val backendArgs = (backend as? DockerBackend)?.toolchainArgs.orEmpty()
         val spec = ExecSpec(
-            command = args + extraGradleArgs + backendArgs,
+            // Older Gradle versions reject options they do not know (--no-watch-fs before 6.5).
+            command = GradleCliCompat.filterFor(worktreeDir, args + extraGradleArgs + backendArgs),
             cwd = worktreeDir.absoluteFile,
             environment = env,
             mounts = buildMounts(worktreeDir, args, env, writableDirs),

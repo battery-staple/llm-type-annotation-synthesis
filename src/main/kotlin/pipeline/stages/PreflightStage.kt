@@ -646,8 +646,11 @@ class PreflightStage(
     companion object {
         const val REPORT_FILE = "preflight_report.json"
         const val LOGS_DIR = "preflight_logs"
-        const val MIN_GRADLE_MAJOR = 7
-        const val MIN_GRADLE_MINOR = 0
+        // The oldest Gradle whose API checker.init.gradle compiles against (it
+        // was compiled against the 4.2.1 distribution); the checks P2-P7 decide
+        // whether a particular old build actually integrates.
+        const val MIN_GRADLE_MAJOR = 4
+        const val MIN_GRADLE_MINOR = 2
         const val MAX_SOURCE_LEVEL = 21
         const val SUBTYPING_CHECKER = "org.checkerframework.common.subtyping.SubtypingChecker"
         const val PLANT_MARKER = "// LLTAS_PLANT"
