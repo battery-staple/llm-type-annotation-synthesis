@@ -30,7 +30,11 @@ def compileInfo = { task ->
     if (task == null) return null
     def release = guarded { task.options.release.getOrNull()?.toString() }
     def args = guarded { argsRelease(task.options.compilerArgs) }
-    def toolchain = guarded { task.javaCompiler.getOrNull()?.metadata?.languageVersion?.asInt()?.toString() }
+    // Toolchains exist from Gradle 6.7. Before that there is no toolchain to
+    // report, which is not an error (P1 fails on a toolchain error).
+    def toolchain = (task.hasProperty('javaCompiler')
+        ? guarded { task.javaCompiler.getOrNull()?.metadata?.languageVersion?.asInt()?.toString() }
+        : [value: null, error: null])
     return [
         name               : task.name,
         release            : release.value,
@@ -39,7 +43,9 @@ def compileInfo = { task ->
         target_compat      : guarded { task.targetCompatibility?.toString() }.value,
         toolchain_version  : toolchain.value,
         toolchain_error    : toolchain.error,
-        destination_dir    : guarded { task.destinationDirectory.get().asFile.absolutePath }.value,
+        // destinationDirectory from Gradle 6.1; destinationDir before it (removed in 9).
+        destination_dir    : guarded { task.destinationDirectory.get().asFile.absolutePath }.value ?:
+            guarded { task.destinationDir?.absolutePath }.value,
         source_files       : guarded { task.source.files.findAll { it.name.endsWith('.java') }.size() }.value,
     ]
 }
@@ -70,8 +76,13 @@ gradle.projectsEvaluated { g ->
                 .unique()
         }.value ?: []
         if (report.java_plugin) {
-            def java = project.extensions.findByType(org.gradle.api.plugins.JavaPluginExtension)
-            report.java_source_compat = guarded { java?.sourceCompatibility?.toString() }.value
+            // JavaPluginExtension exists from Gradle 4.10; before it, the level is
+            // the java plugin's convention property. The class is named only in
+            // this expression, so the script still compiles on older Gradle.
+            def java = guarded { project.extensions.findByType(org.gradle.api.plugins.JavaPluginExtension) }.value
+            report.java_source_compat = guarded {
+                (java != null ? java.sourceCompatibility : project.findProperty('sourceCompatibility'))?.toString()
+            }.value
             report.java_toolchain = guarded { java?.toolchain?.languageVersion?.getOrNull()?.asInt()?.toString() }.value
             report.main_src_dirs = guarded {
                 project.sourceSets.main.java.srcDirs.collect { it.absolutePath }
@@ -83,7 +94,9 @@ gradle.projectsEvaluated { g ->
             report.compile_test = compileInfo(project.tasks.findByName('compileTestJava'))
             def test = project.tasks.findByName('test')
             if (test != null) {
-                def launcher = guarded { test.javaLauncher.getOrNull()?.metadata?.languageVersion?.asInt()?.toString() }
+                def launcher = (test.hasProperty('javaLauncher')
+                    ? guarded { test.javaLauncher.getOrNull()?.metadata?.languageVersion?.asInt()?.toString() }
+                    : [value: null, error: null])
                 report.test_toolchain_version = launcher.value
                 report.test_toolchain_error = launcher.error
             }
