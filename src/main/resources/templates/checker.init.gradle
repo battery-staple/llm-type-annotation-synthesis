@@ -235,9 +235,13 @@ class CheckerCompileSanitizer implements org.gradle.api.Action<org.gradle.api.Ta
                     "checker.init.gradle: The Checker Framework cannot run in a javac fork of the JDK 8 " +
                     "that runs Gradle (it rejects --add-exports); set CF_FORK_JAVA_HOME to a JDK 11 or later")
             }
-            // An external javac. Gradle passes forkOptions.jvmArgs and the heap
-            // size to it as -J launcher options.
+            // An external javac. Gradle turns the heap size into a -J launcher option
+            // but passes forkOptions.jvmArgs to javac unchanged, as compiler options
+            // (Gradle 4.6: "error: option --add-exports not allowed with target 8"),
+            // so each JVM argument gets its own -J here.
             compile.options.forkOptions.executable = new File(forkJavaHome, 'bin/javac').absolutePath
+            compile.options.forkOptions.jvmArgs = new ArrayList<String>(
+                compile.options.forkOptions.jvmArgs.collect { it.startsWith('-J') ? it : '-J' + it })
         }
         compile.options.forkOptions.memoryMaximumSize = forkMaxHeap
         def errorprone = (compile.options instanceof org.gradle.api.plugins.ExtensionAware

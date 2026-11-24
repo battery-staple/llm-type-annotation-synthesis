@@ -21,6 +21,7 @@ import pipeline.stages.CheckerCategory
 import pipeline.stages.CheckerConfig
 import pipeline.stages.Fqcn
 import pipeline.stages.GuardrailsMode
+import pipeline.stages.PreflightSupport
 import pipeline.stages.TestCoordinate
 import pipeline.ports.ExecSpec
 import pipeline.ports.ExecutionBackend
@@ -309,11 +310,18 @@ class GradleBuildRunner(
         }.onFailure { logger.warn(it) { "Cannot prepare Gradle settings isolation for $worktreeDir" } }
         val timeoutSeconds = maxOf(60L, config.agent.timeoutMs / 1000L)
         val backendArgs = (backend as? DockerBackend)?.toolchainArgs.orEmpty()
+        // Older Gradle versions reject options they do not know (--no-watch-fs before
+        // 6.5) and, before 7.0, run without a daemon (see GradleCliCompat).
+        val gradleVersion = PreflightSupport.wrapperGradleVersion(worktreeDir)
+        val command = GradleCliCompat.filter(args + extraGradleArgs + backendArgs, gradleVersion)
+        val buildEnv = GradleCliCompat.environment(
+            gradleVersion, command, env,
+            inheritedGradleOpts = if (backend is DockerBackend) null else System.getenv("GRADLE_OPTS")
+        )
         val spec = ExecSpec(
-            // Older Gradle versions reject options they do not know (--no-watch-fs before 6.5).
-            command = GradleCliCompat.filterFor(worktreeDir, args + extraGradleArgs + backendArgs),
+            command = command,
             cwd = worktreeDir.absoluteFile,
-            environment = env,
+            environment = buildEnv,
             mounts = buildMounts(worktreeDir, args, env, writableDirs),
         )
         backend.run(spec, timeoutSeconds)
