@@ -239,11 +239,15 @@ class GradleBuildRunner(
      * the host paths in `environment.*` are ignored (plan section 3.2).
      */
     private fun baseEnv(): Map<String, String> = when (val b = backend) {
-        is DockerBackend -> mapOf(
-            "JAVA_HOME" to b.image.jdkHome(build.runtimeJdk),
-            "GRADLE_USER_HOME" to b.image.gradleHome,
-            "HOME" to b.image.home,
-        )
+        is DockerBackend -> buildMap {
+            put("JAVA_HOME", b.image.jdkHome(build.runtimeJdk))
+            put("GRADLE_USER_HOME", b.image.gradleHome)
+            put("HOME", b.image.home)
+            // The checker's javac on a Gradle without toolchains that runs on JDK 8
+            // (checker.init.gradle uses it only then). On the host the variable is
+            // inherited from the pipeline's environment.
+            b.image.jdks[CHECKER_FORK_JDK]?.let { put("CF_FORK_JAVA_HOME", it) }
+        }
         else -> buildMap {
             if (config.environment.javaHome.isNotBlank()) put("JAVA_HOME", config.environment.javaHome)
             if (config.environment.gradleUserHome.isNotBlank()) put("GRADLE_USER_HOME", config.environment.gradleUserHome)
@@ -319,6 +323,9 @@ class GradleBuildRunner(
 /** Environment variables that name harness files a build reads (single paths). */
 private val HARNESS_PATH_VARIABLES = listOf("CHECKERFRAMEWORK_HOME", "CUSTOM_QUAL_JAR_PATH")
 
+/** Image JDK for the checker's external javac (plan section 7.5 pins the checker to JDK 21). */
+private const val CHECKER_FORK_JDK = "21"
+
 /**
  * What a build container sees (plan section 3.2): the worktree, writable; the
  * Git directories its `.git` file points to, read-only, so build scripts that
@@ -340,8 +347,13 @@ internal fun buildMounts(
     // Mount defaults to readOnly=true, but spell it out on every harness file:
     // a future change to that default must not silently make a harness input
     // writable from inside the build container.
-    args.zipWithNext().filter { it.first == "--init-script" }
-        .forEach { add(Mount(File(it.second).absoluteFile, readOnly = true)) }
+    args.zipWithNext().filter { it.first == "--init-script" }.forEach {
+        val script = File(it.second).absoluteFile
+        add(Mount(script, readOnly = true))
+        // checker.init.gradle applies its providers from its own directory.
+        script.resolveSibling(CheckerInitScript.PROVIDERS_FILE_NAME).takeIf { f -> f.isFile }
+            ?.let { f -> add(Mount(f, readOnly = true)) }
+    }
     HARNESS_PATH_VARIABLES.mapNotNull { env[it] }.filter { it.isNotBlank() }
         .forEach { add(Mount(File(it).absoluteFile, readOnly = true)) }
     env["CF_EXTRA_CLASSPATH"]?.split(File.pathSeparator)?.filter { it.isNotBlank() }
