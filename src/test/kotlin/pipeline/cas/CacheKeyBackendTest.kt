@@ -84,7 +84,8 @@ class CacheKeyBackendTest {
      * The local key written out field by field, as it was before Docker mode
      * existed. A field added for every backend changes it and orphans every
      * local bundle; add such a field only in Docker mode, or only when its value
-     * is not the old default. (`stage_code` still changes with any code change.)
+     * is not the old default. (`stage_code` still changes with any code change,
+     * and `checker_init_script` with the init script and its providers file.)
      */
     @Test
     fun `a local key has exactly the fields it had before Docker mode`() {
@@ -99,7 +100,7 @@ class CacheKeyBackendTest {
                 "source_compatibility" to "17",
                 "target_compatibility" to "17",
                 "gradle_wrapper" to "./gradlew",
-            ) + if (usesInitScript) mapOf("checker_init_script" to Hashing.sha256(CheckerInitScript.template())) else emptyMap()
+            ) + if (usesInitScript) mapOf("checker_init_script" to Hashing.sha256(CheckerInitScript.fingerprintSource())) else emptyMap()
             val expected = Hashing.canonicalHash(
                 mapOf(
                     "stage_name" to stage.identifier,

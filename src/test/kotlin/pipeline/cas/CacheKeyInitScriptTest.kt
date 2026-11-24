@@ -4,6 +4,7 @@ import java.io.File
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotEquals
+import kotlin.test.assertTrue
 import pipeline.config.BuildSection
 import pipeline.config.ProjectConfig
 import pipeline.db.CommitTriageUpdate
@@ -60,7 +61,9 @@ class CacheKeyInitScriptTest {
 
     @Test
     fun `the default is the bundled template's hash`() {
-        val bundled = pipeline.util.Hashing.sha256(pipeline.runners.CheckerInitScript.template())
+        // The providers file is part of the checker's behavior, so it is part of the hash.
+        val bundled = pipeline.util.Hashing.sha256(pipeline.runners.CheckerInitScript.fingerprintSource())
+        assertTrue(pipeline.runners.CheckerInitScript.providersTemplate() in pipeline.runners.CheckerInitScript.fingerprintSource())
         val default = CacheKeys.compute(ctx, StageName.APPLICATION, mapOf("input" to "same"), emptyList(), mapOf("config" to "same"), null)
         assertEquals(key(StageName.APPLICATION, bundled), default)
         assertNotEquals(key(StageName.APPLICATION, "other"), default)

@@ -1,0 +1,216 @@
+// Companion of checker.init.gradle, applied by it on Gradle 4.6 and later only.
+//
+// These classes implement org.gradle.process.CommandLineArgumentProvider, which
+// Gradle added in 4.6. Groovy resolves the type of an `implements` clause when
+// it compiles the script, so on an older Gradle the whole file would fail to
+// compile even if no code path used the classes. Keeping them out of
+// checker.init.gradle lets that script compile on any Gradle from 4.2.1 on;
+// this file is only compiled where the interface exists.
+//
+// The classes are handed to checker.init.gradle as factories in the project's
+// extra properties (Gradle objects have no extra properties, and a script
+// applied with `apply from` cannot see the applying script's classes).
+
+// Supplies -Aquals to checkerPass and validates it against the checker category.
+//
+// The check must not run when the task is configured. Plugins may realize every
+// JavaCompile task during configuration, even for builds that only request
+// compileJava or test (the JavaCC plugin's JavaToJavaccDependencyAction streams
+// tasks.withType(JavaCompile) in afterEvaluate). A configure-time throw would
+// then fail builds that never run the checker. Gradle calls asArguments() only
+// when checkerPass executes. The @Input fields still take part in up-to-date
+// checks, so a changed lattice re-runs the checker.
+//
+// The same validation exists in checker.init.gradle (CheckerCompileSanitizer.qualsArguments)
+// for Gradle before 4.6; keep the two in step.
+class CheckerQualsArgumentProvider implements org.gradle.process.CommandLineArgumentProvider {
+    @org.gradle.api.tasks.Input
+    String checkerCategory
+
+    @org.gradle.api.tasks.Input
+    String quals
+
+    @Override
+    Iterable<String> asArguments() {
+        if (checkerCategory == 'custom_qualifier_hierarchy') {
+            // SubtypingChecker refuses to run without -Aquals or -AqualDirs.
+            if (quals.isEmpty()) {
+                throw new GradleException(
+                    "checker.init.gradle: CF_AQUALS is required for custom_qualifier_hierarchy")
+            }
+            return ["-Aquals=${quals}".toString()]
+        }
+        if (!quals.isEmpty()) {
+            throw new GradleException(
+                "checker.init.gradle: CF_AQUALS must be empty for builtin_checker; " +
+                "-Aquals is only passed to custom qualifier hierarchies")
+        }
+        return []
+    }
+}
+
+// The checker's own flags (-processor, -Xmaxerrs, guardrail options). A provider,
+// not options.compilerArgs: projects may assign an immutable list to compilerArgs
+// in withType(JavaCompile) (RoaringBitmap assigns a Kotlin listOf), and a provider
+// survives a later reassignment while still being an @Input of the task.
+class CheckerArgumentsProvider implements org.gradle.process.CommandLineArgumentProvider {
+    @org.gradle.api.tasks.Input
+    List<String> checkerArgs
+
+    @Override
+    Iterable<String> asArguments() {
+        return checkerArgs
+    }
+}
+
+// Facts about the harness jars (checker-qual, the qualifier jar, CF_EXTRA_CLASSPATH).
+// Harness-owned library boundary stubs. CF_ASTUBS is a File.pathSeparator-separated
+// list of paths supplied by the harness; agents never see or edit these files.
+// A provider is required because CheckerCompileSanitizer drops -Astubs from compilerArgs.
+// Before Gradle 4.6 the sanitizer appends the same argument itself (stubsArguments).
+class CheckerStubsArgumentProvider implements org.gradle.process.CommandLineArgumentProvider {
+    @org.gradle.api.tasks.Input
+    String astubs
+
+    /** Trimmed, non-empty paths: the single source of truth for inputs and flags. */
+    @org.gradle.api.tasks.Internal
+    List<String> getStubPaths() {
+        return (astubs ?: '').split(java.io.File.pathSeparator)
+            .collect { it.trim() }
+            .findAll { !it.isEmpty() }
+    }
+
+    // Only the stubs' contents matter: their paths already reach the task as the
+    // @Input astubs string. Gradle 9 rejects an @InputFiles property without a
+    // normalization ("missing a normalization strategy") and fails checkerPass.
+    @org.gradle.api.tasks.InputFiles
+    @org.gradle.api.tasks.PathSensitive(org.gradle.api.tasks.PathSensitivity.NONE)
+    Iterable<File> getStubFiles() {
+        return stubPaths.collect { new File(it) }
+    }
+
+    @Override
+    Iterable<String> asArguments() {
+        def paths = stubPaths
+        // Mirror getStubFiles() exactly: a raw value such as "::" yields no
+        // files, so emitting -Astubs=:: would point javac at a nonsense path.
+        return paths.isEmpty() ? [] : ["-Astubs=${paths.join(java.io.File.pathSeparator)}".toString()]
+    }
+}
+
+class HarnessJars {
+    /** The jar's Automatic-Module-Name, or null. Gradle puts such jars on the module path. */
+    static String automaticModuleName(File jar) {
+        if (!jar.isFile()) return null
+        def zip = new java.util.jar.JarFile(jar)
+        try {
+            return zip.manifest?.mainAttributes?.getValue('Automatic-Module-Name')?.trim() ?: null
+        } finally {
+            zip.close()
+        }
+    }
+
+    /**
+     * An explicit module cannot be made readable with --add-reads alone, and its
+     * exports decide what the project may use, so the harness does not support it.
+     */
+    static void rejectExplicitModule(File jar) {
+        if (!jar.isFile()) return
+        def zip = new java.util.jar.JarFile(jar)
+        try {
+            if (zip.getEntry('module-info.class') != null) {
+                throw new GradleException(
+                    "checker.init.gradle: harness jar ${jar} is an explicit module (contains module-info.class); " +
+                    "harness jars must be plain or automatic-module jars")
+            }
+        } finally {
+            zip.close()
+        }
+    }
+
+    /** The module name declared by a module-info.java, ignoring comments and annotations. */
+    static String declaredModuleName(File moduleInfo) {
+        def text = moduleInfo.getText('UTF-8')
+            .replaceAll(/(?s)\/\*.*?\*\//, ' ')
+            .replaceAll(/\/\/[^\n]*/, ' ')
+        def match = text =~ /(?:^|[\s;}])(?:open\s+)?module\s+([A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*)*)\s*\{/
+        if (!match.find()) {
+            throw new GradleException("checker.init.gradle: cannot read the module name from ${moduleInfo}")
+        }
+        return match.group(1).replaceAll(/\s+/, '')
+    }
+}
+
+// Lets a named module read the harness jars without editing its module-info.java.
+//
+// javac compiles a task whose sources contain module-info.java in module mode,
+// and a named module cannot read classpath jars (the unnamed module). Gradle
+// also finds the descriptor through -sourcepath, so excluding the file from the
+// source set does not avoid module mode. Instead the module is granted read
+// access, much as `requires static` would:
+//   --add-reads <module>=ALL-UNNAMED        harness jars on the classpath
+//   --add-modules <name> and --add-reads    harness jars with an Automatic-Module-Name,
+//                                           which Gradle puts on the module path
+// Evaluated when the task runs, like CheckerQualsArgumentProvider, so plugins that
+// configure every JavaCompile task early cannot trigger it at configuration time.
+// A task whose sources contain no module-info.java gets no arguments.
+class ModuleReadsArgumentProvider implements org.gradle.process.CommandLineArgumentProvider {
+    @org.gradle.api.tasks.Internal
+    org.gradle.api.file.FileCollection sources
+
+    @org.gradle.api.tasks.Internal
+    org.gradle.api.provider.Provider<Boolean> inferModulePath
+
+    @org.gradle.api.tasks.Internal
+    List<File> harnessJars
+
+    @org.gradle.api.tasks.Input
+    String getHarnessJarPaths() {
+        return harnessJars.collect { it.absolutePath }.join(File.pathSeparator)
+    }
+
+    @Override
+    Iterable<String> asArguments() {
+        def descriptors = sources.files.findAll { it.name == 'module-info.java' }
+        if (descriptors.isEmpty()) return []
+        def modules = descriptors.collect { HarnessJars.declaredModuleName(it) }.unique()
+        if (modules.size() != 1) {
+            throw new GradleException(
+                "checker.init.gradle: one compile task declares several modules ${modules}")
+        }
+        def module = modules[0]
+        harnessJars.each { HarnessJars.rejectExplicitModule(it) }
+        // Automatic modules are on the module path only when Gradle infers it.
+        // Parenthesized: Groovy 2.4 (Gradle before 5) ends the statement at a line break before `?`.
+        def named = (inferModulePath.getOrElse(true)
+            ? harnessJars.collect { HarnessJars.automaticModuleName(it) }.findAll { it != null }.unique()
+            : [])
+        def args = []
+        if (!named.isEmpty()) {
+            args += ['--add-modules', named.join(',')]
+        }
+        args += ['--add-reads', "${module}=${(['ALL-UNNAMED'] + named).join(',')}".toString()]
+        // A qualifier on an exported API makes javac warn that the qualifier's
+        // module is not exported ("[exports] class ... in module  is not exported"),
+        // which -Xlint:all -Werror builds turn into a failure. The warning exists
+        // only because of the harness jars, so exactly that category is disabled.
+        args += ['-Xlint:-exports']
+        return args
+    }
+}
+
+// Factories for checker.init.gradle, which reads them in afterEvaluate (after
+// every beforeProject hook has run). `names` lists the classes whose instances
+// CheckerCompileSanitizer keeps on checkerPass.
+gradle.beforeProject { project ->
+    project.extensions.extraProperties.set('lltasCheckerProviders', [
+        quals      : { String category, String quals ->
+            new CheckerQualsArgumentProvider(checkerCategory: category, quals: quals)
+        },
+        checkerArgs: { List<String> args -> new CheckerArgumentsProvider(checkerArgs: args) },
+        stubs      : { String astubs -> new CheckerStubsArgumentProvider(astubs: astubs) },
+        moduleReads: { org.gradle.api.file.FileCollection sources, inferModulePath, List<File> harnessJars ->
+            new ModuleReadsArgumentProvider(sources: sources, inferModulePath: inferModulePath, harnessJars: harnessJars)
+        }
+    ])
+}

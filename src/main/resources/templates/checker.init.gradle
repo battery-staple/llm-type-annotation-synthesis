@@ -5,6 +5,14 @@
 // Every rule below is a condition on the build (a task whose sources contain a
 // module descriptor, a project that configures every JavaCompile task), never
 // a check on a particular repository.
+//
+// Gradle versions. The script must compile on every Gradle from 4.2.1 on. Groovy
+// resolves the types it names in type positions (`implements`, field, variable and
+// parameter types, `new`, `instanceof`, casts) when it compiles the script, even in
+// branches that never run, so only types that exist in 4.2.1 appear in those
+// positions here. Newer APIs are used only in expressions, behind the version
+// flags below; the argument providers, whose interface Gradle added in 4.6, live in
+// checker-providers.gradle, which is applied only on 4.6 and later.
 def required = { Project project, String key ->
     def value = System.getenv(key)
     if (value == null) value = System.getProperty(key)
@@ -22,187 +30,37 @@ def optional = { Project project, String key, String fallback ->
     return (value == null || value.toString().trim().isEmpty()) ? fallback : value.toString()
 }
 
-// Supplies -Aquals to checkerPass and validates it against the checker category.
-//
-// The check must not run when the task is configured. Plugins may realize every
-// JavaCompile task during configuration, even for builds that only request
-// compileJava or test (the JavaCC plugin's JavaToJavaccDependencyAction streams
-// tasks.withType(JavaCompile) in afterEvaluate). A configure-time throw would
-// then fail builds that never run the checker. Gradle calls asArguments() only
-// when checkerPass executes. The @Input fields still take part in up-to-date
-// checks, so a changed lattice re-runs the checker.
-class CheckerQualsArgumentProvider implements org.gradle.process.CommandLineArgumentProvider {
-    @org.gradle.api.tasks.Input
-    String checkerCategory
-
-    @org.gradle.api.tasks.Input
-    String quals
-
-    @Override
-    Iterable<String> asArguments() {
-        if (checkerCategory == 'custom_qualifier_hierarchy') {
-            // SubtypingChecker refuses to run without -Aquals or -AqualDirs.
-            if (quals.isEmpty()) {
-                throw new GradleException(
-                    "checker.init.gradle: CF_AQUALS is required for custom_qualifier_hierarchy")
-            }
-            return ["-Aquals=${quals}".toString()]
-        }
-        if (!quals.isEmpty()) {
-            throw new GradleException(
-                "checker.init.gradle: CF_AQUALS must be empty for builtin_checker; " +
-                "-Aquals is only passed to custom qualifier hierarchies")
-        }
-        return []
-    }
+// Major and minor version of the running Gradle. Gradle.getGradleVersion() is
+// public in every supported version; org.gradle.util.GradleVersion is not public
+// before Gradle 5.
+def parseGradleVersion = { String version ->
+    def match = version =~ /^(\d+)\.(\d+)/
+    return match.find() ? [match.group(1) as int, match.group(2) as int] : [0, 0]
 }
-
-// The checker's own flags (-processor, -Xmaxerrs, guardrail options). A provider,
-// not options.compilerArgs: projects may assign an immutable list to compilerArgs
-// in withType(JavaCompile) (RoaringBitmap assigns a Kotlin listOf), and a provider
-// survives a later reassignment while still being an @Input of the task.
-class CheckerArgumentsProvider implements org.gradle.process.CommandLineArgumentProvider {
-    @org.gradle.api.tasks.Input
-    List<String> checkerArgs
-
-    @Override
-    Iterable<String> asArguments() {
-        return checkerArgs
-    }
+def gradleVersionParts = parseGradleVersion(gradle.gradleVersion)
+def gradleAtLeast = { int major, int minor ->
+    gradleVersionParts[0] > major || (gradleVersionParts[0] == major && gradleVersionParts[1] >= minor)
 }
+// org.gradle.process.CommandLineArgumentProvider and CompileOptions.compilerArgumentProviders.
+def hasArgumentProviders = gradleAtLeast(4, 6)
+// TaskContainer.register, TaskContainer.named, DomainObjectCollection.configureEach.
+def hasLazyTasks = gradleAtLeast(4, 9)
+// The `java` extension (JavaPluginExtension); before it, the java plugin's convention.
+def hasJavaExtension = gradleAtLeast(4, 10)
+// AbstractCompile.destinationDirectory (Gradle 9 removed the older destinationDir).
+def hasDestinationDirectory = gradleAtLeast(6, 1)
+// JavaCompile.modularity (module path inference).
+def hasModularity = gradleAtLeast(6, 4)
+// Java toolchains (JavaCompile.javaCompiler).
+def hasToolchains = gradleAtLeast(6, 7)
 
-// Harness-owned library boundary stubs. CF_ASTUBS is a File.pathSeparator-separated
-// list of paths supplied by the harness; agents never see or edit these files.
-// A provider is required because CheckerCompileSanitizer drops -Astubs from compilerArgs.
-class CheckerStubsArgumentProvider implements org.gradle.process.CommandLineArgumentProvider {
-    @org.gradle.api.tasks.Input
-    String astubs
-
-    /** Trimmed, non-empty paths: the single source of truth for inputs and flags. */
-    @org.gradle.api.tasks.Internal
-    List<String> getStubPaths() {
-        return (astubs ?: '').split(java.io.File.pathSeparator)
-            .collect { it.trim() }
-            .findAll { !it.isEmpty() }
+if (hasArgumentProviders) {
+    def providersScript = new File(buildscript.sourceFile.parentFile, 'checker-providers.gradle')
+    if (!providersScript.isFile()) {
+        throw new GradleException(
+            "checker.init.gradle: missing ${providersScript}; the harness writes it next to this script")
     }
-
-    // Only the stubs' contents matter: their paths already reach the task as the
-    // @Input astubs string. Gradle 9 rejects an @InputFiles property without a
-    // normalization ("missing a normalization strategy") and fails checkerPass.
-    @org.gradle.api.tasks.InputFiles
-    @org.gradle.api.tasks.PathSensitive(org.gradle.api.tasks.PathSensitivity.NONE)
-    Iterable<File> getStubFiles() {
-        return stubPaths.collect { new File(it) }
-    }
-
-    @Override
-    Iterable<String> asArguments() {
-        def paths = stubPaths
-        // Mirror getStubFiles() exactly: a raw value such as "::" yields no
-        // files, so emitting -Astubs=:: would point javac at a nonsense path.
-        return paths.isEmpty() ? [] : ["-Astubs=${paths.join(java.io.File.pathSeparator)}".toString()]
-    }
-}
-
-// Facts about the harness jars (checker-qual, the qualifier jar, CF_EXTRA_CLASSPATH).
-class HarnessJars {
-    /** The jar's Automatic-Module-Name, or null. Gradle puts such jars on the module path. */
-    static String automaticModuleName(File jar) {
-        if (!jar.isFile()) return null
-        def zip = new java.util.jar.JarFile(jar)
-        try {
-            return zip.manifest?.mainAttributes?.getValue('Automatic-Module-Name')?.trim() ?: null
-        } finally {
-            zip.close()
-        }
-    }
-
-    /**
-     * An explicit module cannot be made readable with --add-reads alone, and its
-     * exports decide what the project may use, so the harness does not support it.
-     */
-    static void rejectExplicitModule(File jar) {
-        if (!jar.isFile()) return
-        def zip = new java.util.jar.JarFile(jar)
-        try {
-            if (zip.getEntry('module-info.class') != null) {
-                throw new GradleException(
-                    "checker.init.gradle: harness jar ${jar} is an explicit module (contains module-info.class); " +
-                    "harness jars must be plain or automatic-module jars")
-            }
-        } finally {
-            zip.close()
-        }
-    }
-
-    /** The module name declared by a module-info.java, ignoring comments and annotations. */
-    static String declaredModuleName(File moduleInfo) {
-        def text = moduleInfo.getText('UTF-8')
-            .replaceAll(/(?s)\/\*.*?\*\//, ' ')
-            .replaceAll(/\/\/[^\n]*/, ' ')
-        def match = text =~ /(?:^|[\s;}])(?:open\s+)?module\s+([A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*)*)\s*\{/
-        if (!match.find()) {
-            throw new GradleException("checker.init.gradle: cannot read the module name from ${moduleInfo}")
-        }
-        return match.group(1).replaceAll(/\s+/, '')
-    }
-}
-
-// Lets a named module read the harness jars without editing its module-info.java.
-//
-// javac compiles a task whose sources contain module-info.java in module mode,
-// and a named module cannot read classpath jars (the unnamed module). Gradle
-// also finds the descriptor through -sourcepath, so excluding the file from the
-// source set does not avoid module mode. Instead the module is granted read
-// access, much as `requires static` would:
-//   --add-reads <module>=ALL-UNNAMED        harness jars on the classpath
-//   --add-modules <name> and --add-reads    harness jars with an Automatic-Module-Name,
-//                                           which Gradle puts on the module path
-// Evaluated when the task runs, like CheckerQualsArgumentProvider, so plugins that
-// configure every JavaCompile task early cannot trigger it at configuration time.
-// A task whose sources contain no module-info.java gets no arguments.
-class ModuleReadsArgumentProvider implements org.gradle.process.CommandLineArgumentProvider {
-    @org.gradle.api.tasks.Internal
-    org.gradle.api.file.FileCollection sources
-
-    @org.gradle.api.tasks.Internal
-    org.gradle.api.provider.Provider<Boolean> inferModulePath
-
-    @org.gradle.api.tasks.Internal
-    List<File> harnessJars
-
-    @org.gradle.api.tasks.Input
-    String getHarnessJarPaths() {
-        return harnessJars.collect { it.absolutePath }.join(File.pathSeparator)
-    }
-
-    @Override
-    Iterable<String> asArguments() {
-        def descriptors = sources.files.findAll { it.name == 'module-info.java' }
-        if (descriptors.isEmpty()) return []
-        def modules = descriptors.collect { HarnessJars.declaredModuleName(it) }.unique()
-        if (modules.size() != 1) {
-            throw new GradleException(
-                "checker.init.gradle: one compile task declares several modules ${modules}")
-        }
-        def module = modules[0]
-        harnessJars.each { HarnessJars.rejectExplicitModule(it) }
-        // Automatic modules are on the module path only when Gradle infers it.
-        def named = inferModulePath.getOrElse(true)
-            ? harnessJars.collect { HarnessJars.automaticModuleName(it) }.findAll { it != null }.unique()
-            : []
-        def args = []
-        if (!named.isEmpty()) {
-            args += ['--add-modules', named.join(',')]
-        }
-        args += ['--add-reads', "${module}=${(['ALL-UNNAMED'] + named).join(',')}".toString()]
-        // A qualifier on an exported API makes javac warn that the qualifier's
-        // module is not exported ("[exports] class ... in module  is not exported"),
-        // which -Xlint:all -Werror builds turn into a failure. The warning exists
-        // only because of the harness jars, so exactly that category is disabled.
-        args += ['-Xlint:-exports']
-        return args
-    }
+    apply from: providersScript
 }
 
 // Gives checkerPass exactly the checker's compiler configuration.
@@ -244,12 +102,35 @@ class CheckerCompileSanitizer implements org.gradle.api.Action<org.gradle.api.Ta
         '--source-path', '-source', '--source', '-target', '--target', '-profile',
         '--default-module-for-created-files'
     ] as Set
+    // The harness's own providers (checker-providers.gradle). Matched by name:
+    // this script cannot name the classes, which exist only on Gradle 4.6 and later.
+    static final Set<String> HARNESS_PROVIDERS = [
+        'CheckerQualsArgumentProvider', 'CheckerArgumentsProvider', 'CheckerStubsArgumentProvider'
+    ] as Set
 
     List<String> forkJvmArgs
 
     String forkMaxHeap
 
     org.gradle.api.file.FileCollection processorPath
+
+    // Before Gradle 4.6 there are no argument providers, so the sanitizer itself
+    // appends the checker's arguments. Null on Gradle 4.6 and later.
+    String legacyCheckerCategory
+
+    String legacyQuals
+
+    List<String> legacyCheckerArgs
+
+    String legacyAstubs
+
+    // True when checkerPass would fork javac from a JDK 8 (Gradle before 6.7, which
+    // has no toolchains, running on JDK 8). The Checker Framework's fork needs the
+    // --add-exports flags in forkJvmArgs, which a JDK 8 launcher rejects, so javac
+    // must come from forkJavaHome, a JDK 11 or later.
+    boolean forkJavacRequired
+
+    String forkJavaHome
 
     static List<String> keepCompileSemantics(List<String> args) {
         def kept = []
@@ -275,35 +156,92 @@ class CheckerCompileSanitizer implements org.gradle.api.Action<org.gradle.api.Ta
         return kept
     }
 
+    /**
+     * The -Aquals argument for [category], validated when checkerPass executes.
+     * Same rule as CheckerQualsArgumentProvider in checker-providers.gradle, which
+     * applies it on Gradle 4.6 and later; keep the two in step.
+     */
+    static List<String> qualsArguments(String category, String quals) {
+        if (category == 'custom_qualifier_hierarchy') {
+            // SubtypingChecker refuses to run without -Aquals or -AqualDirs.
+            if (quals.isEmpty()) {
+                throw new GradleException(
+                    "checker.init.gradle: CF_AQUALS is required for custom_qualifier_hierarchy")
+            }
+            return ["-Aquals=${quals}".toString()]
+        }
+        if (!quals.isEmpty()) {
+            throw new GradleException(
+                "checker.init.gradle: CF_AQUALS must be empty for builtin_checker; " +
+                "-Aquals is only passed to custom qualifier hierarchies")
+        }
+        return []
+    }
+
+    /**
+     * The trimmed, non-empty paths in [astubs] (CF_ASTUBS, File.pathSeparator-
+     * separated). Same rule as CheckerStubsArgumentProvider in checker-providers.gradle.
+     */
+    static List<String> stubPaths(String astubs) {
+        return (astubs ?: '').split(java.io.File.pathSeparator)
+            .collect { it.trim() }
+            .findAll { !it.isEmpty() }
+    }
+
+    /** The -Astubs argument for [astubs], or none when it names no paths. */
+    static List<String> stubsArguments(String astubs) {
+        def paths = stubPaths(astubs)
+        return paths.isEmpty() ? [] : ["-Astubs=${paths.join(java.io.File.pathSeparator)}".toString()]
+    }
+
+    static boolean isHarnessProvider(Object provider) {
+        return provider != null && provider.getClass().name in HARNESS_PROVIDERS
+    }
+
     @Override
     void execute(org.gradle.api.Task task) {
         def compile = (org.gradle.api.tasks.compile.JavaCompile) task
-        def ours = { it instanceof CheckerQualsArgumentProvider ||
-                     it instanceof CheckerArgumentsProvider ||
-                     it instanceof CheckerStubsArgumentProvider }
+        // CompileOptions.compilerArgumentProviders exists from Gradle 4.5.
+        def providers = (compile.options.hasProperty('compilerArgumentProviders')
+            ? compile.options.compilerArgumentProviders : null)
         // Arguments from the project's own providers pass through the same
         // allowlist as compilerArgs: an --add-exports from a provider is kept,
         // and Error Prone's -Xplugin:ErrorProne is dropped. A provider that
         // fails is dropped.
-        def provided = compile.options.compilerArgumentProviders.findAll { !ours(it) }.collectMany { provider ->
+        def provided = providers == null ? [] : providers.findAll { !isHarnessProvider(it) }.collectMany { provider ->
             try {
                 provider.asArguments().collect { it.toString() }
             } catch (Exception ignored) {
                 []
             }
         }
+        // The checker's own arguments, where no harness provider supplies them.
+        // Same order as the providers: -Aquals first, then the checker flags, then -Astubs.
+        def own = legacyCheckerArgs == null ? [] :
+            qualsArguments(legacyCheckerCategory, legacyQuals) + legacyCheckerArgs + stubsArguments(legacyAstubs)
         // New lists throughout: the project may have assigned immutable ones.
         def inherited = compile.options.compilerArgs.collect { it.toString() }
         compile.options.compilerArgs = new ArrayList<String>(
-            keepCompileSemantics(inherited) + keepCompileSemantics(provided))
+            keepCompileSemantics(inherited) + keepCompileSemantics(provided) + own)
         // (The provider list itself is Gradle's own; CompileOptions has no setter for it.)
-        compile.options.compilerArgumentProviders.retainAll { ours(it) }
+        if (providers != null) providers.retainAll { isHarnessProvider(it) }
         // The checker needs the javac internals exported to its fork, whatever the
         // project set for its own compile forks.
         def jvm = (compile.options.forkOptions.jvmArgs ?: []).collect { it.toString() }
         compile.options.forkOptions.jvmArgs = new ArrayList<String>(jvm.findAll { !(it in forkJvmArgs) } + forkJvmArgs)
+        if (forkJavacRequired) {
+            if (forkJavaHome == null || forkJavaHome.trim().isEmpty()) {
+                throw new GradleException(
+                    "checker.init.gradle: The Checker Framework cannot run in a javac fork of the JDK 8 " +
+                    "that runs Gradle (it rejects --add-exports); set CF_FORK_JAVA_HOME to a JDK 11 or later")
+            }
+            // An external javac. Gradle passes forkOptions.jvmArgs and the heap
+            // size to it as -J launcher options.
+            compile.options.forkOptions.executable = new File(forkJavaHome, 'bin/javac').absolutePath
+        }
         compile.options.forkOptions.memoryMaximumSize = forkMaxHeap
-        def errorprone = compile.options.extensions.findByName('errorprone')
+        def errorprone = (compile.options instanceof org.gradle.api.plugins.ExtensionAware
+            ? compile.options.extensions.findByName('errorprone') : null)
         if (errorprone != null) {
             try {
                 errorprone.enabled = false
@@ -357,10 +295,16 @@ gradle.beforeProject { project ->
             // project_config.yaml (environment.source_compatibility/target_compatibility);
             // the project's Java extension is the fallback when the env vars are absent.
             // Read from the `java` extension: the Project-level `sourceCompatibility`
-            // convention property was removed in Gradle 9.
-            def javaExt = project.extensions.findByType(org.gradle.api.plugins.JavaPluginExtension)
-            def projectSourceCompat = String.valueOf(javaExt?.sourceCompatibility ?: org.gradle.api.JavaVersion.current())
-            def projectTargetCompat = String.valueOf(javaExt?.targetCompatibility ?: javaExt?.sourceCompatibility ?: org.gradle.api.JavaVersion.current())
+            // convention property was removed in Gradle 9. Before Gradle 4.10 there
+            // is no extension, and the convention property is the project's level.
+            def javaExt = (hasJavaExtension
+                ? project.extensions.findByType(org.gradle.api.plugins.JavaPluginExtension) : null)
+            def conventionCompat = { String name -> hasJavaExtension ? null : project.findProperty(name) }
+            def projectSourceCompat = String.valueOf(javaExt?.sourceCompatibility
+                ?: conventionCompat('sourceCompatibility') ?: org.gradle.api.JavaVersion.current())
+            def projectTargetCompat = String.valueOf(javaExt?.targetCompatibility ?: javaExt?.sourceCompatibility
+                ?: conventionCompat('targetCompatibility') ?: conventionCompat('sourceCompatibility')
+                ?: org.gradle.api.JavaVersion.current())
             def sourceCompat = optional(project, 'CF_SOURCE_COMPATIBILITY', projectSourceCompat)
             def targetCompat = optional(project, 'CF_TARGET_COMPATIBILITY', projectTargetCompat)
 
@@ -409,12 +353,23 @@ gradle.beforeProject { project ->
             def extraFiles = project.files(extraJars)
             def harnessJars = [checkerQualJar, customQualJar] + extraJars
 
+            // Factories from checker-providers.gradle; null before Gradle 4.6.
+            def providerFactories = (project.extensions.extraProperties.has('lltasCheckerProviders')
+                ? project.extensions.extraProperties.get('lltasCheckerProviders') : null)
+            if (hasArgumentProviders && providerFactories == null) {
+                throw new GradleException("checker.init.gradle: checker-providers.gradle did not register its providers")
+            }
+            // A configure-each that also works before Gradle 4.9 (eagerly, there).
+            def eachTask = { collection, Closure action ->
+                if (hasLazyTasks) collection.configureEach(action) else collection.all(action)
+            }
+
             def main = project.sourceSets.main
-            project.tasks.register('checkerPass', JavaCompile) {
+            def configureCheckerPass = { JavaCompile task ->
                 // checkerPass alone compiles in classpath mode: module boundaries do
                 // not affect type checking, and its output is discarded. The project's
                 // own compile keeps module-info.java (see ModuleReadsArgumentProvider).
-                source = main.allJava.matching { exclude '**/module-info.java' }
+                task.source = main.allJava.matching { exclude '**/module-info.java' }
                 // `main.output` makes classes produced by the project's own
                 // annotation processors (for example AutoValue's generated
                 // `AutoValue_*` subclasses) and static weaving available to the
@@ -422,26 +377,30 @@ gradle.beforeProject { project ->
                 // the checker processor fails on sources that reference
                 // generated types. The task therefore also depends on the
                 // normal compile, which runs those processors.
-                classpath = project.files(main.output, main.compileClasspath, checkerQualJar, customQualJar, extraFiles)
-                dependsOn project.tasks.named('compileJava')
-                destinationDirectory.set(project.layout.buildDirectory.dir('checker-classes'))
-                sourceCompatibility = sourceCompat
-                targetCompatibility = targetCompat
-                options.fork = true
+                task.classpath = project.files(main.output, main.compileClasspath, checkerQualJar, customQualJar, extraFiles)
+                task.dependsOn(hasLazyTasks ? project.tasks.named('compileJava') : 'compileJava')
+                if (hasDestinationDirectory) {
+                    task.destinationDirectory.set(project.layout.buildDirectory.dir('checker-classes'))
+                } else {
+                    task.destinationDir = new File(project.buildDir, 'checker-classes')
+                }
+                task.sourceCompatibility = sourceCompat
+                task.targetCompatibility = targetCompat
+                task.options.fork = true
                 // Keep every jar (checker-qual, qualifiers) and main.output on the plain
                 // classpath even if a module-info.class sits in the build outputs, and
                 // give javac no source path through which it could rediscover the
-                // excluded descriptor.
-                modularity.inferModulePath.set(false)
-                options.sourcepath = project.files()
+                // excluded descriptor. Gradle before 6.4 never infers a module path.
+                if (hasModularity) task.modularity.inferModulePath.set(false)
+                task.options.sourcepath = project.files()
                 // Gradle's forked compiler worker defaults to a 512m heap, which the
                 // Checker Framework exhausts on large or generated sources (e.g. a JavaCC
                 // parser). Override with CF_FORK_MAX_HEAP.
                 def forkMaxHeap = optional(project, 'CF_FORK_MAX_HEAP', '4g')
-                options.forkOptions.memoryMaximumSize = forkMaxHeap
-                options.forkOptions.jvmArgs = new ArrayList<String>(jvmArgs)
+                task.options.forkOptions.memoryMaximumSize = forkMaxHeap
+                task.options.forkOptions.jvmArgs = new ArrayList<String>(jvmArgs)
                 def processorPath = project.files(checkerJar, customQualJar)
-                options.annotationProcessorPath = processorPath
+                task.options.annotationProcessorPath = processorPath
 
                 // Do not add -Aonelinemsg or -AshowPrefixInWarningMessages here. They are
                 // version-specific Checker Framework options and cause "unrecognized option"
@@ -452,8 +411,9 @@ gradle.beforeProject { project ->
                     '-Xmaxerrs', '10000',
                     '-Xmaxwarns', '10000'
                 ]
-                options.compilerArgumentProviders.add(
-                    new CheckerQualsArgumentProvider(checkerCategory: checkerCategory, quals: quals))
+                if (providerFactories != null) {
+                    task.options.compilerArgumentProviders.add(providerFactories.quals.call(checkerCategory, quals))
+                }
                 if (guardrailsMode == 'strict') {
                     checkerArgs.addAll([
                         '-AignoreRawTypeArguments=false',
@@ -462,20 +422,47 @@ gradle.beforeProject { project ->
                         '-Alint=cast:unsafe'
                     ])
                 }
-                options.compilerArgumentProviders.add(new CheckerArgumentsProvider(checkerArgs: checkerArgs))
-                options.compilerArgumentProviders.add(new CheckerStubsArgumentProvider(astubs: astubs))
-                extensions.extraProperties.set(CheckerCompileSanitizer.EXTRA_PROPERTY, new CheckerCompileSanitizer(
-                    forkJvmArgs: jvmArgs, forkMaxHeap: forkMaxHeap, processorPath: processorPath))
+                if (providerFactories != null) {
+                    task.options.compilerArgumentProviders.add(providerFactories.checkerArgs.call(checkerArgs))
+                    task.options.compilerArgumentProviders.add(providerFactories.stubs.call(astubs))
+                } else {
+                    // The sanitizer appends these when the task runs; declared as inputs
+                    // so a changed lattice or checker still re-runs the task.
+                    task.inputs.property('lltasCheckerCategory', checkerCategory)
+                    task.inputs.property('lltasQuals', quals)
+                    task.inputs.property('lltasCheckerArgs', checkerArgs)
+                    task.inputs.property('lltasAstubs', astubs)
+                    task.inputs.files(CheckerCompileSanitizer.stubPaths(astubs).collect { new File(it) })
+                        .withPathSensitivity(org.gradle.api.tasks.PathSensitivity.NONE)
+                }
+                task.extensions.extraProperties.set(CheckerCompileSanitizer.EXTRA_PROPERTY, new CheckerCompileSanitizer(
+                    forkJvmArgs: jvmArgs, forkMaxHeap: forkMaxHeap, processorPath: processorPath,
+                    legacyCheckerCategory: providerFactories == null ? checkerCategory : null,
+                    legacyQuals: providerFactories == null ? quals : null,
+                    legacyCheckerArgs: providerFactories == null ? checkerArgs : null,
+                    legacyAstubs: providerFactories == null ? astubs : null,
+                    forkJavacRequired: !hasToolchains &&
+                        org.gradle.api.JavaVersion.current() < org.gradle.api.JavaVersion.VERSION_1_9,
+                    forkJavaHome: optional(project, 'CF_FORK_JAVA_HOME', '')))
+            }
+            if (hasLazyTasks) {
+                project.tasks.register('checkerPass', JavaCompile, configureCheckerPass)
+            } else {
+                project.tasks.create('checkerPass', JavaCompile, configureCheckerPass)
             }
 
             // Every other compile task whose sources declare a module reads the
             // harness jars; tasks without a descriptor get no extra arguments.
-            project.tasks.withType(JavaCompile).configureEach { compileTask ->
-                if (compileTask.name == 'checkerPass') return
-                compileTask.options.compilerArgumentProviders.add(new ModuleReadsArgumentProvider(
-                    sources: compileTask.source,
-                    inferModulePath: compileTask.modularity.inferModulePath,
-                    harnessJars: harnessJars))
+            // Before Gradle 4.6 there are no argument providers, and module
+            // projects are not supported.
+            if (providerFactories != null) {
+                eachTask(project.tasks.withType(JavaCompile)) { compileTask ->
+                    if (compileTask.name == 'checkerPass') return
+                    compileTask.options.compilerArgumentProviders.add(providerFactories.moduleReads.call(
+                        compileTask.source,
+                        hasModularity ? compileTask.modularity.inferModulePath : project.provider { false },
+                        harnessJars))
+                }
             }
 
             // Qualifier jars and checker-qual are compile/runtime visible so normal
@@ -490,7 +477,7 @@ gradle.beforeProject { project ->
             project.sourceSets.test.runtimeClasspath += project.files(checkerQualJar, customQualJar, extraFiles)
 
             // Tests receive the checker/custom qualifier classes but never the processor.
-            project.tasks.withType(Test).configureEach { testTask ->
+            eachTask(project.tasks.withType(Test)) { testTask ->
                 testTask.classpath += project.files(checkerQualJar, customQualJar, extraFiles)
             }
         }
