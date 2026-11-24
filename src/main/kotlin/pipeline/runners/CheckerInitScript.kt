@@ -12,15 +12,31 @@ object CheckerInitScript {
     const val RESOURCE = "/templates/checker.init.gradle"
     const val FILE_NAME = "checker.init.gradle"
 
-    fun template(): String =
-        CheckerInitScript::class.java.getResourceAsStream(RESOURCE)?.bufferedReader()?.use { it.readText() }
-            ?: error("$FILE_NAME template not found on classpath")
+    /**
+     * The argument providers, applied by the init script on Gradle 4.6 and later
+     * from the directory it was loaded from. They implement an interface older
+     * Gradle versions lack, so they cannot live in the init script itself.
+     */
+    const val PROVIDERS_RESOURCE = "/templates/checker-providers.gradle"
+    const val PROVIDERS_FILE_NAME = "checker-providers.gradle"
 
-    /** Writes the bundled template to `<dir>/checker.init.gradle` and returns it. */
+    fun template(): String = resource(RESOURCE)
+
+    fun providersTemplate(): String = resource(PROVIDERS_RESOURCE)
+
+    /** Both files' contents, for cache keys: a change to either changes the checker's behavior. */
+    fun fingerprintSource(): String = template() + "\n// ---- $PROVIDERS_FILE_NAME ----\n" + providersTemplate()
+
+    /** Writes the bundled template to `<dir>/checker.init.gradle`, with its providers beside it, and returns it. */
     fun writeTo(dir: File): File {
         dir.mkdirs()
+        dir.resolve(PROVIDERS_FILE_NAME).writeText(providersTemplate())
         return dir.resolve(FILE_NAME).also { it.writeText(template()) }
     }
+
+    private fun resource(path: String): String =
+        CheckerInitScript::class.java.getResourceAsStream(path)?.bufferedReader()?.use { it.readText() }
+            ?: error("$path template not found on classpath")
 }
 
 /**

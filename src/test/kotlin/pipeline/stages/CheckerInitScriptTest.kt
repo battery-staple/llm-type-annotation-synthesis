@@ -31,36 +31,50 @@ class CheckerInitScriptTest {
     fun `bundled template puts compiled main output on the checker classpath`() {
         val template = resourceText("/templates/checker.init.gradle")
         assertContains(template, "classpath = project.files(main.output,")
-        assertContains(template, "dependsOn project.tasks.named('compileJava')")
+        assertContains(template, "dependsOn(hasLazyTasks ? project.tasks.named('compileJava') : 'compileJava')")
     }
 
     @Test
     fun `bundled template accepts harness-owned astubs without inlining them`() {
         val template = resourceText("/templates/checker.init.gradle")
+        val providers = resourceText("/templates/checker-providers.gradle")
         assertContains(template, "CF_ASTUBS")
-        assertContains(template, "it instanceof CheckerStubsArgumentProvider")
-        assertFalse(template.contains("boundary.astub"))
+        // The provider class lives in checker-providers.gradle (Gradle 4.6+), so the
+        // init script recognizes it by name and gets it from the registered factory.
+        assertContains(template, "'CheckerStubsArgumentProvider'")
+        assertContains(template, "providerFactories.stubs.call(astubs)")
+        assertContains(providers, "stubs      : { String astubs -> new CheckerStubsArgumentProvider(astubs: astubs) }")
+        assertFalse(template.contains("boundary.astub") || providers.contains("boundary.astub"))
     }
 
     @Test
     fun `stub provider emits -Astubs from filtered paths so a double colon emits nothing`() {
+        val providers = resourceText("/templates/checker-providers.gradle")
         val template = resourceText("/templates/checker.init.gradle")
         // asArguments() must be driven by the same trimmed, non-empty list that
         // @InputFiles sees. A raw "::" yields no paths, so no -Astubs flag at all.
-        assertContains(template, "List<String> getStubPaths()")
-        assertContains(template, "return stubPaths.collect { new File(it) }")
+        assertContains(providers, "List<String> getStubPaths()")
+        assertContains(providers, "return stubPaths.collect { new File(it) }")
         // Gradle 9 fails checkerPass for an @InputFiles property with no normalization.
         assertContains(
-            template,
+            providers,
             "@org.gradle.api.tasks.InputFiles\n    @org.gradle.api.tasks.PathSensitive(org.gradle.api.tasks.PathSensitivity.NONE)\n    Iterable<File> getStubFiles()"
         )
-        assertContains(template, "def paths = stubPaths")
-        assertContains(template, "paths.isEmpty() ? [] :")
-        assertContains(template, "paths.join(java.io.File.pathSeparator)")
-        assertFalse(
-            template.contains("-Astubs=${'$'}{astubs}"),
-            "the raw CF_ASTUBS string must never be interpolated into a flag"
-        )
+        assertContains(providers, "def paths = stubPaths")
+        assertContains(providers, "paths.isEmpty() ? [] :")
+        assertContains(providers, "paths.join(java.io.File.pathSeparator)")
+        // Before Gradle 4.6 the sanitizer appends -Astubs itself, by the same rule,
+        // and declares the same filtered files as task inputs.
+        assertContains(template, "static List<String> stubPaths(String astubs)")
+        assertContains(template, "def paths = stubPaths(astubs)")
+        assertContains(template, "task.inputs.files(CheckerCompileSanitizer.stubPaths(astubs).collect { new File(it) })")
+        assertContains(template, ".withPathSensitivity(org.gradle.api.tasks.PathSensitivity.NONE)")
+        listOf(providers, template).forEach {
+            assertFalse(
+                it.contains("-Astubs=${'$'}{astubs}"),
+                "the raw CF_ASTUBS string must never be interpolated into a flag"
+            )
+        }
     }
 
     @Test
@@ -115,8 +129,49 @@ class CheckerInitScriptTest {
             // copy had drifted (Gradle 8-only APIs, no module-info exclusion).
             val script = root.resolve(".pipeline-init/checker.init.gradle").readText()
             assertEquals(resourceText("/templates/checker.init.gradle"), script)
+            // The init script applies its providers from its own directory.
+            val providers = root.resolve(".pipeline-init/checker-providers.gradle").readText()
+            assertEquals(resourceText("/templates/checker-providers.gradle"), providers)
         } finally {
             FileOps.deleteRecursively(root)
+        }
+    }
+
+    /**
+     * Groovy resolves types named in type positions (`implements`, declarations,
+     * `new`, `instanceof`, casts) when it compiles a script, even in branches that
+     * never run, so one such reference to a class an old Gradle lacks fails the
+     * whole init script there. CommandLineArgumentProvider is the one the script
+     * needs that Gradle 4.2.1 lacks; it may appear only in the providers file,
+     * which the init script applies on Gradle 4.6 and later.
+     */
+    @Test
+    fun `init script compiles without classes newer than Gradle 4_2_1`() {
+        val template = resourceText("/templates/checker.init.gradle")
+        val providers = resourceText("/templates/checker-providers.gradle")
+        val code = template.lines().filterNot { it.trim().startsWith("//") }.joinToString("\n")
+
+        assertFalse("CommandLineArgumentProvider" in code, "the init script must not name CommandLineArgumentProvider")
+        assertContains(providers, "implements org.gradle.process.CommandLineArgumentProvider")
+        // Newer classes appear only as expressions behind a version flag.
+        assertContains(code, "(hasJavaExtension\n                ? project.extensions.findByType(org.gradle.api.plugins.JavaPluginExtension) : null)")
+        assertContains(code, "if (hasArgumentProviders) {")
+        assertContains(code, "apply from: providersScript")
+    }
+
+    /** Before Gradle 4.6 the sanitizer validates -Aquals itself, with the provider's rule. */
+    @Test
+    fun `both copies of the -Aquals validation report the same errors`() {
+        val template = resourceText("/templates/checker.init.gradle")
+        val providers = resourceText("/templates/checker-providers.gradle")
+        listOf(
+            "\"checker.init.gradle: CF_AQUALS is required for custom_qualifier_hierarchy\"",
+            "\"checker.init.gradle: CF_AQUALS must be empty for builtin_checker; \" +",
+            "\"-Aquals is only passed to custom qualifier hierarchies\"",
+            "return [\"-Aquals=\${quals}\".toString()]",
+        ).forEach { line ->
+            assertContains(template, line)
+            assertContains(providers, line)
         }
     }
 

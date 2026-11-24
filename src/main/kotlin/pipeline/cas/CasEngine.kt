@@ -318,7 +318,7 @@ object StageCodeFingerprint {
     }
 }
 
-private val CHECKER_INIT_SCRIPT_SHA: String by lazy { Hashing.sha256(pipeline.runners.CheckerInitScript.template()) }
+private val CHECKER_INIT_SCRIPT_SHA: String by lazy { Hashing.sha256(pipeline.runners.CheckerInitScript.fingerprintSource()) }
 
 /** Stages whose Gradle invocations pass `checker.init.gradle`. */
 private val INIT_SCRIPT_STAGES = setOf(

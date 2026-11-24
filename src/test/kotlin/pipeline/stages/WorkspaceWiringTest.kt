@@ -110,6 +110,8 @@ class WorkspaceWiringTest {
         val script = workspace.parentFile.resolve(".pipeline-init/checker.init.gradle")
         assertEquals(CheckerInitScript.template(), script.readText())
         assertFalse(FileOps.isWithin(script, workspace), "the init script must stay outside the workspace")
+        val providers = script.resolveSibling(CheckerInitScript.PROVIDERS_FILE_NAME)
+        assertEquals(CheckerInitScript.providersTemplate(), providers.readText())
     }
 
     private fun lattice(root: File): SynthesizedLattice {
