@@ -206,8 +206,24 @@ object Git {
      * info/exclude`, which Git redirects to the common git dir for linked
      * worktrees. That is the file `git add -N -A .` actually consults; writing to
      * the private worktree admin dir would leave the stub visible to diffs.
+     *
+     * That exclude file is shared by every worktree of a mirror, so the
+     * check-then-append must be serialized. `runGradle` calls this from two
+     * concurrent builds with no worktree lock of its own; the file lock here
+     * also coordinates with `addWorktree`'s creation-time write.
      */
     internal fun ensureGradleSettingsIsolation(worktree: File, wrapperName: String = "gradlew") {
+        withWorktreeFileLock(worktree) {
+            ensureGradleSettingsIsolationUnlocked(worktree, wrapperName)
+        }
+    }
+
+    /**
+     * The isolation write itself. Callers must already hold [withWorktreeFileLock]
+     * for [worktree]'s common git dir: `addWorktree` holds it across the whole
+     * materialization and must not re-acquire the non-reentrant OS lock.
+     */
+    internal fun ensureGradleSettingsIsolationUnlocked(worktree: File, wrapperName: String = "gradlew") {
         val wrapper = File(worktree, wrapperName)
         if (!wrapper.isFile) return // non-Gradle target / subproject-relative wrapper: no-op
         if (SETTINGS_NAMES.any { File(worktree, it).exists() }) return // never overwrite a real settings file
@@ -250,7 +266,7 @@ object Git {
                 requireOk(result, "git worktree add $destination")
                 // Materialization is complete. Isolation is best-effort: a
                 // failure here must not undo a successfully registered worktree.
-                runCatching { ensureGradleSettingsIsolation(destination, gradleWrapper) }
+                runCatching { ensureGradleSettingsIsolationUnlocked(destination, gradleWrapper) }
                     .onFailure { logger.warn(it) { "Cannot prepare Gradle settings isolation for $destination" } }
             }
         }
