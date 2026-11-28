@@ -16,6 +16,35 @@ Import prefixes: {{qualifier_import_prefixes}}
 Qualifier jar: {{custom_quals_jar_path}}
 Checker qual jar: .agent-libs/checker-qual.jar
 
+## Freedom policy (freedom level {{freedom_level}})
+
+Enabled features: {{enabled_features}}
+Prohibited features: {{prohibited_features}}
+
+Lattice rules:
+{{lattice_rules}}
+
+Contract declarations (only when enabled):
+{{contract_rules}}
+
+Dependent qualifier rules (only when enabled):
+{{dependent_qualifier_rules}}
+
+Source-shape rule:
+{{source_shape_rule}}
+
+The only declaration-position annotations you may add are: {{enabled_contract_names}}.
+Each contract argument must be a literal constant or a class literal; never put a
+method call, object creation, cast, or other executable expression inside an
+annotation argument.
+
+The only parameterized dependent qualifiers you may use are:
+{{enabled_dependent_qualifier_names}}. Their bounds must be literal values.
+
+Do not add any of the following annotations under any name or package:
+{{forbidden_annotation_names}}. An annotation whose feature is disabled is a
+signature edit and will be rejected even if the checker qual jar contains it.
+
 ## Coverage requirements
 
 - Annotate role-carrying identifiers at **every** API boundary covered by the
@@ -33,6 +62,9 @@ Checker qual jar: .agent-libs/checker-qual.jar
 
 - ONLY type-use qualifier annotations on declarations/types (fields, parameters,
   return types, type arguments, local types governed by the same lattice).
+- ONLY declaration-position contract annotations and parameterized dependent
+  qualifiers named above as enabled by the freedom policy, with literal
+  constant arguments only.
 - ONLY imports for those qualifier annotations (qualifier packages or
   `org.checkerframework.*`).
 - A new `package-info.java` under {{production_globs}} is allowed ONLY if it

@@ -10,6 +10,12 @@ the commit history.
 {{initial_checker_errors}}
 ```
 
+Diagnostics are canonicalized: file paths are worktree-relative, and contract
+expression strings and bound literals (`@IntRange`/`@MinLen` bounds, `@Regex`
+patterns and `@KeyFor` map names) are withheld. Severity, file, line and checker
+category are preserved. Do not ask for the withheld values; reason from the
+diagnostic's location and category instead.
+
 Qualifiers in play: {{qualifier_names}}
 Qualifier jar: {{custom_quals_jar_path}}
 Maximum checker invocations: {{max_checker_invocations}}

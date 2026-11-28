@@ -75,6 +75,10 @@ class RepairStage(
             "test_roots" to ctx.testRoots.sorted(),
             "checker" to checkerSlice,
             "retry_turns_repair" to ctx.config.repair.retryTurns,
+            "freedom_policy" to ctx.config.effectiveFreedomPolicy().fingerprint(),
+            "dependent_qualifiers" to BuiltinCheckerCatalog.enabledDependentQualifierNames(
+                ctx.config.effectiveFreedomPolicy()
+            ).sorted(),
         )
         return CacheKeys.compute(ctx, stageName, stageInput, emptyList(), configSlice, template, includeSampleIdentity = !isDeterministic)
     }
@@ -124,11 +128,13 @@ class RepairStage(
         prepareRepairWorkspace(worktree, workspace, checker, ctx)
 
         val initialErrors = sanitizeCheckerLogPaths(worktree, input.initialCheckerErrorsLog.readText()).take(MAX_PROMPT_ERRORS)
-        val qualifierNames = if (checker.checkerCategory == CheckerCategory.BUILTIN_CHECKER) {
+        val policy = ctx.config.effectiveFreedomPolicy()
+        val baseQualifierNames = if (checker.checkerCategory == CheckerCategory.BUILTIN_CHECKER) {
             BuiltinCheckerCatalog.get(checker.processor)?.qualifierNames.orEmpty()
         } else {
             checker.qualifierClassNames.map { it.value }
         }
+        val qualifierNames = BuiltinCheckerCatalog.visibleQualifierNames(baseQualifierNames, policy)
         val basePrompt = PromptTemplates.render(
             template,
             mapOf(
@@ -240,7 +246,8 @@ class RepairStage(
                 appendRepairViolationEvents(ctx, guardrailEvents, turn, "filesystem_guard", pathAudit.violations)
                 appendRepairViolationEvents(ctx, guardrailEvents, turn, "diff_aware_ast_guard", repairAudit.violations)
                 feedback = "Anti-cheat guards rejected the edits; the tree was reset to the annotated baseline:\n" +
-                    lastAuditViolations.joinToString("\n").take(MAX_FEEDBACK_CHARS)
+                    sanitizeCheckerLogPaths(worktree, lastAuditViolations.joinToString("\n"))
+                        .take(MAX_FEEDBACK_CHARS)
                 DiscardedAttemptRecorder.record(
                     ctx, StageName.REPAIR, turn, attemptStartedMs, effectivePrompt,
                     runResult.transcript, runResult, ctx.config.agent.steps.repair,
@@ -537,13 +544,83 @@ internal fun checkerCompletedSuccessfully(checkerInvoked: Boolean, success: Bool
     checkerInvoked && success
 
 /**
- * Redacts the worktree's absolute path from checker logs shown to the blind
- * repair agent. Absolute paths would otherwise disclose the machine layout and
- * the run's worktree directory; diagnostics stay fully usable as
- * worktree-relative paths.
+ * Canonicalizes checker diagnostics before they reach the blind repair agent.
+ *
+ * - absolute worktree paths become worktree-relative `.` paths;
+ * - contract expression strings and dependent bound arguments (numeric ranges,
+ *   regex patterns, map names) appearing inside known annotation usages are
+ *   replaced with opaque placeholders.
+ *
+ * Severity, file, line and checker category text is left intact, so the agent
+ * can still locate and classify each error. The raw log is never modified: it
+ * is copied into artifacts and telemetry by the stage and `runStageChecker`.
  */
-internal fun sanitizeCheckerLogPaths(worktree: File, text: String): String =
-    text.replace(worktree.canonicalPath, ".").replace(worktree.absolutePath, ".")
+internal fun sanitizeCheckerLogPaths(worktree: File, text: String): String {
+    val relative = text.replace(worktree.canonicalPath, ".").replace(worktree.absolutePath, ".")
+    return redactAnnotationArguments(relative)
+}
+
+private val contractAnnotationNames = setOf("RequiresQualifier", "EnsuresQualifier", "EnsuresQualifierIf")
+private val annotatedArgumentPattern = Regex(
+    "@(?:[A-Za-z_]\\w*\\.)*(?:RequiresQualifier|EnsuresQualifier|EnsuresQualifierIf|" +
+        "IntRange|MinLen|Regex|KeyFor)\\s*\\("
+)
+private val stringLiteralPattern = Regex("\"(?:[^\"\\\\]|\\\\.)*\"")
+private val numericLiteralPattern = Regex("(?<![A-Za-z0-9_$])-?\\d+(?:[Ll])?(?![A-Za-z0-9_$])")
+
+private fun redactAnnotationArguments(text: String): String {
+    val output = StringBuilder()
+    var cursor = 0
+    while (cursor < text.length) {
+        val match = annotatedArgumentPattern.find(text, cursor)
+        if (match == null) {
+            output.append(text, cursor, text.length)
+            break
+        }
+        output.append(text, cursor, match.range.first)
+        val open = match.range.last
+        val close = matchingCloseParen(text, open)
+        if (close == null) {
+            output.append(text, match.range.first, text.length)
+            break
+        }
+        val name = match.value.substringBefore('(').substringAfterLast('.').trim()
+        val args = text.substring(open + 1, close)
+        output.append(match.value.substringBefore('('))
+        output.append('(')
+        output.append(
+            if (name in contractAnnotationNames) "<contract redacted>"
+            else numericLiteralPattern.replace(stringLiteralPattern.replace(args, "\"<redacted>\""), "<bound redacted>")
+        )
+        output.append(')')
+        cursor = close + 1
+    }
+    return output.toString()
+}
+
+/** Index of the `)` matching the `(` at [open], respecting quoted literals. */
+private fun matchingCloseParen(text: String, open: Int): Int? {
+    var depth = 0
+    var i = open
+    while (i < text.length) {
+        when (val ch = text[i]) {
+            '"' -> {
+                i++
+                while (i < text.length && text[i] != '"') {
+                    if (text[i] == '\\') i++
+                    i++
+                }
+            }
+            '(' -> depth++
+            ')' -> {
+                depth--
+                if (depth == 0) return i
+            }
+        }
+        i++
+    }
+    return null
+}
 
 /** Commits a dirty annotated-baseline worktree so HEAD becomes the annotated baseline. */
 internal fun commitAnnotatedBaseline(worktree: File) {

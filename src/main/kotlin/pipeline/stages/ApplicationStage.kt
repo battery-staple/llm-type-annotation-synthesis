@@ -13,6 +13,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import pipeline.cas.ArtifactNames
 import pipeline.cas.CacheKeys
+import pipeline.config.FeatureCatalog
 import pipeline.cas.CasEngine
 import pipeline.cas.ChangedPath
 import pipeline.cas.PatchManager
@@ -55,6 +56,7 @@ class ApplicationStage(
     override fun computeCacheKey(ctx: RunContext, input: ApplicationInput): CasKey {
         val lattice = input.lattice
         val template = runCatching { PromptTemplates.load("application.md") }.getOrDefault("")
+        val policy = ctx.config.effectiveFreedomPolicy()
         val stageInput = mapOf(
             "parent" to input.target.parentHash.toString(),
             "lattice_jar_sha" to fileShaOrMissing(lattice.customQualsJar),
@@ -76,6 +78,8 @@ class ApplicationStage(
             "production_roots" to ctx.productionRoots.sorted(),
             "test_roots" to ctx.testRoots.sorted(),
             "retry_sessions_application" to ctx.config.application.retrySessions,
+            "freedom_policy" to policy.fingerprint(),
+            "dependent_qualifiers" to BuiltinCheckerCatalog.enabledDependentQualifierNames(policy).sorted(),
         )
         return CacheKeys.compute(ctx, stageName, stageInput, emptyList(), configSlice, template, includeSampleIdentity = !isDeterministic)
     }
@@ -123,15 +127,24 @@ class ApplicationStage(
         val workspace = ctx.agentWorkspaceDir.resolve("application_${ctx.runId}")
         prepareWorkspace(worktree, workspace, lattice, ctx)
 
+        val policy = ctx.config.effectiveFreedomPolicy()
         val builtin = if (lattice.checkerCategory == CheckerCategory.BUILTIN_CHECKER) {
             BuiltinCheckerCatalog.get(lattice.processor)
         } else {
             null
         }
-        val qualifierNames = builtin?.qualifierNames ?: lattice.qualifierClassNames.map { it.value }
-        val importPrefixes = builtin?.let { setOf(it.importPrefix) }
+        // Union of the catalog/synthesized qualifiers and the dependent
+        // qualifiers currently enabled by the policy. Disabled dependent names
+        // are removed even when the catalog lists them, so prompts, guard and
+        // cache keys all agree on what the agent may use.
+        val qualifierNames = BuiltinCheckerCatalog.visibleQualifierNames(
+            builtin?.qualifierNames ?: lattice.qualifierClassNames.map { it.value },
+            policy,
+        )
+        val importPrefixes = (builtin?.let { setOf(it.importPrefix) }
             ?: QualifierDiscovery.packagePrefixes(lattice.customQualsSrcDir)
-                .ifEmpty { setOf("org.checkerframework") }
+                .ifEmpty { setOf("org.checkerframework") }) +
+            qualifierNames.map { it.substringBeforeLast('.') }.toSet()
         val checkerModeNote = if (builtin != null) {
             "This run uses the built-in ${builtin.displayName} (`${builtin.processor}`). " +
                 "Apply that checker's annotations, listed below, according to the placement guide; " +
@@ -139,6 +152,13 @@ class ApplicationStage(
         } else {
             "This run uses a synthesized marker qualifier hierarchy. Use only the qualifiers listed below."
         }
+        val freedomVars = policy.promptVariables()
+        val enabledContracts = BuiltinCheckerCatalog.enabledContractAnnotationNames(policy)
+        val enabledDependent = BuiltinCheckerCatalog.enabledDependentQualifierNames(policy)
+        fun simpleNames(names: Collection<String>): String =
+            names.map { "@" + it.substringAfterLast('.') }.sorted().joinToString(", ")
+        val allFrameworkNames = FeatureCatalog.features.filter { it.nameHints.isNotEmpty() }
+            .flatMap { it.nameHints }.toSet()
         val basePrompt = PromptTemplates.render(
             template,
             mapOf(
@@ -152,6 +172,16 @@ class ApplicationStage(
                 "production_globs" to pipeline.validators.SourceRoots.displayGlobs(ctx.productionRoots),
                 "test_roots" to pipeline.validators.SourceRoots.display(ctx.testRoots),
                 "test_globs" to pipeline.validators.SourceRoots.displayGlobs(ctx.testRoots),
+                "freedom_level" to freedomVars.getValue("freedom_level"),
+                "enabled_features" to freedomVars.getValue("enabled_features"),
+                "prohibited_features" to freedomVars.getValue("prohibited_features"),
+                "lattice_rules" to freedomVars.getValue("lattice_rules"),
+                "contract_rules" to freedomVars.getValue("contract_rules"),
+                "dependent_qualifier_rules" to freedomVars.getValue("dependent_qualifier_rules"),
+                "source_shape_rule" to freedomVars.getValue("source_shape_rule"),
+                "enabled_contract_names" to simpleNames(enabledContracts),
+                "enabled_dependent_qualifier_names" to simpleNames(enabledDependent),
+                "forbidden_annotation_names" to simpleNames(allFrameworkNames - enabledContracts - enabledDependent),
             ),
         )
 
@@ -227,7 +257,7 @@ class ApplicationStage(
                 worktree, changed, StageName.APPLICATION, true, true,
                 ctx.productionRoots, ctx.testRoots
             )
-            val astAudit = AstGuard.validate(worktree, changed, lattice, true)
+            val astAudit = AstGuard.validate(worktree, changed, lattice, true, policy)
             if (!pathAudit.valid || !astAudit.valid) {
                 appendViolationEvents(ctx, guardrailEvents, attempt, "filesystem_guard", pathAudit.violations)
                 appendViolationEvents(ctx, guardrailEvents, attempt, "ast_gate", astAudit.violations)

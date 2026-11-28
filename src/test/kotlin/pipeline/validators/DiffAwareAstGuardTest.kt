@@ -203,6 +203,71 @@ class DiffAwareAstGuardTest {
     }
 
     @Test
+    fun `changing an application-added contract expression is signature tampering`() {
+        val annotated = """
+            package com.example;
+
+            import org.checkerframework.framework.qual.RequiresQualifier;
+
+            public class Foo {
+                @RequiresQualifier(expression = "name", qualifier = com.example.qual.Positive.class)
+                public String greet(String name) {
+                    return "hello " + name;
+                }
+            }
+        """.trimIndent()
+        val dir = GitRepos.tempDir("diffaware-contract")
+        try {
+            GitRepos.init(dir, mapOf(fooPath to annotated))
+            modify(dir, fooPath, annotated.replace("expression = \"name\"", "expression = \"other\""))
+
+            val result = DiffAwareAstGuard.validate(
+                dir, listOf(ChangedPath("M", fooPath)), "HEAD", LocalAnnotationPolicy.FROZEN
+            )
+
+            assertTrue(!result.valid, "contract expression added in application is frozen in repair")
+            assertTrue(
+                result.violations.any { it.category == GuardrailViolationCategory.SIGNATURE_TAMPERING },
+                "expected SIGNATURE_TAMPERING, got: ${result.violations}"
+            )
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `changing an application-added bound literal is signature tampering`() {
+        val annotated = """
+            package com.example;
+
+            import org.checkerframework.common.value.qual.IntRange;
+
+            public class Foo {
+                public String greet(@IntRange(from = 1, to = 10) String name) {
+                    return "hello " + name;
+                }
+            }
+        """.trimIndent()
+        val dir = GitRepos.tempDir("diffaware-bound")
+        try {
+            GitRepos.init(dir, mapOf(fooPath to annotated))
+            modify(dir, fooPath, annotated.replace("from = 1, to = 10", "from = 2, to = 20"))
+
+            val result = DiffAwareAstGuard.validate(
+                dir, listOf(ChangedPath("M", fooPath)), "HEAD", LocalAnnotationPolicy.FROZEN
+            )
+
+            assertTrue(!result.valid, "bound literal added in application is frozen in repair")
+            assertTrue(
+                result.violations.any { it.category == GuardrailViolationCategory.SIGNATURE_TAMPERING },
+                "expected SIGNATURE_TAMPERING, got: ${result.violations}"
+            )
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun `test file modification is rejected`() {
         val dir = repo()
         modify(dir, testPath, baselineTest.replace("public void testGreet() {", "public void testGreet() {\n        int x = 1;"))

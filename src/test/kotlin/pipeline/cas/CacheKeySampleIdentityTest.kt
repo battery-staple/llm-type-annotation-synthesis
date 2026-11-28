@@ -30,6 +30,7 @@ import pipeline.stages.CheckerConfig
 import pipeline.stages.CommitHash
 import pipeline.stages.EvalVerdict
 import pipeline.stages.Fqcn
+import pipeline.stages.FreedomLevel
 import pipeline.stages.GuardrailsMode
 import pipeline.stages.IngestionInput
 import pipeline.stages.IngestionStage
@@ -323,6 +324,37 @@ class CacheKeySampleIdentityTest {
             application.computeCacheKey(context(sampleIndex = 0), appInput),
             application.computeCacheKey(context(sampleIndex = 1), appInput)
         )
+    }
+
+    @Test
+    fun `freedom policy forks application and repair cache keys`() {
+        val base = ProjectConfig()
+        val lifted = base.copy(
+            synthesis = base.synthesis.copy(
+                featureLevels = mapOf("requires_qualifier" to "level0"),
+            ),
+        )
+        val dependentOn = base.copy(synthesis = base.synthesis.copy(freedomLevel = FreedomLevel.LEVEL_2))
+
+        val application = ApplicationStage(noopAgent, noopRunner)
+        val appInput = ApplicationInput(ApplicationTarget(parent, File("/nonexistent/application")), lattice())
+        val appBase = application.computeCacheKey(context(0, config = base), appInput)
+        assertNotEquals(appBase, application.computeCacheKey(context(0, config = lifted), appInput))
+        assertNotEquals(appBase, application.computeCacheKey(context(0, config = dependentOn), appInput))
+
+        val repair = RepairStage(noopAgent, noopRunner)
+        val repairInput = RepairInput(
+            target = BlindRepairTarget(parent, File("/nonexistent/repair")),
+            checker = CheckerConfig(
+                missingFile, "demo.qual.DemoChecker", CheckerCategory.BUILTIN_CHECKER,
+                listOf(Fqcn("demo.qual.Demo")),
+            ),
+            initialCheckerErrorsLog = missingFile,
+            annotationsPatch = missingFile,
+        )
+        val repairBase = repair.computeCacheKey(context(0, config = base), repairInput)
+        assertNotEquals(repairBase, repair.computeCacheKey(context(0, config = lifted), repairInput))
+        assertNotEquals(repairBase, repair.computeCacheKey(context(0, config = dependentOn), repairInput))
     }
 
     @Test

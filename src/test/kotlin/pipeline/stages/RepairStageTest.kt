@@ -57,4 +57,56 @@ class RepairStageTest {
             worktree.deleteRecursively()
         }
     }
+
+    @Test
+    fun `diagnostic canonicalization redacts paths but keeps severity file and line`() {
+        val worktree = Files.createTempDirectory("repair-redaction").toFile()
+        try {
+            val raw = "error: [nullness] ${worktree.absolutePath}/src/Foo.java:42: [cast] invalid cast\n"
+            val redacted = sanitizeCheckerLogPaths(worktree, raw)
+            assertTrue(!redacted.contains(worktree.absolutePath), "absolute worktree path must be removed")
+            assertTrue(redacted.contains("error: [nullness]"), "severity and checker category must survive")
+            assertTrue(redacted.contains("src/Foo.java:42"), "file and line must survive")
+            assertTrue(redacted.contains("[cast]"), "error category must survive")
+        } finally {
+            worktree.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `diagnostic canonicalization withholds contract expressions and bound literals`() {
+        val worktree = Files.createTempDirectory("repair-redaction").toFile()
+        try {
+            val raw = """
+                error: [value] src/Foo.java:7: incompatible bounds
+                  found: @IntRange(from = 7, to = 42) on String s
+                  required: @Regex("^secret-[0-9]+$") and @KeyFor("usersTable")
+                  contract: @RequiresQualifier(expression = "s.startsWith(\"secret\")", qualifier = Foo.class)
+            """.trimIndent()
+            val redacted = sanitizeCheckerLogPaths(worktree, raw)
+
+            assertFalse(redacted.contains("42"), "numeric bound must be withheld")
+            assertFalse(redacted.contains("secret-[0-9]+"), "regex pattern must be withheld")
+            assertFalse(redacted.contains("usersTable"), "map name must be withheld")
+            assertFalse(redacted.contains("startsWith"), "contract expression must be withheld")
+            assertTrue(redacted.contains("@IntRange("), "annotation category must survive")
+            assertTrue(redacted.contains("@Regex("), "annotation category must survive")
+            assertTrue(redacted.contains("@KeyFor("), "annotation category must survive")
+            assertTrue(redacted.contains("@RequiresQualifier("), "contract category must survive")
+            assertTrue(redacted.contains("error: [value] src/Foo.java:7"), "location and category must survive")
+        } finally {
+            worktree.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `canonicalization leaves text without known annotations untouched`() {
+        val worktree = Files.createTempDirectory("repair-redaction").toFile()
+        try {
+            val raw = "warning: [nullness] src/Bar.java:3: dereference of possibly-null value on line 3"
+            assertEquals(raw, sanitizeCheckerLogPaths(worktree, raw))
+        } finally {
+            worktree.deleteRecursively()
+        }
+    }
 }

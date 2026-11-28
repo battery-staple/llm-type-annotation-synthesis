@@ -5,12 +5,25 @@ import com.github.javaparser.StaticJavaParser
 import com.github.javaparser.ast.CompilationUnit
 import com.github.javaparser.ast.ImportDeclaration
 import com.github.javaparser.ast.expr.AnnotationExpr
+import com.github.javaparser.ast.expr.ArrayInitializerExpr
+import com.github.javaparser.ast.expr.ClassExpr
+import com.github.javaparser.ast.expr.EnclosedExpr
+import com.github.javaparser.ast.expr.Expression
+import com.github.javaparser.ast.expr.LiteralExpr
+import com.github.javaparser.ast.expr.NameExpr
+import com.github.javaparser.ast.expr.NormalAnnotationExpr
+import com.github.javaparser.ast.expr.SingleMemberAnnotationExpr
+import com.github.javaparser.ast.expr.StringLiteralExpr
+import com.github.javaparser.ast.expr.UnaryExpr
 import com.github.javaparser.ast.type.Type
 import java.io.File
 import pipeline.cas.ChangedPath
+import pipeline.config.EffectiveFreedomPolicy
+import pipeline.config.FeatureCatalog
 import pipeline.stages.AnnotationScanner
 import pipeline.stages.BuiltinCheckerCatalog
 import pipeline.stages.CheckerCategory
+import pipeline.stages.FreedomLevel
 import pipeline.stages.GuardrailViolationCategory
 import pipeline.stages.ScannedPlacement
 import pipeline.stages.SynthesizedLattice
@@ -31,14 +44,20 @@ data class AstAuditResult(
 )
 
 /**
- * Application-stage AST gate: only type annotations and their imports may
- * change. Strips validated TYPE_USE qualifier annotations (plus Checker
- * Framework annotations) and all imports from both ASTs, then requires the
- * normalized trees to be identical.
+ * Application-stage AST gate: only type annotations, policy-enabled declaration
+ * contracts and their imports may change. Strips validated annotations and all
+ * imports from both ASTs, then requires the normalized trees to be identical.
+ *
+ * The framework-annotation allowlist is derived from [FeatureCatalog] name hints
+ * filtered by the effective freedom policy; there is no blanket
+ * `org.checkerframework.*` allowance. A disabled contract or dependent
+ * qualifier cannot be smuggled in by its fully qualified name.
  */
 object AstGuard {
 
     private val suppressionNames = setOf("SuppressWarnings", "AssumeAssertion")
+    private val contractSimpleNames = setOf("RequiresQualifier", "EnsuresQualifier", "EnsuresQualifierIf")
+    private val executableContractExpression = Regex("[A-Za-z_$][A-Za-z0-9_$.]*\\s*\\(|\\bnew\\s|\\blambda\\s")
 
     private val packageInfoAllowedFqns = setOf(
         "org.checkerframework.framework.qual.DefaultQualifier",
@@ -48,6 +67,9 @@ object AstGuard {
     private val packageInfoAllowedSimple = setOf(
         "DefaultQualifier", "DefaultQualifierInHierarchy", "QualifierDefaults"
     )
+
+    /** Legacy callers (and unit tests) get the fully enabled catalog. */
+    private val permissivePolicy = EffectiveFreedomPolicy(FreedomLevel.LEVEL_2, emptyMap())
 
     private fun ensureLanguageLevel() {
         runCatching {
@@ -60,24 +82,28 @@ object AstGuard {
         worktree: File,
         changedPaths: List<ChangedPath>,
         lattice: SynthesizedLattice,
-        allowPackageInfoAddition: Boolean = true
+        allowPackageInfoAddition: Boolean = true,
+        policy: EffectiveFreedomPolicy? = null,
     ): AstAuditResult {
         ensureLanguageLevel()
+        val effectivePolicy = policy ?: permissivePolicy
         val violations = mutableListOf<AstViolation>()
         val builtinQualifiers = if (lattice.checkerCategory == CheckerCategory.BUILTIN_CHECKER) {
             BuiltinCheckerCatalog.get(lattice.processor)?.qualifierNames.orEmpty()
         } else {
             emptyList()
         }
-        val qualifierPackages = (
-            lattice.qualifierClassNames.map { it.packageName } +
-                builtinQualifiers.map { it.substringBeforeLast('.') }
-            ).filter { it.isNotBlank() }.toSet()
-        val qualifierSimple = (
-            lattice.qualifierClassNames.map { it.simpleName } +
-                builtinQualifiers.map { it.substringAfterLast('.') }
-            ).toSet()
-        val qualifierFqns = (lattice.qualifierClassNames.map { it.value } + builtinQualifiers).toSet()
+        val visibleBuiltins = BuiltinCheckerCatalog.visibleQualifierNames(builtinQualifiers, effectivePolicy)
+        // Framework annotations are allowed only when their feature is enabled.
+        val frameworkNames = FeatureCatalog.features
+            .filter { it.nameHints.isNotEmpty() && effectivePolicy.enabled(it.id) }
+            .flatMap { it.nameHints }
+            .toSet()
+
+        val allowedNames = (lattice.qualifierClassNames.map { it.value } + visibleBuiltins + frameworkNames).toSet()
+        val allowedSimple = allowedNames.map { it.substringAfterLast('.') }.toSet()
+        val qualifierPackages = allowedNames.map { it.substringBeforeLast('.') }
+            .filter { it.isNotBlank() }.toSet()
 
         for (cp in changedPaths) {
             val relPath = cp.path.replace('\\', '/')
@@ -158,12 +184,10 @@ object AstGuard {
             }
 
             checkAddedImports(original, modified, qualifierPackages, relPath, violations)
-            checkAddedAnnotations(
-                original, modified, qualifierSimple, qualifierFqns, relPath, violations
-            )
+            checkAddedAnnotations(original, modified, allowedNames, allowedSimple, relPath, violations)
 
-            val strippedOriginal = stripForComparison(original, qualifierSimple, qualifierFqns)
-            val strippedModified = stripForComparison(modified, qualifierSimple, qualifierFqns)
+            val strippedOriginal = stripForComparison(original, allowedNames, allowedSimple)
+            val strippedModified = stripForComparison(modified, allowedNames, allowedSimple)
             if (normalize(strippedOriginal.toString()) != normalize(strippedModified.toString())) {
                 violations += AstViolation(
                     GuardrailViolationCategory.EXECUTABLE_EDIT, relPath, null,
@@ -175,7 +199,7 @@ object AstGuard {
 
         val placements = runCatching {
             val changedSet = changedPaths.map { it.path.replace('\\', '/') }.toSet()
-            AnnotationScanner.scan(worktree, qualifierSimple)
+            AnnotationScanner.scan(worktree, allowedSimple)
                 .filter { it.filePath in changedSet }
         }.getOrDefault(emptyList())
 
@@ -276,8 +300,8 @@ object AstGuard {
     private fun checkAddedAnnotations(
         original: CompilationUnit,
         modified: CompilationUnit,
-        qualifierSimple: Set<String>,
-        qualifierFqns: Set<String>,
+        allowedNames: Set<String>,
+        allowedSimple: Set<String>,
         relPath: String,
         violations: MutableList<AstViolation>
     ) {
@@ -293,8 +317,7 @@ object AstGuard {
         added.forEach { annotation ->
             val name = annotation.nameAsString
             val simple = name.substringAfterLast('.')
-            val allowlisted = name in qualifierFqns || simple in qualifierSimple ||
-                name.startsWith("org.checkerframework.")
+            val allowlisted = name in allowedNames || simple in allowedSimple
             if (!allowlisted) {
                 val line = annotation.range.map { it.begin.line }.orElse(null)
                 val category = if (simple in suppressionNames) {
@@ -310,39 +333,85 @@ object AstGuard {
                 }
                 violations += AstViolation(
                     category, relPath, line,
-                    "Added annotation '$name' is not a synthesized lattice qualifier " +
+                    "Added annotation '$name' is not enabled by the effective freedom policy " +
                         "(parent: ${annotation.parentNode.map { it.javaClass.simpleName }.orElse("unknown")})"
                 )
+                return@forEach
+            }
+            checkArgumentShapes(annotation, relPath, violations)
+        }
+    }
+
+    /**
+     * Annotation arguments must be compile-time constants. Method calls, object
+     * creation, field access, casts and similar executable expressions never
+     * belong in a bound or contract expression.
+     */
+    private fun checkArgumentShapes(
+        annotation: AnnotationExpr,
+        relPath: String,
+        violations: MutableList<AstViolation>
+    ) {
+        val values: List<Expression> = when (annotation) {
+            is NormalAnnotationExpr -> annotation.pairs.map { it.value }
+            is SingleMemberAnnotationExpr -> listOf(annotation.memberValue)
+            else -> emptyList()
+        }
+        if (values.isEmpty()) return
+        val line = annotation.range.map { it.begin.line }.orElse(null)
+        if (values.any { isExecutableArgument(it) }) {
+            violations += AstViolation(
+                GuardrailViolationCategory.EXECUTABLE_EDIT, relPath, line,
+                "Annotation '${annotation.nameAsString}' has an executable argument " +
+                    "(method call, object creation, field access or cast); bounds and " +
+                    "contracts must be literal constants"
+            )
+        }
+        if (annotation.nameAsString.substringAfterLast('.') in contractSimpleNames) {
+            values.filterIsInstance<StringLiteralExpr>().forEach { literal ->
+                if (executableContractExpression.containsMatchIn(literal.value)) {
+                    violations += AstViolation(
+                        GuardrailViolationCategory.EXECUTABLE_EDIT, relPath, line,
+                        "Contract expression must be a symbolic expression, not executable code: ${literal.value}"
+                    )
+                }
             }
         }
     }
 
+    private fun isExecutableArgument(expr: Expression): Boolean = when (expr) {
+        is LiteralExpr -> false
+        is ClassExpr -> false
+        is NameExpr -> false
+        is UnaryExpr -> isExecutableArgument(expr.expression)
+        is EnclosedExpr -> isExecutableArgument(expr.inner)
+        is ArrayInitializerExpr -> expr.values.any { isExecutableArgument(it) }
+        else -> true
+    }
+
     private fun stripForComparison(
         cu: CompilationUnit,
-        qualifierSimple: Set<String>,
-        qualifierFqns: Set<String>
+        allowedNames: Set<String>,
+        allowedSimple: Set<String>
     ): CompilationUnit {
         val copy = cu.clone()
         copy.imports.clear()
         copy.findAll(AnnotationExpr::class.java)
-            .filter { isStrippable(it, qualifierSimple, qualifierFqns) }
+            .filter { isStrippable(it, allowedNames, allowedSimple) }
             .forEach { it.remove() }
         return copy
     }
 
     private fun isStrippable(
         annotation: AnnotationExpr,
-        qualifierSimple: Set<String>,
-        qualifierFqns: Set<String>
+        allowedNames: Set<String>,
+        allowedSimple: Set<String>
     ): Boolean {
         val name = annotation.nameAsString
         val simple = name.substringAfterLast('.')
-        // Only validated lattice TYPE_USE qualifiers (by simple or fully
-        // qualified name) and Checker Framework annotations are stripped.
-        // Arbitrary declaration annotations are intentionally left in place so
-        // the structural comparison rejects them.
-        return name in qualifierFqns || simple in qualifierSimple ||
-            name.startsWith("org.checkerframework.")
+        // Only policy-enabled annotations are stripped. Arbitrary declaration
+        // annotations remain so the structural comparison rejects them.
+        return name in allowedNames || simple in allowedSimple
     }
 
     internal fun normalize(text: String): String =
