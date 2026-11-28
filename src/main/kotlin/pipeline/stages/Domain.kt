@@ -235,11 +235,17 @@ data class ArtifactsManifest(
 
 // --- Strongly-Typed Agent Transcript & Event Models ---
 
+/**
+ * Token spend for one LLM call. [totalTokens] always includes [reasoningTokens]:
+ * providers that expose reasoning separately report it as an addition to the
+ * prompt/completion total, so callers must add it when constructing usage.
+ */
 @Serializable
 data class TokenUsage(
     @SerialName("prompt_tokens") val promptTokens: Int = 0,
     @SerialName("completion_tokens") val completionTokens: Int = 0,
-    @SerialName("total_tokens") val totalTokens: Int = 0
+    @SerialName("total_tokens") val totalTokens: Int = 0,
+    @SerialName("reasoning_tokens") val reasoningTokens: Int = 0
 )
 
 @Serializable
@@ -252,7 +258,9 @@ data class AgentTranscriptEvent(
     @SerialName("tool_result") val toolResult: String? = null,
     val content: String? = null,
     @SerialName("token_usage") val tokenUsage: TokenUsage? = null,
-    @SerialName("reasoning_tokens") val reasoningTokens: Int? = null
+    @SerialName("reasoning_tokens") val reasoningTokens: Int? = null,
+    /** Wall-clock time from this call's STEP_START to its STEP_FINISH. Null for non-step events. */
+    @SerialName("latency_ms") val latencyMs: Long? = null
 )
 
 data class RunContext(
@@ -277,7 +285,9 @@ data class RunContext(
     val stepId: String = "",
     val stepNumber: Int = 0,
     val attemptNumber: Int = 1,
-    val stageName: StageName? = null
+    val stageName: StageName? = null,
+    /** Stable repository identity from the benchmark manifest, when known. */
+    val repoId: String? = null
 )
 
 // Stage implementations pass only agentWorkspaceDir (or a dedicated subdirectory)

@@ -1,6 +1,66 @@
 package pipeline.db
 
 object Schema {
+    /**
+     * The step summary view. Kept as its own constant so the token-accounting
+     * migration can rebuild it in-place (see SQLiteDatabaseManager); otherwise a
+     * connection opened outside the manager's constructor would leave the view
+     * dropped after the migration ALTERs the underlying tables.
+     */
+    val STEP_SUMMARIES_VIEW_DDL: String = """
+CREATE VIEW IF NOT EXISTS v_step_summaries AS
+SELECT
+    st.step_id,
+    st.run_id,
+    st.step_number,
+    st.attempt_number,
+    st.step_name,
+    st.success,
+    st.cache_hit,
+    st.started_at,
+    st.completed_at,
+    COALESCE(t.turns_taken, 0) AS turns_taken,
+    COALESCE(llm.total_prompt_tokens, 0) AS total_prompt_tokens,
+    COALESCE(llm.total_completion_tokens, 0) AS total_completion_tokens,
+    COALESCE(llm.total_reasoning_tokens, 0) AS total_reasoning_tokens,
+    -- total_tokens already includes reasoning — never add it a second time.
+    COALESCE(llm.total_tokens, 0) AS total_tokens,
+    COALESCE(st.unmetered_steps, 0) AS unmetered_steps,
+    COALESCE(c.checker_invocations, 0) AS checker_invocations,
+    COALESCE(tr.test_invocations, 0) AS test_invocations,
+    COALESCE(cd.diagnostic_count, 0) AS checker_diagnostic_count
+FROM step_trajectories st
+LEFT JOIN (
+    SELECT step_id, MAX(turn_index) AS turns_taken
+    FROM agent_turns
+    GROUP BY step_id
+) t ON st.step_id = t.step_id
+LEFT JOIN (
+    SELECT step_id, SUM(prompt_tokens) AS total_prompt_tokens,
+           SUM(completion_tokens) AS total_completion_tokens,
+           SUM(reasoning_tokens) AS total_reasoning_tokens,
+           SUM(total_tokens) AS total_tokens
+    FROM llm_invocations
+    WHERE step_id IS NOT NULL
+    GROUP BY step_id
+) llm ON st.step_id = llm.step_id
+LEFT JOIN (
+    SELECT step_id, COUNT(*) AS checker_invocations
+    FROM checker_runs
+    GROUP BY step_id
+) c ON st.step_id = c.step_id
+LEFT JOIN (
+    SELECT step_id, COUNT(*) AS test_invocations
+    FROM test_runs
+    GROUP BY step_id
+) tr ON st.step_id = tr.step_id
+LEFT JOIN (
+    SELECT step_id, COUNT(*) AS diagnostic_count
+    FROM checker_diagnostics
+    GROUP BY step_id
+) cd ON st.step_id = cd.step_id;
+""".trim()
+
     val DDL: String = """
 -- Evaluated Git Repositories
 CREATE TABLE IF NOT EXISTS repositories (
@@ -70,6 +130,7 @@ CREATE TABLE IF NOT EXISTS step_trajectories (
     diff_patch TEXT,
     compiler_diagnostics TEXT,
     agent_transcript JSON,
+    unmetered_steps INTEGER NOT NULL DEFAULT 0,
     started_at TIMESTAMP,
     completed_at TIMESTAMP,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -275,6 +336,7 @@ CREATE TABLE IF NOT EXISTS llm_invocations (
     prompt_tokens INTEGER NOT NULL,
     completion_tokens INTEGER NOT NULL,
     total_tokens INTEGER NOT NULL,
+    reasoning_tokens INTEGER NOT NULL DEFAULT 0,
     latency_ms INTEGER NOT NULL,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
@@ -492,52 +554,6 @@ LEFT JOIN latest_final_checker fc ON r.run_id = fc.run_id
 LEFT JOIN regression reg ON r.run_id = reg.run_id
 LEFT JOIN unit u ON r.run_id = u.run_id;
 
-CREATE VIEW IF NOT EXISTS v_step_summaries AS
-SELECT
-    st.step_id,
-    st.run_id,
-    st.step_number,
-    st.attempt_number,
-    st.step_name,
-    st.success,
-    st.cache_hit,
-    st.started_at,
-    st.completed_at,
-    COALESCE(t.turns_taken, 0) AS turns_taken,
-    COALESCE(llm.total_prompt_tokens, 0) AS total_prompt_tokens,
-    COALESCE(llm.total_completion_tokens, 0) AS total_completion_tokens,
-    COALESCE(llm.total_tokens, 0) AS total_tokens,
-    COALESCE(c.checker_invocations, 0) AS checker_invocations,
-    COALESCE(tr.test_invocations, 0) AS test_invocations,
-    COALESCE(cd.diagnostic_count, 0) AS checker_diagnostic_count
-FROM step_trajectories st
-LEFT JOIN (
-    SELECT step_id, MAX(turn_index) AS turns_taken
-    FROM agent_turns
-    GROUP BY step_id
-) t ON st.step_id = t.step_id
-LEFT JOIN (
-    SELECT step_id, SUM(prompt_tokens) AS total_prompt_tokens,
-           SUM(completion_tokens) AS total_completion_tokens,
-           SUM(total_tokens) AS total_tokens
-    FROM llm_invocations
-    WHERE step_id IS NOT NULL
-    GROUP BY step_id
-) llm ON st.step_id = llm.step_id
-LEFT JOIN (
-    SELECT step_id, COUNT(*) AS checker_invocations
-    FROM checker_runs
-    GROUP BY step_id
-) c ON st.step_id = c.step_id
-LEFT JOIN (
-    SELECT step_id, COUNT(*) AS test_invocations
-    FROM test_runs
-    GROUP BY step_id
-) tr ON st.step_id = tr.step_id
-LEFT JOIN (
-    SELECT step_id, COUNT(*) AS diagnostic_count
-    FROM checker_diagnostics
-    GROUP BY step_id
-) cd ON st.step_id = cd.step_id;
+${STEP_SUMMARIES_VIEW_DDL}
 """
 }

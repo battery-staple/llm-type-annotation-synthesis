@@ -4,7 +4,13 @@ import java.io.File
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.yield
 import kotlinx.serialization.json.JsonPrimitive
 import pipeline.config.BuildSection
 import pipeline.config.ProjectConfig
@@ -25,7 +31,7 @@ import pipeline.ports.TestStatus
 
 class ApplicationStageFailureTelemetryTest {
 
-    private class RecordingDatabase : DatabasePort {
+    private open class RecordingDatabase : DatabasePort {
         val projections = mutableListOf<TelemetryProjection>()
 
         override suspend fun recordRunStart(run: EvaluationRunRecord) = Unit
@@ -99,6 +105,7 @@ class ApplicationStageFailureTelemetryTest {
                 eventType = AgentEventType.STEP_FINISH,
                 turnIndex = 2,
                 tokenUsage = TokenUsage(promptTokens = 120, completionTokens = 30, totalTokens = 150),
+                latencyMs = 9876L,
             ),
         )
         val guardrailEvent = GuardrailEventRecord(
@@ -125,7 +132,7 @@ class ApplicationStageFailureTelemetryTest {
         )
 
         recordApplicationFailureTelemetry(
-            database, ctx, transcript, 9876L,
+            database, ctx, transcript,
             guardrailEvents = listOf(guardrailEvent),
             checkerRuns = listOf(checkerRun),
             checkerDiagnostics = listOf(diagnostic),
@@ -160,5 +167,78 @@ class ApplicationStageFailureTelemetryTest {
         assertEquals(listOf(diagnostic), projection.checkerDiagnostics)
         assertEquals(listOf(testRun), projection.testRuns)
         assertEquals(listOf(testExecution), projection.testExecutions)
+    }
+
+    @Test
+    fun `stage recorder writes one invocation even across repeated calls and a thrown exception`() = runBlocking {
+        val database = RecordingDatabase()
+        val ctx = context(database)
+        val transcript = listOf(
+            AgentTranscriptEvent(
+                timestamp = "2026-01-01T00:00:00Z",
+                eventType = AgentEventType.STEP_FINISH,
+                turnIndex = 1,
+                tokenUsage = TokenUsage(promptTokens = 10, completionTokens = 2, totalTokens = 12),
+                latencyMs = 33L,
+            ),
+        )
+        val recorder = StageTelemetryRecorder(
+            ctx, StageName.APPLICATION, ctx.config.model.applicationModel, transcript
+        )
+        val thrown = runCatching {
+            try {
+                throw IllegalStateException("stage failed")
+            } finally {
+                recorder.record()
+            }
+        }.exceptionOrNull()
+        assertTrue(thrown is IllegalStateException)
+
+        // A later call (e.g. a stage's finally after a failure path) must be a no-op.
+        recorder.record(TelemetryProjection(agentTurns = AgentTelemetry.turns(ctx, StageName.APPLICATION, transcript)))
+
+        assertEquals(1, database.projections.size)
+        assertEquals(1, database.projections.single().llmInvocations.size)
+        assertEquals(33L, database.projections.single().llmInvocations.single().latencyMs)
+    }
+
+    @Test
+    fun `stage recorder flushes invocations even when the coroutine is cancelled`() = runBlocking {
+        val database = object : RecordingDatabase() {
+            override suspend fun recordStageTelemetry(projection: TelemetryProjection) {
+                // Without NonCancellable this suspension throws immediately on a
+                // cancelled coroutine, so the invocation row would be lost.
+                yield()
+                super.recordStageTelemetry(projection)
+            }
+        }
+        val ctx = context(database)
+        val transcript = listOf(
+            AgentTranscriptEvent(
+                timestamp = "2026-01-01T00:00:00Z",
+                eventType = AgentEventType.STEP_FINISH,
+                turnIndex = 1,
+                tokenUsage = TokenUsage(promptTokens = 10, completionTokens = 2, totalTokens = 12),
+                latencyMs = 33L,
+            ),
+        )
+        val recorder = StageTelemetryRecorder(
+            ctx, StageName.APPLICATION, ctx.config.model.applicationModel, transcript
+        )
+        // Wait until the coroutine has actually entered its try block: a cancel
+        // delivered before it starts would skip the finally entirely.
+        val started = CompletableDeferred<Unit>()
+        val job = launch(Dispatchers.Default) {
+            try {
+                started.complete(Unit)
+                delay(Long.MAX_VALUE)
+            } finally {
+                recorder.record()
+            }
+        }
+        started.await()
+        job.cancelAndJoin()
+        assertEquals(1, database.projections.size)
+        assertEquals(1, database.projections.single().llmInvocations.size)
     }
 }

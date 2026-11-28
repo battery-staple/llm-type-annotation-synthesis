@@ -1,7 +1,10 @@
 package pipeline.stages
 
 import mu.KotlinLogging
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import kotlinx.serialization.builtins.ListSerializer
@@ -23,12 +26,69 @@ import pipeline.db.QualifierRecord
 import pipeline.db.SynthesisRunRecord
 import pipeline.db.TelemetryProjection
 import pipeline.ports.AgentRunner
+import pipeline.ports.DatabasePort
 import pipeline.ports.JavacCompiler
 import pipeline.util.FileOps
 import pipeline.util.Hashing
 import pipeline.util.PipelineJson
 
 private val logger = KotlinLogging.logger {}
+
+/**
+ * Flushes a stage's accumulated telemetry exactly once, whatever path execute()
+ * takes: success, discard, transient failure, halt, or any thrown exception.
+ *
+ * Callers pass a projection carrying stage-specific data; the invocation rows
+ * are always (re)derived from the accumulated transcript so no caller can
+ * accidentally record them twice. When neither the projection nor the
+ * transcript has anything to persist, the write is skipped entirely.
+ */
+internal class StageTelemetryRecorder(
+    private val ctx: RunContext,
+    private val stage: StageName,
+    private val model: String,
+    private val transcript: List<AgentTranscriptEvent> = emptyList(),
+    private val database: DatabasePort = ctx.database,
+) {
+    private var recorded = false
+
+    suspend fun record(projection: TelemetryProjection = TelemetryProjection()) {
+        if (recorded) return
+        val invocations = AgentTelemetry.llmInvocations(ctx, stage, transcript, model)
+        if (invocations.isEmpty() && projection == TelemetryProjection()) return
+        // record() is invoked from the stage's finally block. On cancellation the
+        // first suspension inside recordStageTelemetry would otherwise throw
+        // before the write, losing the accumulated invocations. Match the run
+        // finalization pattern and make the flush cancellation-immune.
+        withContext(NonCancellable) {
+            database.recordStageTelemetry(projection.copy(llmInvocations = invocations))
+        }
+        // Only a successful write counts as recorded, so the caller's finally
+        // path can retry if this write fails. The transaction rolls back on
+        // failure, so a retry cannot produce a duplicate row.
+        recorded = true
+    }
+}
+
+/**
+ * Hands the sum of `AgentRunResult.unmeteredSteps` from a stage to the orchestrator's
+ * step record. `StageResult` has no field for it, so this keyed side channel is
+ * drained immediately after execute() returns; the key includes run and step so
+ * concurrent stage attempts cannot mix their counts.
+ */
+internal object StageUnmeteredSteps {
+    private val values = ConcurrentHashMap<String, Int>()
+
+    private fun key(runId: RunId, stepId: String): String = "${runId.value}::$stepId"
+
+    fun add(runId: RunId, stepId: String, steps: Int) {
+        if (steps <= 0) return
+        values.merge(key(runId, stepId), steps, Int::plus)
+    }
+
+    fun drain(runId: RunId, stepId: String): Int =
+        values.remove(key(runId, stepId)) ?: 0
+}
 
 /**
  * Type lattice synthesis stage (Level 0: pure marker qualifier hierarchy, zero helpers).
@@ -71,6 +131,26 @@ class SynthesisStage(
     }
 
     override suspend fun execute(ctx: RunContext, input: SynthesisInput): StageResult<SynthesizedLattice> {
+        val state = SynthesisTelemetryState()
+        val recorder = StageTelemetryRecorder(
+            ctx, StageName.SYNTHESIS, ctx.config.model.synthesisModel, state.fullTranscript
+        )
+        return try {
+            executeImpl(ctx, input, state, recorder)
+        } finally {
+            StageUnmeteredSteps.add(ctx.runId, ctx.stepId, state.unmeteredSteps)
+            // Covers transient failures, halts and any thrown exception. On
+            // success executeImpl has already recorded, so this is a no-op.
+            recorder.record(state.projection())
+        }
+    }
+
+    private suspend fun executeImpl(
+        ctx: RunContext,
+        input: SynthesisInput,
+        state: SynthesisTelemetryState,
+        recorder: StageTelemetryRecorder,
+    ): StageResult<SynthesizedLattice> {
         val startedMs = System.currentTimeMillis()
         val key = computeCacheKey(ctx, input)
         val template = runCatching { PromptTemplates.load("synthesis.md") }.getOrElse {
@@ -129,8 +209,8 @@ class SynthesisStage(
             ),
         )
 
-        val fullTranscript = mutableListOf<AgentTranscriptEvent>()
-        val compilationEvents = mutableListOf<CompilationEventRecord>()
+        val fullTranscript = state.fullTranscript
+        val compilationEvents = state.compilationEvents
         var stepsTaken = 0
         var attempt = 0
         var prompt = basePrompt
@@ -158,6 +238,7 @@ class SynthesisStage(
                 environment,
             )
             stepsTaken += runResult.stepsCounted
+            state.unmeteredSteps += runResult.unmeteredSteps
             fullTranscript += runResult.transcript
             agentStartupFailure(runResult)?.let { failure ->
                 DiscardedAttemptRecorder.record(
@@ -384,15 +465,8 @@ class SynthesisStage(
             },
             compilationEvents = compilationEvents.toList(),
             agentTurns = AgentTelemetry.turns(ctx, StageName.SYNTHESIS, fullTranscript),
-            llmInvocations = AgentTelemetry.llmInvocations(
-                ctx,
-                StageName.SYNTHESIS,
-                fullTranscript,
-                ctx.config.model.synthesisModel,
-                durationMs,
-            ),
         )
-        ctx.database.recordStageTelemetry(projection)
+        recorder.record(projection)
 
         logger.info {
             "synthesis complete: processor=$processor category=${checkerCategoryName(category)} " +
@@ -598,6 +672,17 @@ class SynthesisStage(
     companion object {
         const val SYNTHESIS_METADATA = "synthesis_metadata.json"
     }
+}
+
+/** Telemetry accumulated across synthesis attempts, flushed once by [StageTelemetryRecorder]. */
+private class SynthesisTelemetryState {
+    val fullTranscript = mutableListOf<AgentTranscriptEvent>()
+    val compilationEvents = mutableListOf<CompilationEventRecord>()
+    var unmeteredSteps: Int = 0
+
+    fun projection(): TelemetryProjection = TelemetryProjection(
+        compilationEvents = compilationEvents.toList(),
+    )
 }
 
 internal fun freedomLevelName(level: FreedomLevel): String = when (level) {

@@ -229,6 +229,115 @@
     return Number(n).toLocaleString();
   }
 
+  // ---- Token accounting: one source of truth for every token display ----
+  // The server aggregates llm_invocations once (including triage calls that
+  // have no step_id) into run.token_accounting. llm_stats is a legacy alias.
+  function asNum(value) {
+    const n = Number(value);
+    return Number.isFinite(n) ? n : 0;
+  }
+
+  // Unlike asNum(), this keeps a recorded 0 distinct from "no data", so a
+  // zero-token run is not silently replaced by stale legacy view columns.
+  function numOrNull(value) {
+    if (value === null || value === undefined || value === "") return null;
+    const n = Number(value);
+    return Number.isFinite(n) ? n : null;
+  }
+
+  function zeroTokens() {
+    return { calls: 0, prompt: 0, completion: 0, reasoning: 0, total: 0, latency: 0, unmetered: 0 };
+  }
+
+  function tokenAccounting(run) {
+    const a = run?.token_accounting || run?.llm_stats || {};
+    const prompt = asNum(a.prompt_tokens);
+    const completion = asNum(a.completion_tokens);
+    const reasoning = asNum(a.reasoning_tokens);
+    return {
+      calls: asNum(a.llm_calls),
+      prompt,
+      completion,
+      reasoning,
+      total: numOrNull(a.total_tokens) ?? prompt + completion + reasoning,
+      latency: asNum(a.total_latency_ms),
+      unmetered: asNum(a.unmetered_steps),
+      byStage: a.by_stage || {},
+    };
+  }
+
+  function stepTokens(step) {
+    const a = step?.token_accounting || {};
+    const prompt = numOrNull(a.prompt_tokens) ?? numOrNull(step?.total_prompt_tokens) ?? 0;
+    const completion = numOrNull(a.completion_tokens) ?? numOrNull(step?.total_completion_tokens) ?? 0;
+    const reasoning = numOrNull(a.reasoning_tokens) ?? numOrNull(step?.total_reasoning_tokens) ?? 0;
+    return {
+      calls: numOrNull(a.llm_calls) ?? numOrNull(step?.llm_calls) ?? 0,
+      prompt,
+      completion,
+      reasoning,
+      total: numOrNull(a.total_tokens) ?? numOrNull(step?.total_tokens) ?? prompt + completion + reasoning,
+      latency: numOrNull(a.total_latency_ms) ?? 0,
+      unmetered: numOrNull(a.unmetered_steps) ?? numOrNull(step?.unmetered_steps) ?? 0,
+    };
+  }
+
+  function stageTokens(run, stageName) {
+    const row = tokenAccounting(run).byStage[stageName];
+    // Unmetered steps live on step_trajectories, not on llm_invocations, so a
+    // by-stage token bucket cannot carry them. Sum the stage's steps instead.
+    const unmetered = (run?.steps || [])
+      .filter((s) => s.step_name === stageName)
+      .reduce((sum, s) => sum + (numOrNull(s.token_accounting?.unmetered_steps) ?? numOrNull(s.unmetered_steps) ?? 0), 0);
+    if (row && numOrNull(row.total_tokens) !== null) {
+      return {
+        calls: asNum(row.llm_calls),
+        prompt: asNum(row.prompt_tokens),
+        completion: asNum(row.completion_tokens),
+        reasoning: asNum(row.reasoning_tokens),
+        total: asNum(row.total_tokens),
+        latency: asNum(row.total_latency_ms),
+        unmetered,
+      };
+    }
+    const step = latestStep(run, stageName);
+    if (!step) return zeroTokens();
+    const tokens = stepTokens(step);
+    return { ...tokens, unmetered: Math.max(unmetered, tokens.unmetered) };
+  }
+
+  function tokensTooltip(t) {
+    const breakdown =
+      `Total LLM tokens: ${fmtNum(t.total)} ` +
+      `(prompt ${fmtNum(t.prompt)} + completion ${fmtNum(t.completion)} + reasoning ${fmtNum(t.reasoning)}). ` +
+      `Reasoning is included in the total`;
+    // Legacy step rows can contribute a token total without a call count; never
+    // claim "across 0 recorded calls" next to a non-zero total.
+    return t.calls > 0
+      ? `${breakdown}, across ${fmtNum(t.calls)} recorded ${t.calls === 1 ? "call" : "calls"}.`
+      : `${breakdown}.`;
+  }
+
+  const UNMETERED_TOOLTIP =
+    "Agent steps that consumed provider calls but reported no token usage. " +
+    "A 0-token run with unmetered steps is not a free run.";
+
+  function tokensHtml(t, extra = "") {
+    return `<span title="${esc(tokensTooltip(t) + (extra ? " " + extra : ""))}">${esc(fmtNum(t.total))} tokens</span>`;
+  }
+
+  function unmeteredBadge(t) {
+    if (!t.unmetered) return "";
+    return `<span class="badge badge-yellow" title="${esc(UNMETERED_TOOLTIP)}">${esc(fmtNum(t.unmetered))} unmetered step${t.unmetered === 1 ? "" : "s"}</span>`;
+  }
+
+  function legacyLatencyWarning(run, t) {
+    if (!t.latency || !run?.started_at || !run?.completed_at) return "";
+    const duration = new Date(run.completed_at) - new Date(run.started_at);
+    if (!Number.isFinite(duration) || duration <= 0 || t.latency <= duration * 1.5) return "";
+    return " Older runs repeated the whole-stage duration on every call, so this sum can exceed wall-clock time.";
+  }
+
   function fmtBytes(bytes) {
     if (bytes === null || bytes === undefined) return "-";
     if (bytes < 1024) return `${bytes} B`;
@@ -960,7 +1069,7 @@
         sorted.sort((a, b) => String(a.benchmark_id || "").localeCompare(String(b.benchmark_id || "")) || compareNewest(a, b));
         break;
       case "tokens_desc":
-        sorted.sort((a, b) => (b.llm_stats?.total_tokens || 0) - (a.llm_stats?.total_tokens || 0) || compareNewest(a, b));
+        sorted.sort((a, b) => tokenAccounting(b).total - tokenAccounting(a).total || compareNewest(a, b));
         break;
       case "duration_desc":
         sorted.sort((a, b) => runDurationMs(b) - runDurationMs(a) || compareNewest(a, b));
@@ -1429,7 +1538,7 @@
     }).join("");
 
     const triageMode = r.key_config?.triage_mode || "manifest";
-    const tokens = r.llm_stats?.total_tokens ? `${fmtNum(r.llm_stats.total_tokens)} tok` : "0 tok";
+    const runTokens = tokenAccounting(r);
     const reasonShowsTriage = Boolean(outcome.reasonLabel) && outcome.kind === "triage_skipped";
     const triageStatus = effectiveTriageStatus(r);
     const triageMeta = triageStatus !== "unknown" ? triageStatusMeta(triageStatus) : null;
@@ -1450,7 +1559,7 @@
           ${facetBadge("triageMode", triageMode, "badge-muted", triageMode, `Triage mode: ${triageMode}`, false)}
           ${facetBadge("guardrails", effectiveGuardrails(r), "badge-muted", effectiveGuardrails(r), `Guardrails mode: ${effectiveGuardrails(r)}`, false)}
           ${facetBadge("verificationScope", effectiveVerificationScope(r), "badge-muted", effectiveVerificationScope(r), `Verification scope: ${effectiveVerificationScope(r)}`, false)}
-          <span class="muted" style="font-size:11px;" title="Total LLM tokens across all stages">${esc(tokens)}</span>
+          <span class="muted" style="font-size:11px;">${tokensHtml(runTokens, "Total LLM tokens across all stages, including triage.")}${unmeteredBadge(runTokens)}</span>
         </div>
         <div class="run-card-dots">${dots}</div>
       </div>
@@ -1512,7 +1621,16 @@
       const runs = item.runs;
       const first = runs[0];
       const repoLabel = (first.benchmark_id || "").replace(/-[0-9a-f]{6,}$/i, "") || first.repo_name || "crawl";
-      const totalTokens = runs.reduce((acc, r) => acc + (r.llm_stats?.total_tokens || 0), 0);
+      const batchTokens = runs.reduce((acc, r) => {
+        const t = tokenAccounting(r);
+        acc.total += t.total;
+        acc.prompt += t.prompt;
+        acc.completion += t.completion;
+        acc.reasoning += t.reasoning;
+        acc.calls += t.calls;
+        acc.unmetered += t.unmetered;
+        return acc;
+      }, zeroTokens());
       const outcomes = runs.map((r) => deriveOutcome(r));
       const passCount = outcomes.filter((o) => o.key === "full_success" || o.key === "partial_success_regression_only").length;
       const failCount = outcomes.filter((o) => o.kind === "evaluated" && o.key !== "full_success" && o.key !== "partial_success_regression_only").length;
@@ -1557,7 +1675,7 @@
             <div class="run-card-id" title="Batch ID: ${esc(item.batchId)}">${esc(item.batchId.slice(0, 8))} &middot; ${esc(fmtTs(first.started_at))}</div>
             <div class="run-card-meta">
               ${summaryPills}
-              <span class="muted" style="font-size:11px;">${esc(fmtNum(totalTokens))} tok</span>
+              <span class="muted" style="font-size:11px;">${tokensHtml(batchTokens, "Summed across every run in this batch, including triage.")}${unmeteredBadge(batchTokens)}</span>
             </div>
           </div>
           ${childrenHtml}
@@ -1671,19 +1789,16 @@
     $("hdrRunId").textContent = r.run_id;
     $("hdrRunId").onclick = () => copyText(r.run_id, $("hdrRunId"));
 
-    const totalTokens = (r.steps || []).reduce((acc, s) => acc + (s.total_tokens || 0), 0);
-    const totalLatency = (r.steps || []).reduce(
-      (acc, s) => acc + (s.llm_invocations || []).reduce((a, i) => a + (i.latency_ms || 0), 0),
-      0
-    );
+    const runTokens = tokenAccounting(r);
 
     const runDuration = durationHtml(r.started_at, r.completed_at, r.status === "running" && !r.completed_at);
     const retries = retryTotals(r);
 
     $("hdrMetrics").innerHTML = `
       <span>Duration: <strong>${runDuration}</strong></span>
-      <span>Tokens: <strong>${esc(fmtNum(totalTokens))}</strong></span>
-      <span>LLM Latency: <strong>${esc(fmtNum(totalLatency))} ms</strong></span>
+      <span title="${esc(tokensTooltip(runTokens))}">Tokens: <strong>${tokensHtml(runTokens)}</strong> <span class="muted">(${esc(fmtNum(runTokens.prompt))} + ${esc(fmtNum(runTokens.completion))} + ${esc(fmtNum(runTokens.reasoning))} reasoning)</span></span>
+      ${unmeteredBadge(runTokens)}
+      <span title="Sum of latency_ms recorded for each LLM call.${esc(legacyLatencyWarning(r, runTokens))}">LLM Latency (sum of calls): <strong>${esc(fmtNum(runTokens.latency))} ms</strong>${legacyLatencyWarning(r, runTokens) ? " <span class=\"badge badge-yellow\">legacy inflation possible</span>" : ""}</span>
       ${r.remaining_type_errors !== null && r.remaining_type_errors !== undefined ? `<span>Remaining Errors: <strong>${esc(r.remaining_type_errors)}</strong></span>` : ""}
       ${(r.retry_events || []).length ? `<span title="Orchestrator retries of a whole stage (retry_events): a failed attempt that was followed by another.">Stage retries: <strong>${retries.stageRetries}</strong> · final stage failures: <strong>${retries.finalStageFailures}</strong></span>` : ""}
       ${retries.known ? `<span title="Agent sessions are runAgent() calls inside a stage attempt; sessions after the first are feedback retries, not stage retries.">Agent sessions: <strong>${retries.sessions}</strong> · session retries: <strong>${retries.sessionRetries}</strong></span>` : ""}
@@ -1923,11 +2038,13 @@
     const attempts = (state.runDetail.steps || []).filter((s) => s.step_name === step.step_name);
     const sess = sessionStats(step);
     const turns = totalTurns(step) ?? step.turns_taken;
-    $("stageStats").textContent = [
-      `stage attempt ${step.attempt_number}/${attempts.length}`,
-      sess ? `${sess.sessions} agent session${sess.sessions === 1 ? "" : "s"}${sess.retries ? ` (${sess.retries} session retry${sess.retries === 1 ? "" : "s"})` : ""}` : null,
-      turns ? `${turns} turns` : null,
-      step.total_tokens ? `${fmtNum(step.total_tokens)} tokens` : null,
+    const stageTokenInfo = stepTokens(step);
+    $("stageStats").innerHTML = [
+      `stage attempt ${esc(step.attempt_number)}/${attempts.length}`,
+      sess ? esc(`${sess.sessions} agent session${sess.sessions === 1 ? "" : "s"}${sess.retries ? ` (${sess.retries} session retry${sess.retries === 1 ? "" : "s"})` : ""}`) : null,
+      turns ? `${esc(fmtNum(turns))} turns` : null,
+      tokensHtml(stageTokenInfo),
+      unmeteredBadge(stageTokenInfo),
     ].filter(Boolean).join(" · ");
 
     // Stage-attempt selector (orchestrator retries only; agent sessions are in the transcript tab)
@@ -2266,6 +2383,13 @@
       ? retryEvents.map((e) => `<span class="badge ${e.will_retry ? "badge-yellow" : "badge-red"}" title="${esc(e.error_message || "")}">${e.will_retry ? "scheduled another stage attempt" : "final stage failure"}</span>`).join(" ")
       : `<span class="muted">none</span>`;
     const discardedCount = (step.discarded_attempts || []).length;
+    const stageTokenInfo = stepTokens(step);
+    const tokenRow = `
+          <tr><th>Token usage</th><td>
+            ${tokensHtml(stageTokenInfo)}
+            <span class="muted">(${esc(fmtNum(stageTokenInfo.prompt))} prompt + ${esc(fmtNum(stageTokenInfo.completion))} completion + ${esc(fmtNum(stageTokenInfo.reasoning))} reasoning across ${esc(fmtNum(stageTokenInfo.calls))} ${stageTokenInfo.calls === 1 ? "call" : "calls"})</span>
+            ${unmeteredBadge(stageTokenInfo)}
+          </td></tr>`;
 
     const summaryCard = `
       <div class="card">
@@ -2274,6 +2398,7 @@
           <tr><th>Step ID</th><td><code>${esc(step.step_id)}</code></td></tr>
           <tr><th>Stage attempt</th><td>${esc(step.attempt_number)} of ${stageAttemptCount(state.runDetail, step)} <span class="muted">(orchestrator retry of the whole stage)</span></td></tr>
           <tr><th>Agent sessions</th><td>${sessionCell}</td></tr>
+          ${tokenRow}
           <tr><th>Stage retry decision</th><td>${retryCell}</td></tr>
           ${discardedCount ? `<tr><th>Discarded agent attempts</th><td>${discardedCount} (session retries, tracked separately from stage attempts)</td></tr>` : ""}
           <tr><th>Success</th><td>${isSkippedStep(state.runDetail, step)
@@ -2677,6 +2802,17 @@
     };
   }
 
+  /** Distinct session_index values present in a step's DB telemetry. */
+  function distinctSessionCount(step) {
+    const rows = [
+      ...(step?.agent_turns || []),
+      ...(step?.llm_invocations || []),
+      ...(step?.guardrail_events || []),
+      ...(step?.compilation_events || []),
+    ];
+    return new Set(rows.map(sessionIndexOf)).size;
+  }
+
   function buildInvocations(step) {
     // Durable transcripts win (CAS first, then the DB copy); while a step runs,
     // fall back to the provisional live stream.
@@ -2684,13 +2820,23 @@
 
     if (events.length > 0) {
       const invocations = [];
-      let current = { index: 1, timestamp: null, prompt: null, events: [] };
+      let current = { index: 1, sessionIndex: 1, timestamp: null, prompt: null, events: [] };
 
       for (const ev of events) {
         if (isSessionStart(ev)) {
           if (current.prompt !== null || current.events.length > 0) {
             invocations.push(current);
-            current = { index: invocations.length + 1, timestamp: null, prompt: null, events: [] };
+            const nextIndex = invocations.length + 1;
+            const explicit = ev.session_index !== undefined && ev.session_index !== null && ev.session_index !== "";
+            current = {
+              index: nextIndex,
+              sessionIndex: explicit ? sessionIndexOf(ev) : nextIndex,
+              timestamp: null,
+              prompt: null,
+              events: [],
+            };
+          } else if (ev.session_index !== undefined && ev.session_index !== null && ev.session_index !== "") {
+            current.sessionIndex = sessionIndexOf(ev);
           }
           current.timestamp = ev.timestamp || null;
           current.prompt = ev.content || ev.prompt || "";
@@ -2702,28 +2848,41 @@
         invocations.push(current);
       }
 
+      const showSessions = invocations.length > 1 || distinctSessionCount(step) > 1;
       return invocations.map((inv) => ({
         ...inv,
-        turns: buildTurnsFromEvents(inv.events, telemetryForSession(step, inv.index)),
+        showSession: showSessions,
+        turns: buildTurnsFromEvents(
+          inv.events,
+          telemetryForSession(step, inv.sessionIndex),
+          inv.sessionIndex,
+          showSessions
+        ),
       }));
     }
 
-    // No transcript at all: one synthetic session from the DB-only telemetry.
+    // No transcript at all: DB-only telemetry, still split by session_index.
     const turns = buildTurnTimeline(step);
     return [{
       index: 1,
+      sessionIndex: 1,
       timestamp: step.started_at || null,
       prompt: step.initial_prompt || null,
+      showSession: turns.some((t) => t.showSession),
       turns,
     }];
   }
 
-  function buildTurnsFromEvents(casEvents, correlated) {
+  function buildTurnsFromEvents(casEvents, correlated, sessionIndex = 1, showSessions = false) {
+    const sid = Number.isFinite(Number(sessionIndex)) ? Number(sessionIndex) : 1;
     const byTurn = new Map();
+    // Turns are session-local counters: turn 1 of session 2 is not turn 1 of
+    // session 1, so both keys are required to avoid merging them.
     const ensureTurn = (idx) => {
-      const key = idx ?? 0;
+      const turn = Number.isFinite(Number(idx)) ? Number(idx) : 0;
+      const key = `${sid}:${turn}`;
       if (!byTurn.has(key)) {
-        byTurn.set(key, { turnIndex: key, events: [], llmCalls: [] });
+        byTurn.set(key, { sessionIndex: sid, turnIndex: turn, events: [], llmCalls: [] });
       }
       return byTurn.get(key);
     };
@@ -2753,7 +2912,10 @@
       }
     }
 
-    const turns = [...byTurn.values()].sort((a, b) => a.turnIndex - b.turnIndex);
+    const turns = [...byTurn.values()].sort(
+      (a, b) => a.sessionIndex - b.sessionIndex || a.turnIndex - b.turnIndex
+    );
+    for (const t of turns) t.showSession = showSessions;
     for (const t of turns) {
       const merged = [];
       for (const ev of t.events) {
@@ -2779,11 +2941,15 @@
 
   function buildTurnTimeline(step) {
     const byTurn = new Map();
-    const ensureTurn = (idx) => {
-      const key = idx ?? 0;
+    const showSessions = distinctSessionCount(step) > 1;
+    const ensureTurn = (sessionIndex, idx) => {
+      const session = Number.isFinite(Number(sessionIndex)) ? Number(sessionIndex) : 1;
+      const turn = Number.isFinite(Number(idx)) ? Number(idx) : 0;
+      const key = `${session}:${turn}`;
       if (!byTurn.has(key)) {
         byTurn.set(key, {
-          turnIndex: key,
+          sessionIndex: session,
+          turnIndex: turn,
           events: [],
           llmCalls: [],
         });
@@ -2793,7 +2959,7 @@
 
     if ((step.agent_turns || []).length > 0) {
       for (const at of step.agent_turns) {
-        const t = ensureTurn(at.turn_index);
+        const t = ensureTurn(sessionIndexOf(at), at.turn_index);
         t.events.push({
           kind: at.action_type || "turn",
           timestamp: at.created_at,
@@ -2807,7 +2973,7 @@
         if (ev.event_type === "initial_prompt" || ev.event_type === "prompt" || ev.event_type === "user_prompt") {
           return;
         }
-        const t = ensureTurn(ev.turn_index ?? i + 1);
+        const t = ensureTurn(sessionIndexOf(ev), ev.turn_index ?? i + 1);
         t.events.push({
           kind: ev.event_type || "transcript",
           timestamp: ev.timestamp,
@@ -2820,11 +2986,11 @@
     }
 
     for (const llm of (step.llm_invocations || [])) {
-      ensureTurn(llm.turn_index ?? 0).llmCalls.push(llm);
+      ensureTurn(sessionIndexOf(llm), llm.turn_index ?? 0).llmCalls.push(llm);
     }
 
     for (const g of (step.guardrail_events || [])) {
-      ensureTurn(g.turn_index ?? 0).events.push({
+      ensureTurn(sessionIndexOf(g), g.turn_index ?? 0).events.push({
         kind: "guardrail",
         timestamp: g.created_at,
         guard: g,
@@ -2832,14 +2998,17 @@
     }
 
     for (const ce of (step.compilation_events || [])) {
-      ensureTurn(ce.turn_index ?? 0).events.push({
+      ensureTurn(sessionIndexOf(ce), ce.turn_index ?? 0).events.push({
         kind: "compilation",
         timestamp: ce.created_at,
         compilation: ce,
       });
     }
 
-    const turns = [...byTurn.values()].sort((a, b) => a.turnIndex - b.turnIndex);
+    const turns = [...byTurn.values()].sort(
+      (a, b) => a.sessionIndex - b.sessionIndex || a.turnIndex - b.turnIndex
+    );
+    for (const t of turns) t.showSession = showSessions;
     for (const t of turns) {
       const merged = [];
       for (const ev of t.events) {
@@ -2864,22 +3033,32 @@
   }
 
   function renderTurnGroup(t) {
-    const tok = t.llmCalls.reduce((a, c) => a + (c.total_tokens || 0), 0);
-    const lat = t.llmCalls.reduce((a, c) => a + (c.latency_ms || 0), 0);
+    const tok = {
+      calls: t.llmCalls.length,
+      prompt: t.llmCalls.reduce((a, c) => a + asNum(c.prompt_tokens), 0),
+      completion: t.llmCalls.reduce((a, c) => a + asNum(c.completion_tokens), 0),
+      reasoning: t.llmCalls.reduce((a, c) => a + asNum(c.reasoning_tokens), 0),
+      total: t.llmCalls.reduce((a, c) => a + (asNum(c.total_tokens) || asNum(c.prompt_tokens) + asNum(c.completion_tokens) + asNum(c.reasoning_tokens)), 0),
+    };
+    const lat = t.llmCalls.reduce((a, c) => a + asNum(c.latency_ms), 0);
     const tools = [...new Set(t.events.map((e) => e.toolName).filter(Boolean))];
     const hasGuard = t.events.some((e) => e.kind === "guardrail");
+    const sessionBadge = t.showSession
+      ? `<span class="badge badge-muted" title="Agent session number (session_index); turn numbers restart in each session">Session ${esc(t.sessionIndex ?? 1)}</span>`
+      : "";
 
     return `
-      <div class="turn-group" data-turn="${t.turnIndex}">
+      <div class="turn-group" data-session="${esc(t.sessionIndex ?? 1)}" data-turn="${t.turnIndex}">
         <div class="turn-header">
           <div class="turn-header-left">
+            ${sessionBadge}
             <strong title="Turn numbering restarts at 1 in every agent session">Turn ${esc(t.turnIndex)}</strong>
             <span class="badge badge-muted">${t.events.length} events</span>
             ${tools.map((tn) => `<span class="badge badge-blue">${esc(tn)}</span>`).join("")}
             ${hasGuard ? `<span class="badge badge-red">guardrail</span>` : ""}
           </div>
           <div class="muted" style="font-size:11px;">
-            ${tok ? `${fmtNum(tok)} tok` : ""}${lat ? ` · ${fmtNum(lat)} ms` : ""}
+            ${tokensHtml(tok)}${lat ? ` · ${esc(fmtNum(lat))} ms (sum of calls)` : ""}
           </div>
         </div>
         <div class="turn-body">
@@ -3833,17 +4012,29 @@
 
   function renderMatrixCell(run, stageName) {
     const st = latestStep(run, stageName);
-    if (!st) return `<td class="matrix-cell"><span class="muted">-</span></td>`;
+    // Use the same run-level by-stage accounting as the focused matrix and the
+    // detail header. stepTokens() on a list step only sees the latest attempt
+    // and (on legacy DBs) lacks the prompt/completion breakdown, which would
+    // make the tooltip's breakdown disagree with its total.
+    const stageTotals = stageTokens(run, stageName);
+    if (!st) {
+      // Triage (and other usage-only stages) can record LLM calls without a
+      // step_trajectories row. Show their tokens instead of a bare dash so every
+      // stage cell accounts for the spend included in the run-level total.
+      if (stageTotals.total > 0 || stageTotals.calls > 0 || stageTotals.unmetered > 0) {
+        return `<td class="matrix-cell"><span class="muted" style="font-size:11px;">${tokensHtml(stageTotals)}${unmeteredBadge(stageTotals)}</span></td>`;
+      }
+      return `<td class="matrix-cell"><span class="muted">-</span></td>`;
+    }
     const stageStatus = stageState(run, st);
     const cls = { ok: "badge-green", fail: "badge-red", running: "badge-yellow", skip: "badge-muted" }[stageStatus];
     const label = stageStatus;
     const cached = st.cache_hit ? " (C)" : "";
-    const tok = st.total_tokens ? ` · ${fmtNum(st.total_tokens)}t` : "";
     const timing = isStepRunning(st) ? ` · ${liveDurationHtml(st.started_at)}` : "";
     return `
       <td class="matrix-cell">
         <button class="matrix-cell-btn" data-run-id="${esc(run.run_id)}" data-stage="${esc(stageName)}" title="Inspect ${esc(stageName)} for ${esc(run.benchmark_id)}">
-          <span class="badge ${cls}">${label}${cached}</span>${tok || timing ? `<span class="muted" style="font-size:11px;">${esc(tok)}${timing}</span>` : ""}
+          <span class="badge ${cls}">${label}${cached}</span><span class="muted" style="font-size:11px;"> · ${tokensHtml(stageTotals)}${unmeteredBadge(stageTotals)}${timing}</span>
         </button>
       </td>
     `;
@@ -3955,9 +4146,10 @@
         {
           key: "run:tokens",
           label: "Tokens",
+          title: "Prompt + completion + reasoning across all LLM calls, including triage",
           kind: "number",
           defaultDir: "desc",
-          value: (r) => Number(r.llm_stats?.total_tokens || 0),
+          value: (r) => tokenAccounting(r).total,
         },
       ];
     }
@@ -4002,6 +4194,14 @@
           value: (r) => matrixRegressionTest(r),
         },
         cacheColumn("triage:cache", "triage"),
+        {
+          key: "triage:tokens",
+          label: "Tokens",
+          title: "Tokens spent on triage LLM calls (prompt + completion + reasoning)",
+          kind: "number",
+          defaultDir: "desc",
+          value: (r) => stageTokens(r, "triage").total,
+        },
       ];
     }
 
@@ -4026,7 +4226,8 @@
         label,
         kind: "number",
         defaultDir: "desc",
-        value: (r) => matrixStepValue(r, stage, field),
+        title: key === "stage:tokens" ? "Prompt + completion + reasoning for this stage" : undefined,
+        value: (r) => (key === "stage:tokens" ? stageTokens(r, stage).total : matrixStepValue(r, stage, field)),
       })),
       {
         key: "stage:outcome",
@@ -4145,7 +4346,7 @@
             ${sortedRuns.map((r) => {
               const mode = r.key_config?.triage_mode || "manifest";
               const outcome = deriveOutcome(r);
-              const tokens = r.llm_stats?.total_tokens ? fmtNum(r.llm_stats.total_tokens) : "0";
+              const runTokens = tokenAccounting(r);
               return `
                 <tr>
                   <td>
@@ -4161,7 +4362,7 @@
                     ${outcome.reasonLabel ? `<div class="muted" style="font-size:11px;margin-top:2px;">${outcomeReasonControl(r, outcome)}</div>` : ""}
                   </td>
                   <td>${r.stage_retries ? `<span class="badge badge-yellow" title="${r.stage_retries} orchestrator stage ${r.stage_retries === 1 ? "retry" : "retries"}; ${r.final_stage_failures} final stage ${r.final_stage_failures === 1 ? "failure" : "failures"}">${esc(r.stage_retries)}</span>` : `<span class="muted">0</span>`}</td>
-                  <td>${esc(tokens)}</td>
+                  <td>${tokensHtml(runTokens)}${unmeteredBadge(runTokens)}</td>
                 </tr>
               `;
             }).join("")}
@@ -4181,6 +4382,7 @@
               const triageStatus = effectiveTriageStatus(r);
               const triageMeta = triageStatusMeta(triageStatus);
               const classification = r.classification || "";
+              const triageTokens = stageTokens(r, "triage");
               const regTest = r.regression_test_class
                 ? `${r.regression_test_class.split(".").pop()}.${r.regression_test_method || ""}`
                 : "-";
@@ -4194,6 +4396,7 @@
                   <td><code>${esc(r.discard_reason || "-")}</code></td>
                   <td><code>${esc(regTest)}</code></td>
                   <td>${st ? (st.cache_hit ? '<span class="badge badge-muted">hit</span>' : "miss") : "-"}</td>
+                  <td>${tokensHtml(triageTokens)}</td>
                 </tr>
               `;
             }).join("")}
@@ -4209,6 +4412,7 @@
           <tbody>
             ${sortedRuns.map((r) => {
               const st = latestStep(r, stage);
+              const stageTotals = stageTokens(r, stage);
               const outcome = deriveOutcome(r);
               const statusBadge = !st
                 ? `<span class="muted">not run</span>`
@@ -4220,7 +4424,7 @@
                   <td>${statusBadge}</td>
                   <td>${st ? (st.cache_hit ? '<span class="badge badge-muted">hit</span>' : "miss") : "-"}</td>
                   <td>${st?.turns_taken ?? "-"}</td>
-                  <td>${st?.total_tokens !== null && st?.total_tokens !== undefined ? fmtNum(st.total_tokens) : "-"}</td>
+                  <td>${tokensHtml(stageTotals)}${unmeteredBadge(stageTotals)}</td>
                   <td>${st?.checker_invocations ?? "-"}</td>
                   <td>${st?.checker_diagnostic_count ?? "-"}</td>
                   <td>${st?.test_invocations ?? "-"}</td>

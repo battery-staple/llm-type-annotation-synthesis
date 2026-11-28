@@ -49,7 +49,9 @@ data class StepTrajectoryRecord(
     val compilerDiagnostics: String? = null,
     val agentTranscript: List<AgentTranscriptEvent>? = null,
     val startedAt: String? = null,
-    val completedAt: String? = null
+    val completedAt: String? = null,
+    /** Steps that started but never reported usable token usage. */
+    val unmeteredSteps: Int = 0
 )
 
 data class CommitTriageUpdate(
@@ -245,6 +247,7 @@ data class LlmInvocationRecord(
     val completionTokens: Int,
     val totalTokens: Int,
     val latencyMs: Long,
+    val reasoningTokens: Int = 0,
     val sessionIndex: Int = 1
 )
 

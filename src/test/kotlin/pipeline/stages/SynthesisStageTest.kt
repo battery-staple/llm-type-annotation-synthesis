@@ -54,6 +54,11 @@ class SynthesisStageTest {
                 File(success.bundleDir, pipeline.cas.ArtifactNames.SYNTHESIS_DECISION).isFile,
                 "accepted decision must be staged with the synthesis bundle"
             )
+            assertEquals(1, fixture.database.projections.size)
+            val invocations = fixture.database.projections.single().llmInvocations
+            assertEquals(1, invocations.size, "a successful stage must not double-record its LLM invocation")
+            assertEquals(120, invocations.single().totalTokens)
+            assertEquals(250L, invocations.single().latencyMs)
             val run = fixture.database.projections.single().synthesisRun!!
             assertEquals("agent", run.decisionSource)
             assertEquals(false, run.fallbackOccurred)
@@ -77,7 +82,13 @@ class SynthesisStageTest {
             val failure = assertIs<StageResult.TransientFailure>(result)
             assertContains(failure.error.message.orEmpty(), "directSuperMap")
             assertEquals(fixture.context.config.synthesis.retrySessions, fixture.agent.calls)
-            assertTrue(fixture.database.projections.isEmpty(), "a broken hierarchy must not be published")
+            // Telemetry is recorded once on the failure path: every agent session
+            // contributes one metered invocation, but no synthesis run is published.
+            assertEquals(1, fixture.database.projections.size)
+            val projection = fixture.database.projections.single()
+            assertEquals(null, projection.synthesisRun)
+            assertEquals(fixture.agent.calls, projection.llmInvocations.size)
+            assertTrue(projection.llmInvocations.all { it.latencyMs == 250L })
         }
     }
 
@@ -112,7 +123,10 @@ class SynthesisStageTest {
             assertContains(error.message.orEmpty(), "checker canary harness failure")
             assertContains(error.message.orEmpty(), "could not start")
             assertEquals(1, fixture.agent.calls)
-            assertTrue(fixture.database.projections.isEmpty(), "a broken canary harness must not be published")
+            // The halt path must still record the invocation exactly once.
+            assertEquals(1, fixture.database.projections.size)
+            assertEquals(1, fixture.database.projections.single().llmInvocations.size)
+            assertEquals(null, fixture.database.projections.single().synthesisRun)
         }
     }
 
@@ -377,9 +391,22 @@ class SynthesisStageTest {
                 transcript = listOf(
                     AgentTranscriptEvent(
                         timestamp = "2026-01-01T00:00:00Z",
+                        eventType = AgentEventType.INITIAL_PROMPT,
+                        turnIndex = 0,
+                        content = prompt,
+                    ),
+                    AgentTranscriptEvent(
+                        timestamp = "2026-01-01T00:00:01Z",
                         eventType = AgentEventType.MESSAGE,
                         turnIndex = 1,
                         content = "ok",
+                    ),
+                    AgentTranscriptEvent(
+                        timestamp = "2026-01-01T00:00:02Z",
+                        eventType = AgentEventType.STEP_FINISH,
+                        turnIndex = 1,
+                        tokenUsage = TokenUsage(promptTokens = 100, completionTokens = 20, totalTokens = 120),
+                        latencyMs = 250L,
                     ),
                 ),
             )

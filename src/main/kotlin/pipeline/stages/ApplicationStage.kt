@@ -81,7 +81,26 @@ class ApplicationStage(
     }
 
     override suspend fun execute(ctx: RunContext, input: ApplicationInput): StageResult<AnnotatedRepo> {
-        val startedMs = System.currentTimeMillis()
+        val state = ApplicationTelemetryState()
+        val recorder = StageTelemetryRecorder(
+            ctx, StageName.APPLICATION, ctx.config.model.applicationModel, state.fullTranscript
+        )
+        return try {
+            executeImpl(ctx, input, state, recorder)
+        } finally {
+            StageUnmeteredSteps.add(ctx.runId, ctx.stepId, state.unmeteredSteps)
+            // Failure paths (including halts and thrown exceptions) reach here;
+            // success already recorded through the same recorder.
+            recorder.record(state.projection(ctx))
+        }
+    }
+
+    private suspend fun executeImpl(
+        ctx: RunContext,
+        input: ApplicationInput,
+        state: ApplicationTelemetryState,
+        recorder: StageTelemetryRecorder,
+    ): StageResult<AnnotatedRepo> {
         val key = computeCacheKey(ctx, input)
         val template = runCatching { PromptTemplates.load("application.md") }.getOrElse {
             return StageResult.TransientFailure(
@@ -136,12 +155,10 @@ class ApplicationStage(
             ),
         )
 
-        val fullTranscript = mutableListOf<AgentTranscriptEvent>()
-        val guardrailEvents = mutableListOf<GuardrailEventRecord>()
-        val checkerRuns = mutableListOf<CheckerRunRecord>()
-        val checkerDiagnostics = mutableListOf<CheckerDiagnosticRecord>()
-        var testRun: TestRunRecord? = null
-        var testExecutions: List<TestExecutionRecord> = emptyList()
+        val fullTranscript = state.fullTranscript
+        val guardrailEvents = state.guardrailEvents
+        val checkerRuns = state.checkerRuns
+        val checkerDiagnostics = state.checkerDiagnostics
         var stepsTaken = 0
         var feedback = ""
         var attempt = 0
@@ -168,6 +185,7 @@ class ApplicationStage(
                 emptyMap(),
             )
             stepsTaken += runResult.stepsCounted
+            state.unmeteredSteps += runResult.unmeteredSteps
             fullTranscript += runResult.transcript
             agentStartupFailure(runResult)?.let { failure ->
                 DiscardedAttemptRecorder.record(
@@ -244,7 +262,7 @@ class ApplicationStage(
             }
             val tests = metrics.tests("pre-existing suite", worktree, null, lattice.toCheckerConfig())
             val runId = TelemetryIds.id()
-            testRun = TestRunRecord(
+            state.testRun = TestRunRecord(
                 runId,
                 ctx.runId,
                 ctx.stepId,
@@ -263,7 +281,7 @@ class ApplicationStage(
                 tests.timedOut,
                 tests.outcomes.count { it.status == TestStatus.FAILED || it.status == TestStatus.ERROR },
             )
-            testExecutions = tests.outcomes.map { outcome ->
+            state.testExecutions = tests.outcomes.map { outcome ->
                 TestExecutionRecord(
                     TelemetryIds.id(),
                     ctx.runId,
@@ -295,12 +313,6 @@ class ApplicationStage(
                                 append(outcome.failureMessage ?: outcome.status)
                             }
                     },
-                )
-                recordApplicationFailureTelemetry(
-                    ctx.database, ctx, fullTranscript, System.currentTimeMillis() - startedMs,
-                    guardrailEvents = guardrailEvents,
-                    testRun = testRun,
-                    testExecutions = testExecutions,
                 )
                 throw StageHaltException(haltMessage)
             }
@@ -395,14 +407,6 @@ class ApplicationStage(
             accepted = true
         }
         if (!accepted) {
-            recordApplicationFailureTelemetry(
-                ctx.database, ctx, fullTranscript, System.currentTimeMillis() - startedMs,
-                guardrailEvents = guardrailEvents,
-                checkerRuns = checkerRuns,
-                checkerDiagnostics = checkerDiagnostics,
-                testRun = testRun,
-                testExecutions = testExecutions,
-            )
             return StageResult.TransientFailure(
                 RuntimeException("application failed after $attempt agent sessions: ${feedback.take(2000)}"),
                 stepsTaken,
@@ -451,7 +455,6 @@ class ApplicationStage(
         } else {
             lattice.qualifierClassNames.map { it.simpleName }.toSet()
         }
-        val durationMs = System.currentTimeMillis() - startedMs
         val projection = TelemetryProjection(
             agentTurns = AgentTelemetry.turns(ctx, StageName.APPLICATION, fullTranscript),
             annotationPlacements = AnnotationScanner.scan(worktree, qualifierSimpleNames).map { placement ->
@@ -469,17 +472,10 @@ class ApplicationStage(
             guardrailEvents = guardrailEvents.toList(),
             checkerRuns = checkerRuns.toList(),
             checkerDiagnostics = checkerDiagnostics.toList(),
-            testRuns = listOfNotNull(testRun),
-            testExecutions = testExecutions,
-            llmInvocations = AgentTelemetry.llmInvocations(
-                ctx,
-                StageName.APPLICATION,
-                fullTranscript,
-                ctx.config.model.applicationModel,
-                durationMs,
-            ),
+            testRuns = listOfNotNull(state.testRun),
+            testExecutions = state.testExecutions,
         )
-        ctx.database.recordStageTelemetry(projection)
+        recorder.record(projection)
 
         logger.info {
             "application complete: files=${successChanged.size} initial_errors=${lastChecker.errorCount} " +
@@ -626,36 +622,58 @@ internal fun violationTexts(violations: List<*>): List<String> = violations.map 
 
 /**
  * Persists the telemetry accumulated by an application attempt that did not reach
- * the success path (which records its own, fuller projection). Without this, long
- * agent runs that only failed application attempts leave no agent turns or LLM
- * invocation rows behind. Any checker/test telemetry gathered so far is included.
+ * the success path: agent turns, LLM invocations, and any guardrail/checker/test
+ * telemetry gathered so far. [StageTelemetryRecorder] derives the invocation rows
+ * from per-call transcript events and guarantees a single write.
+ *
+ * The stage's own failure paths use the same recorder from [ApplicationStage.execute]'s
+ * finally block; this entry point is kept for callers that already hold a transcript
+ * (and for the focused unit test of the failure projection).
  */
 internal suspend fun recordApplicationFailureTelemetry(
     database: DatabasePort,
     ctx: RunContext,
     fullTranscript: List<AgentTranscriptEvent>,
-    durationMs: Long,
     guardrailEvents: List<GuardrailEventRecord> = emptyList(),
     checkerRuns: List<CheckerRunRecord> = emptyList(),
     checkerDiagnostics: List<CheckerDiagnosticRecord> = emptyList(),
     testRun: TestRunRecord? = null,
     testExecutions: List<TestExecutionRecord> = emptyList(),
 ) {
-    database.recordStageTelemetry(
-        TelemetryProjection(
-            agentTurns = AgentTelemetry.turns(ctx, StageName.APPLICATION, fullTranscript),
-            llmInvocations = AgentTelemetry.llmInvocations(
-                ctx,
-                StageName.APPLICATION,
-                fullTranscript,
-                ctx.config.model.applicationModel,
-                durationMs,
-            ),
-            guardrailEvents = guardrailEvents,
-            checkerRuns = checkerRuns,
-            checkerDiagnostics = checkerDiagnostics,
-            testRuns = listOfNotNull(testRun),
-            testExecutions = testExecutions,
-        )
+    val projection = ApplicationTelemetryState().apply {
+        this.fullTranscript.addAll(fullTranscript)
+        this.guardrailEvents.addAll(guardrailEvents)
+        this.checkerRuns.addAll(checkerRuns)
+        this.checkerDiagnostics.addAll(checkerDiagnostics)
+        this.testRun = testRun
+        this.testExecutions = testExecutions
+    }.projection(ctx)
+
+    StageTelemetryRecorder(
+        ctx,
+        StageName.APPLICATION,
+        ctx.config.model.applicationModel,
+        fullTranscript,
+        database,
+    ).record(projection)
+}
+
+/** Telemetry accumulated across application attempts, flushed once by [StageTelemetryRecorder]. */
+private class ApplicationTelemetryState {
+    val fullTranscript = mutableListOf<AgentTranscriptEvent>()
+    val guardrailEvents = mutableListOf<GuardrailEventRecord>()
+    val checkerRuns = mutableListOf<CheckerRunRecord>()
+    val checkerDiagnostics = mutableListOf<CheckerDiagnosticRecord>()
+    var testRun: TestRunRecord? = null
+    var testExecutions: List<TestExecutionRecord> = emptyList()
+    var unmeteredSteps: Int = 0
+
+    fun projection(ctx: RunContext): TelemetryProjection = TelemetryProjection(
+        agentTurns = AgentTelemetry.turns(ctx, StageName.APPLICATION, fullTranscript),
+        guardrailEvents = guardrailEvents.toList(),
+        checkerRuns = checkerRuns.toList(),
+        checkerDiagnostics = checkerDiagnostics.toList(),
+        testRuns = listOfNotNull(testRun),
+        testExecutions = testExecutions,
     )
 }

@@ -503,12 +503,17 @@ object AgentTelemetry {
             }
     }
 
+    /**
+     * One record per metered STEP_FINISH. Latency is the per-call value measured
+     * by the runner between STEP_START and STEP_FINISH; reasoning events carry no
+     * usage and are deliberately excluded, so reasoning is counted exactly once
+     * (through [TokenUsage.totalTokens] on the step-finish event).
+     */
     fun llmInvocations(
         ctx: RunContext,
         stage: StageName,
         transcript: List<AgentTranscriptEvent>,
-        model: String,
-        latencyMs: Long
+        model: String
     ): List<LlmInvocationRecord> {
         val finishes = transcript.withIndex()
             .filter { (_, event) -> event.eventType == AgentEventType.STEP_FINISH && event.tokenUsage != null }
@@ -519,19 +524,47 @@ object AgentTelemetry {
             LlmInvocationRecord(
                 callId = TelemetryIds.id(),
                 runId = ctx.runId,
-                stepId = ctx.stepId,
-                repoId = null,
+                // Match invocationFromUsage(): a blank default step id has no row
+                // in step_trajectories and would violate the FK on step_id.
+                stepId = ctx.stepId.takeIf { it.isNotBlank() },
+                repoId = ctx.repoId,
                 stage = stage.identifier,
                 turnIndex = event.turnIndex,
                 modelName = model,
                 promptTokens = usage.promptTokens,
                 completionTokens = usage.completionTokens,
                 totalTokens = usage.totalTokens,
-                latencyMs = latencyMs,
+                reasoningTokens = usage.reasoningTokens,
+                latencyMs = event.latencyMs ?: 0L,
                 sessionIndex = indexes[i]
             )
         }
     }
+
+    /** Build a telemetry row for single-shot/failure paths that only hold a [TokenUsage]. */
+    fun invocationFromUsage(
+        ctx: RunContext,
+        stage: StageName,
+        model: String,
+        usage: TokenUsage,
+        latencyMs: Long,
+        turnIndex: Int = 1,
+        sessionIndex: Int = 1
+    ): LlmInvocationRecord = LlmInvocationRecord(
+        callId = TelemetryIds.id(),
+        runId = ctx.runId,
+        stepId = ctx.stepId.takeIf { it.isNotBlank() },
+        repoId = ctx.repoId,
+        stage = stage.identifier,
+        turnIndex = turnIndex,
+        modelName = model,
+        promptTokens = usage.promptTokens,
+        completionTokens = usage.completionTokens,
+        totalTokens = usage.totalTokens,
+        reasoningTokens = usage.reasoningTokens,
+        latencyMs = latencyMs,
+        sessionIndex = sessionIndex
+    )
 }
 
 fun annotationsOn(node: NodeWithAnnotations<*>): Set<String> =

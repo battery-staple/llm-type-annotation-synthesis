@@ -255,13 +255,14 @@ class PipelineOrchestrator(
         // concurrent run sharing this checkout.
         val metadata = runCatching { Git.metadata(resolveMetadataRepo(entry), entry.commitHash.hash) }
             .getOrElse { CommitMetadata("", emptyList(), "", "") }
+        val computedRepoId = repoId(entry.repoIdentity)
 
         database.recordRunStart(
             EvaluationRunRecord(
                 runId = runId,
                 benchmarkId = entry.benchmarkId.canonical,
                 commitHash = entry.commitHash.hash,
-                repoId = repoId(entry.repoIdentity),
+                repoId = computedRepoId,
                 repoName = entry.benchmarkId.canonical,
                 gitUrl = entry.repoIdentity,
                 defaultBranch = entry.defaultBranch,
@@ -285,6 +286,7 @@ class PipelineOrchestrator(
             sourceCompatibility = entry.sourceCompatibility,
             targetCompatibility = entry.targetCompatibility,
             runId = runId,
+            repoId = computedRepoId,
             sampleIndex = sampleSeed,
             sampleTemperature = config.sample.temperature,
             repoDir = repoDir,
@@ -500,6 +502,7 @@ class PipelineOrchestrator(
                 )
             )
             val liveTranscript = TranscriptStreams.forStep(transcriptStreamRoot, ctx.runId.value, stepId)
+            var unmeteredSteps = 0
             val outcome = withContext(
                 liveTranscript + MDCContext(
                     mapOf(
@@ -512,7 +515,35 @@ class PipelineOrchestrator(
                     )
                 )
             ) {
-                stage.execute(ctx, input)
+                try {
+                    stage.execute(ctx, input)
+                } catch (t: Throwable) {
+                    // A stage that throws (halt, canary, unexpected failure) never
+                    // reaches the StageResult branches below, so persist the
+                    // drained count on this path too — telemetry exceptions must
+                    // not mask the stage's own failure.
+                    unmeteredSteps = StageUnmeteredSteps.drain(ctx.runId, stepId)
+                    if (unmeteredSteps > 0) {
+                        runCatching {
+                            database.recordStep(
+                                StepTrajectoryRecord(
+                                    stepId = stepId, runId = ctx.runId, stepNumber = stepNumber,
+                                    attemptNumber = attempt, stepName = stage.stageName.identifier,
+                                    casKey = cacheKey.toString(), cacheHit = false, success = false,
+                                    unmeteredSteps = unmeteredSteps,
+                                    startedAt = started, completedAt = Instant.now().toString()
+                                )
+                            )
+                        }.onFailure { logger.warn(it) { "Failed to persist unmetered steps for ${stage.stageName.identifier}" } }
+                    }
+                    throw t
+                } finally {
+                    // Stages sum AgentRunResult.unmeteredSteps over their agent
+                    // sessions; drain it here for every outcome, including throws.
+                    if (unmeteredSteps == 0) {
+                        unmeteredSteps = StageUnmeteredSteps.drain(ctx.runId, stepId)
+                    }
+                }
             }
 
             when (outcome) {
@@ -532,6 +563,7 @@ class PipelineOrchestrator(
                             artifactsManifest = PipelineJson.compact.encodeToString(
                                 ArtifactsManifest.serializer(), outcome.artifactsManifest
                             ),
+                            unmeteredSteps = unmeteredSteps,
                             startedAt = started, completedAt = Instant.now().toString()
                         )
                     )
@@ -559,6 +591,7 @@ class PipelineOrchestrator(
                                 PipelineJson.compact.encodeToString(ArtifactsManifest.serializer(), it)
                             },
                             compilerDiagnostics = outcome.details,
+                            unmeteredSteps = unmeteredSteps,
                             startedAt = started, completedAt = Instant.now().toString()
                         )
                     )
@@ -573,6 +606,7 @@ class PipelineOrchestrator(
                             success = false,
                             compilerDiagnostics = outcome.error.message,
                             agentTranscript = outcome.transcript,
+                            unmeteredSteps = unmeteredSteps,
                             startedAt = started, completedAt = Instant.now().toString()
                         )
                     )

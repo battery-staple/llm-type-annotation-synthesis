@@ -158,6 +158,9 @@ class CoroutineOpenCodeRunner(
         var cumPrompt = 0L
         var cumCompletion = 0L
         var toolsThisTurn = 0
+        // Per-call timing: reset at STEP_START, consumed by the matching
+        // STEP_FINISH. This is real per-call latency, not whole-stage duration.
+        var stepStartNanos: Long? = null
 
         // Progress logging: one INFO line per finished turn, one DEBUG line per tool call.
         // (The MDC turn_index is not used here: MDCContext restores the stage's value
@@ -209,6 +212,7 @@ class CoroutineOpenCodeRunner(
                 val events = parseLine(line, turnIndex)
                 for (event in events) {
                     if (event.eventType == AgentEventType.STEP_START) {
+                        stepStartNanos = System.nanoTime()
                         turnIndex++
                         stepsCounted++
                         val indexed = event.copy(turnIndex = turnIndex)
@@ -217,7 +221,14 @@ class CoroutineOpenCodeRunner(
                         onEvent?.invoke(indexed)
                         liveStream?.append(indexed)
                     } else {
-                        val indexed = if (event.turnIndex <= 0) event.copy(turnIndex = maxOf(turnIndex, 1)) else event
+                        var indexed = if (event.turnIndex <= 0) event.copy(turnIndex = maxOf(turnIndex, 1)) else event
+                        if (indexed.eventType == AgentEventType.STEP_FINISH) {
+                            val started = stepStartNanos
+                            if (started != null) {
+                                indexed = indexed.copy(latencyMs = (System.nanoTime() - started) / 1_000_000L)
+                            }
+                            stepStartNanos = null
+                        }
                         logProgress(indexed)
                         if (indexed.eventType == AgentEventType.REASONING) {
                             // Show the stream copy live, but buffer it for end-of-run DB
@@ -359,7 +370,17 @@ class CoroutineOpenCodeRunner(
             transcript.add(event)
             runCatching { onEvent?.invoke(event) }
         }
-        AgentRunResult(exitCode = finalExit, stepsCounted = stepsCounted, transcript = transcript, timedOut = timedOut)
+        val meteredSteps = transcript.count {
+            it.eventType == AgentEventType.STEP_FINISH && it.tokenUsage != null
+        }
+        val unmeteredSteps = (stepsCounted - meteredSteps).coerceAtLeast(0)
+        AgentRunResult(
+            exitCode = finalExit,
+            stepsCounted = stepsCounted,
+            transcript = transcript,
+            timedOut = timedOut,
+            unmeteredSteps = unmeteredSteps
+        )
     } }
 
     private fun summarizeToolArgs(args: Map<String, JsonElement>?): String {
@@ -491,8 +512,19 @@ class CoroutineOpenCodeRunner(
         val tokens = part?.get("tokens") as? JsonObject ?: return null
         val prompt = tokens["input"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 0
         val completion = tokens["output"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 0
-        val total = tokens["total"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: (prompt + completion)
-        return TokenUsage(promptTokens = prompt, completionTokens = completion, totalTokens = total)
+        // `tokens.total` ordinarily covers prompt + completion only; reasoning
+        // is reported separately and must be added to the real spend.
+        val baseTotal = tokens["total"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: (prompt + completion)
+        val reasoning =
+            tokens["reasoning"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
+                ?: part["reasoning_tokens"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
+                ?: 0
+        return TokenUsage(
+            promptTokens = prompt,
+            completionTokens = completion,
+            totalTokens = baseTotal + reasoning,
+            reasoningTokens = reasoning
+        )
     }
 
     private fun parseReasoningTokens(part: JsonObject?): Int? {

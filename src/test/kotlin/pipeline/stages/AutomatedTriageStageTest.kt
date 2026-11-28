@@ -4,6 +4,7 @@ import java.io.File
 import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
@@ -35,9 +36,12 @@ class AutomatedTriageStageTest {
 
     private class RecordingDatabase : DatabasePort {
         val updates = mutableListOf<CommitTriageUpdate>()
+        val projections = mutableListOf<TelemetryProjection>()
         override suspend fun recordRunStart(run: EvaluationRunRecord) = Unit
         override suspend fun recordStep(step: StepTrajectoryRecord) = Unit
-        override suspend fun recordStageTelemetry(projection: TelemetryProjection) = Unit
+        override suspend fun recordStageTelemetry(projection: TelemetryProjection) {
+            projections += projection
+        }
         override suspend fun recordVerdict(runId: RunId, verdict: EvalVerdict) = Unit
         override suspend fun finishRun(runId: RunId, status: String) = Unit
         override suspend fun readVerdict(runId: RunId): EvalVerdict? = null
@@ -93,6 +97,8 @@ class AutomatedTriageStageTest {
         sourceCompatibility = "17",
         targetCompatibility = "17",
         runId = RunId("test-run"),
+        repoId = "repo-triage-test",
+        stepId = "triage-step",
         sampleIndex = 0,
         sampleTemperature = 0.0,
         repoDir = repoDir,
@@ -480,4 +486,146 @@ class AutomatedTriageStageTest {
         assertEquals(events, response.transcript)
         assertEquals("testBar", response.value.regressionTest?.testMethod)
     }
+
+    private fun meteredTriageEvents(usage: TokenUsage) = listOf(
+        AgentTranscriptEvent(
+            timestamp = "2026-01-01T00:00:00Z",
+            eventType = AgentEventType.INITIAL_PROMPT,
+            turnIndex = 0,
+            content = "prompt",
+        ),
+        AgentTranscriptEvent(
+            timestamp = "2026-01-01T00:00:01Z",
+            eventType = AgentEventType.STEP_FINISH,
+            turnIndex = 1,
+            tokenUsage = usage,
+            latencyMs = 42L,
+        ),
+    )
+
+    private fun weakClassification() = TriageClassification(
+        isBugfix = true,
+        bugfixScore = 0.10,
+        category = CommitClassification.BUGFIX,
+        rationale = "weak",
+        regressionTest = TestCoordinate(Fqcn("com.example.AppTest"), "testFix")
+    )
+
+    @Test
+    fun `successful triage call persists one invocation with usage and ids`() = runBlocking {
+        val tmp = Files.createTempDirectory("triage-usage-success-").toFile()
+        try {
+            val repo = tmp.resolve("repo")
+            val (parent, commit) = initGitRepo(repo)
+            val db = RecordingDatabase()
+            val usage = TokenUsage(promptTokens = 120, completionTokens = 30, totalTokens = 155, reasoningTokens = 5)
+            val stage = AutomatedTriageStage(
+                llmClient = object : SingleShotLlmClient {
+                    override suspend fun classifyCommit(prompt: String, model: String, temperature: Double) =
+                        SingleShotLlmResponse(
+                            value = weakClassification(),
+                            usage = usage,
+                            latencyMs = 999L, // per-step latency from the transcript wins
+                            transcript = meteredTriageEvents(usage)
+                        )
+                },
+                buildRunner = unusedBuildRunner
+            )
+            val input = AutomatedTriageInput(
+                benchmarkId = BenchmarkId.of("demo", CommitHash(commit)),
+                worktree = IngestionWorktree(CommitHash(commit), CommitHash(parent), tmp.resolve("wt"), repo),
+                commitMetadata = CommitMetadata(commit, listOf(parent), "2026-01-01T00:00:00Z", "fix")
+            )
+            stage.execute(makeContext(tmp, repo, db), input)
+
+            assertEquals(1, db.projections.size)
+            val invocation = db.projections.single().llmInvocations.single()
+            assertEquals("triage", invocation.stage)
+            assertEquals(RunId("test-run"), invocation.runId)
+            assertEquals("triage-step", invocation.stepId)
+            assertEquals("repo-triage-test", invocation.repoId)
+            assertEquals(ctxModel(), invocation.modelName)
+            assertEquals(120, invocation.promptTokens)
+            assertEquals(30, invocation.completionTokens)
+            assertEquals(155, invocation.totalTokens)
+            assertEquals(5, invocation.reasoningTokens)
+            assertEquals(42L, invocation.latencyMs)
+        } finally {
+            tmp.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `failed triage call persists the exception usage exactly once`() = runBlocking {
+        val tmp = Files.createTempDirectory("triage-usage-failure-").toFile()
+        try {
+            val repo = tmp.resolve("repo")
+            val (parent, commit) = initGitRepo(repo)
+            val db = RecordingDatabase()
+            val usage = TokenUsage(promptTokens = 70, completionTokens = 10, totalTokens = 85, reasoningTokens = 5)
+            val events = meteredTriageEvents(usage)
+            val stage = AutomatedTriageStage(
+                llmClient = object : SingleShotLlmClient {
+                    override suspend fun classifyCommit(prompt: String, model: String, temperature: Double): SingleShotLlmResponse<TriageClassification> =
+                        throw SingleShotLlmException(
+                            "no JSON",
+                            transcript = events,
+                            reason = SingleShotFailure.NO_JSON,
+                            usage = usage
+                        )
+                },
+                buildRunner = unusedBuildRunner
+            )
+            val input = AutomatedTriageInput(
+                benchmarkId = BenchmarkId.of("demo", CommitHash(commit)),
+                worktree = IngestionWorktree(CommitHash(commit), CommitHash(parent), tmp.resolve("wt"), repo),
+                commitMetadata = CommitMetadata(commit, listOf(parent), "2026-01-01T00:00:00Z", "fix")
+            )
+            val result = stage.execute(makeContext(tmp, repo, db), input)
+            assertTrue(result is StageResult.TransientFailure)
+            assertEquals(usage, (result.error as SingleShotLlmException).usage)
+
+            assertEquals(1, db.projections.size)
+            val invocation = db.projections.single().llmInvocations.single()
+            assertEquals("triage", invocation.stage)
+            assertEquals(70, invocation.promptTokens)
+            assertEquals(85, invocation.totalTokens)
+            assertEquals(5, invocation.reasoningTokens)
+            assertEquals(42L, invocation.latencyMs)
+        } finally {
+            tmp.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `single shot client carries aggregated usage on classification failure`() = runBlocking {
+        val usage = TokenUsage(promptTokens = 120, completionTokens = 30, totalTokens = 155, reasoningTokens = 5)
+        val events = meteredTriageEvents(usage)
+        val fakeRunner = object : pipeline.ports.AgentRunner {
+            override suspend fun runAgent(
+                prompt: String,
+                cwd: File,
+                agentRole: String,
+                model: String,
+                maxSteps: Int,
+                timeoutSeconds: Long,
+                seed: Long,
+                temperature: Double,
+                environment: Map<String, String>,
+                onEvent: (suspend (AgentTranscriptEvent) -> Unit)?
+            ) = pipeline.ports.AgentRunResult(
+                exitCode = 1,
+                stepsCounted = 1,
+                transcript = events,
+                timedOut = false
+            )
+        }
+        val thrown = assertFailsWith<SingleShotLlmException> {
+            pipeline.runners.OpenCodeSingleShotLlmClient(agentRunner = fakeRunner)
+                .classifyCommit("prompt", "model", 0.0)
+        }
+        assertEquals(usage, thrown.usage)
+    }
+
+    private fun ctxModel(): String = ProjectConfig().model.triageModel
 }

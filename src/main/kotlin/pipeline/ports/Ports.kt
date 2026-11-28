@@ -51,7 +51,9 @@ class SingleShotLlmException(
     message: String,
     cause: Throwable? = null,
     val transcript: List<AgentTranscriptEvent> = emptyList(),
-    val reason: SingleShotFailure? = null
+    val reason: SingleShotFailure? = null,
+    /** Tokens actually spent before the failure; defaults to zero for legacy callers. */
+    val usage: TokenUsage = TokenUsage()
 ) : RuntimeException(message, cause)
 
 interface SingleShotLlmClient {
@@ -67,7 +69,12 @@ data class AgentRunResult(
     val exitCode: Int,
     val stepsCounted: Int,
     val transcript: List<AgentTranscriptEvent>,
-    val timedOut: Boolean
+    val timedOut: Boolean,
+    /**
+     * Steps that started but never reported usable token usage. Distinguishes a
+     * genuinely free run from a run whose usage the provider never delivered.
+     */
+    val unmeteredSteps: Int = 0
 )
 
 interface AgentRunner {

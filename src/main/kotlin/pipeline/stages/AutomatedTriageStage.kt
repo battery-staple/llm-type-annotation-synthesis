@@ -1,10 +1,12 @@
 package pipeline.stages
 
 import java.io.File
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.JsonPrimitive
 import mu.KotlinLogging
 import pipeline.cas.CacheKeys
 import pipeline.db.CommitTriageUpdate
+import pipeline.db.TelemetryProjection
 import pipeline.ports.BuildRunner
 import pipeline.ports.SingleShotLlmClient
 import pipeline.ports.SingleShotLlmException
@@ -113,28 +115,49 @@ class AutomatedTriageStage(
         }
 
         log.info { "Triage ${input.benchmarkId}: classifying ${commitHash.abbreviated} with ${ctx.config.model.triageModel}" }
-        val response = try {
+        val model = ctx.config.model.triageModel
+        // Capture the call outcome first; telemetry is written once, outside the
+        // try block, so a failing telemetry write cannot be mistaken for another
+        // LLM failure and produce a second row.
+        val call = runCatching {
             llmClient.classifyCommit(
                 prompt = prompt,
-                model = ctx.config.model.triageModel,
+                model = model,
                 temperature = ctx.sampleTemperature
             )
-        } catch (e: SingleShotLlmException) {
+        }
+        val response = call.getOrNull()
+        val thrown = call.exceptionOrNull()
+        // runCatching also captures CancellationException; a cancelled pipeline
+        // must not write telemetry or report a retryable triage failure.
+        if (thrown is CancellationException) throw thrown
+        when {
+            response != null -> recordTriageInvocation(ctx, model, response.usage, response.transcript, response.latencyMs)
+            thrown is SingleShotLlmException -> recordTriageInvocation(ctx, model, thrown.usage, thrown.transcript, 0L)
+            else -> recordTriageInvocation(ctx, model, TokenUsage(), emptyList(), 0L)
+        }
+        if (response == null) {
+            val error = if (thrown is SingleShotLlmException) {
+                SingleShotLlmException(
+                    "LLM triage classification failed for ${commitHash.abbreviated}: ${thrown.message}",
+                    thrown.cause,
+                    thrown.transcript,
+                    thrown.reason,
+                    usage = thrown.usage
+                )
+            } else {
+                RuntimeException("LLM triage classification failed for ${commitHash.abbreviated}: ${thrown?.message}", thrown)
+            }
+            val exceptionTranscript = (thrown as? SingleShotLlmException)?.transcript
+            val stageTurnsTaken = if (exceptionTranscript != null) {
+                exceptionTranscript.count { it.eventType == AgentEventType.STEP_START }
+            } else {
+                1
+            }
             return StageResult.TransientFailure(
-                error = SingleShotLlmException(
-                    "LLM triage classification failed for ${commitHash.abbreviated}: ${e.message}",
-                    e.cause,
-                    e.transcript,
-                    e.reason
-                ),
-                stageTurnsTaken = e.transcript.count { it.eventType == AgentEventType.STEP_START },
-                transcript = e.transcript
-            )
-        } catch (t: Throwable) {
-            return StageResult.TransientFailure(
-                error = RuntimeException("LLM triage classification failed for ${commitHash.abbreviated}: ${t.message}", t),
-                stageTurnsTaken = 1,
-                transcript = emptyList()
+                error = error,
+                stageTurnsTaken = stageTurnsTaken,
+                transcript = exceptionTranscript ?: emptyList()
             )
         }
 
@@ -199,6 +222,34 @@ class AutomatedTriageStage(
                 sampleTemperature = ctx.sampleTemperature,
                 extraMetadata = extraMeta,
                 transcript = transcript
+            )
+        )
+    }
+
+    /**
+     * One classifier call is one LLM invocation. The single-shot client already
+     * aggregates token usage across the call's steps, so the usage object (on
+     * both the success and the failure path) is the row's source of truth.
+     * Per-step latency recorded by the runner wins over the client's whole-call
+     * measurement; the latter is the fallback for older/fake transcripts.
+     */
+    private suspend fun recordTriageInvocation(
+        ctx: RunContext,
+        model: String,
+        usage: TokenUsage,
+        transcript: List<AgentTranscriptEvent>,
+        fallbackLatencyMs: Long
+    ) {
+        val stepLatencyMs = transcript
+            .filter { it.eventType == AgentEventType.STEP_FINISH }
+            .mapNotNull { it.latencyMs }
+            .sum()
+        val latencyMs = stepLatencyMs.takeIf { it > 0 } ?: fallbackLatencyMs
+        ctx.database.recordStageTelemetry(
+            TelemetryProjection(
+                llmInvocations = listOf(
+                    AgentTelemetry.invocationFromUsage(ctx, StageName.TRIAGE, model, usage, latencyMs)
+                )
             )
         )
     }

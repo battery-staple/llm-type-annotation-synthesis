@@ -66,12 +66,37 @@ def has_view(connection: sqlite3.Connection, name: str) -> bool:
     return connection.execute("SELECT 1 FROM sqlite_master WHERE type='view' AND name=?", (name,)).fetchone() is not None
 
 
+def columns(connection: sqlite3.Connection, table: str) -> set[str]:
+    """Column names of a table/view, so old databases keep working."""
+    return {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", default="data/pipeline.db", help="path to the SQLite database")
     args = parser.parse_args()
 
     connection = connect(Path(args.db))
+
+    invocation_cols = columns(connection, "llm_invocations")
+    step_cols = columns(connection, "step_trajectories")
+    view_cols = columns(connection, "v_step_summaries")
+    reasoning_col = "reasoning_tokens" if "reasoning_tokens" in invocation_cols else "0"
+    unmetered_col = "unmetered_steps" if "unmetered_steps" in step_cols else "0"
+    if "total_reasoning_tokens" in view_cols:
+        step_reasoning = "vs.total_reasoning_tokens"
+    elif reasoning_col == "reasoning_tokens":
+        step_reasoning = (
+            "(SELECT COALESCE(SUM(llm.reasoning_tokens), 0) FROM llm_invocations llm "
+            "WHERE llm.step_id = st.step_id)"
+        )
+    else:
+        step_reasoning = "0"
+    unmetered_select = (
+        "COALESCE(st.unmetered_steps, 0) AS unmetered_steps"
+        if unmetered_col == "unmetered_steps"
+        else "0 AS unmetered_steps"
+    )
 
     section("Run lifecycle / outcome kinds")
     if has_view(connection, "v_evaluation_verdicts"):
@@ -135,34 +160,58 @@ def main() -> int:
         print("  Detailed retry delays/messages unavailable (retry_events table missing).")
 
     section("Step summaries (v_step_summaries)")
-    print_table(query(connection, """
-        SELECT run_id, step_number, attempt_number, step_name, success, cache_hit,
-               turns_taken, total_prompt_tokens, total_completion_tokens, total_tokens,
-               checker_invocations, test_invocations
-        FROM v_step_summaries
-        ORDER BY run_id, step_number, attempt_number
+    print_table(query(connection, f"""
+        SELECT vs.run_id, vs.step_number, vs.attempt_number, vs.step_name,
+               vs.success, vs.cache_hit, vs.turns_taken,
+               vs.total_prompt_tokens AS prompt_tokens,
+               vs.total_completion_tokens AS completion_tokens,
+               {step_reasoning} AS reasoning_tokens,
+               vs.total_tokens,
+               {unmetered_select},
+               vs.checker_invocations, vs.test_invocations
+        FROM v_step_summaries vs
+        LEFT JOIN step_trajectories st ON st.step_id = vs.step_id
+        ORDER BY vs.run_id, vs.step_number, vs.attempt_number
     """))
+    print("  reasoning_tokens are included in total_tokens; unmetered_steps counts agent steps")
+    print("  that consumed provider calls but reported no token usage (0 tokens != free).")
 
     section("Token totals")
-    totals = query(connection, """
+    totals = query(connection, f"""
         SELECT COUNT(*) AS calls,
                COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
                COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+               COALESCE(SUM({reasoning_col}), 0) AS reasoning_tokens,
                COALESCE(SUM(total_tokens), 0) AS total_tokens
         FROM llm_invocations
     """)
     print_table(totals)
+    print("  total_tokens = prompt + completion + reasoning (reasoning is not double-counted).")
     print()
-    print("  By stage:")
-    print_table(query(connection, """
+    print("  By stage (includes triage calls that have no step_id):")
+    print_table(query(connection, f"""
         SELECT stage, COUNT(*) AS calls,
                COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
                COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+               COALESCE(SUM({reasoning_col}), 0) AS reasoning_tokens,
                COALESCE(SUM(total_tokens), 0) AS total_tokens
         FROM llm_invocations
         GROUP BY stage
         ORDER BY total_tokens DESC
     """))
+
+    section("Unmetered agent steps")
+    if unmetered_col == "unmetered_steps":
+        print_table(query(connection, """
+            SELECT run_id, step_number, attempt_number, step_name, unmetered_steps
+            FROM step_trajectories
+            WHERE COALESCE(unmetered_steps, 0) > 0
+            ORDER BY run_id, step_number, attempt_number
+        """))
+        print("  These steps made provider calls but reported no token usage; their token")
+        print("  totals are understated even when the displayed total is 0.")
+    else:
+        print("  Unavailable: this database predates step_trajectories.unmetered_steps.")
 
     section("Guardrail breakdown")
     print_table(query(connection, """

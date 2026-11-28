@@ -80,6 +80,26 @@ class RepairStage(
     }
 
     override suspend fun execute(ctx: RunContext, input: RepairInput): StageResult<RepairResult> {
+        val state = RepairTelemetryState()
+        val recorder = StageTelemetryRecorder(
+            ctx, StageName.REPAIR, ctx.config.model.repairModel, state.fullTranscript
+        )
+        return try {
+            executeImpl(ctx, input, state, recorder)
+        } finally {
+            StageUnmeteredSteps.add(ctx.runId, ctx.stepId, state.unmeteredSteps)
+            // Covers transient failures, halts and thrown exceptions; success
+            // has already been recorded through the same recorder.
+            recorder.record(state.projection(ctx))
+        }
+    }
+
+    private suspend fun executeImpl(
+        ctx: RunContext,
+        input: RepairInput,
+        state: RepairTelemetryState,
+        recorder: StageTelemetryRecorder,
+    ): StageResult<RepairResult> {
         val startedMs = System.currentTimeMillis()
         val key = computeCacheKey(ctx, input)
         val template = runCatching { PromptTemplates.load("repair.md") }.getOrElse {
@@ -122,10 +142,10 @@ class RepairStage(
             ),
         )
 
-        val fullTranscript = mutableListOf<AgentTranscriptEvent>()
-        val guardrailEvents = mutableListOf<GuardrailEventRecord>()
-        val checkerRuns = mutableListOf<CheckerRunRecord>()
-        val checkerDiagnostics = mutableListOf<CheckerDiagnosticRecord>()
+        val fullTranscript = state.fullTranscript
+        val guardrailEvents = state.guardrailEvents
+        val checkerRuns = state.checkerRuns
+        val checkerDiagnostics = state.checkerDiagnostics
         val errorProgression = mutableListOf<Int>()
         var stepsTaken = 0
         var turn = 0
@@ -159,6 +179,7 @@ class RepairStage(
                 emptyMap(),
             )
             stepsTaken += runResult.stepsCounted
+            state.unmeteredSteps += runResult.unmeteredSteps
             fullTranscript += runResult.transcript
             lastRunResult = runResult
             lastPrompt = effectivePrompt
@@ -245,7 +266,8 @@ class RepairStage(
                     patch = DiscardedAttemptRecorder.patchOrNull(worktree),
                     diagnostics = lastDiagnostics,
                 )
-                persistRepairCheckerTimeout(ctx, checkerRuns.last(), checkerDiagnostics.takeLast(result.diagnostics.size))
+                // The checker run/diagnostics are included in the single final
+                // projection recorded by execute()'s finally block.
                 return StageResult.TransientFailure(RuntimeException("Repair checker timed out"), stepsTaken, fullTranscript.toList())
             }
             if (!checkerCompletedSuccessfully(result)) {
@@ -293,7 +315,6 @@ class RepairStage(
                         diagnostics = lastDiagnostics,
                     )
                 }
-                persistRepairCheckerTimeout(ctx, checkerRuns.last(), checkerDiagnostics.takeLast(finalChecker.diagnostics.size))
                 return StageResult.TransientFailure(RuntimeException("Final repair checker timed out"), stepsTaken, fullTranscript.toList())
             }
             if (checkerCompletedSuccessfully(finalChecker) && finalChecker.errorCount == 0) converged = true
@@ -389,15 +410,8 @@ class RepairStage(
             guardrailEvents = guardrailEvents.toList(),
             checkerRuns = checkerRuns.toList(),
             checkerDiagnostics = checkerDiagnostics.toList(),
-            llmInvocations = AgentTelemetry.llmInvocations(
-                ctx,
-                StageName.REPAIR,
-                fullTranscript,
-                ctx.config.model.repairModel,
-                durationMs,
-            ),
         )
-        ctx.database.recordStageTelemetry(projection)
+        recorder.record(projection)
 
         logger.info {
             "repair complete: turns=$turn checker_invocations=$checkerRunsUsed " +
@@ -497,12 +511,20 @@ class RepairStage(
     }
 }
 
-private suspend fun persistRepairCheckerTimeout(
-    ctx: RunContext,
-    run: CheckerRunRecord,
-    diagnostics: List<CheckerDiagnosticRecord>
-) {
-    ctx.database.recordStageTelemetry(TelemetryProjection(checkerRuns = listOf(run), checkerDiagnostics = diagnostics))
+/** Telemetry accumulated across repair turns, flushed once by [StageTelemetryRecorder]. */
+private class RepairTelemetryState {
+    val fullTranscript = mutableListOf<AgentTranscriptEvent>()
+    val guardrailEvents = mutableListOf<GuardrailEventRecord>()
+    val checkerRuns = mutableListOf<CheckerRunRecord>()
+    val checkerDiagnostics = mutableListOf<CheckerDiagnosticRecord>()
+    var unmeteredSteps: Int = 0
+
+    fun projection(ctx: RunContext): TelemetryProjection = TelemetryProjection(
+        agentTurns = AgentTelemetry.turns(ctx, StageName.REPAIR, fullTranscript),
+        guardrailEvents = guardrailEvents.toList(),
+        checkerRuns = checkerRuns.toList(),
+        checkerDiagnostics = checkerDiagnostics.toList(),
+    )
 }
 
 internal fun checkerCompletedSuccessfully(checker: pipeline.ports.CheckerResult): Boolean =

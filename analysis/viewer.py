@@ -72,6 +72,101 @@ def rows_to_dicts(rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
     return [dict(r) for r in rows]
 
 
+# ---------------------------------------------------------------------------
+# Token accounting (single source of truth for list and detail views)
+# ---------------------------------------------------------------------------
+
+
+def row_int(row: Any, key: str, default: int = 0) -> int:
+    """Read an integer column from a dict/Row, tolerating older schemas."""
+    try:
+        value = row[key]
+    except (KeyError, IndexError, TypeError):
+        return default
+    if value is None:
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    """Column names of a table or view; empty set when it does not exist yet."""
+    try:
+        return {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    except sqlite3.Error:
+        return set()
+
+
+def llm_reasoning_expr(conn: sqlite3.Connection) -> str:
+    """Reasoning-token column, or 0 for databases written before it existed."""
+    return "reasoning_tokens" if "reasoning_tokens" in table_columns(conn, "llm_invocations") else "0"
+
+
+def invocation_total(inv: dict[str, Any]) -> int:
+    """Total tokens for one call; older rows may lack a populated total."""
+    total = row_int(inv, "total_tokens")
+    if total:
+        return total
+    return (
+        row_int(inv, "prompt_tokens")
+        + row_int(inv, "completion_tokens")
+        + row_int(inv, "reasoning_tokens")
+    )
+
+
+def normalize_invocation(row: Any) -> dict[str, Any]:
+    inv = dict(row)
+    inv["reasoning_tokens"] = row_int(inv, "reasoning_tokens")
+    if not row_int(inv, "total_tokens"):
+        inv["total_tokens"] = invocation_total(inv)
+    return inv
+
+
+def token_accounting(
+    invocations: list[dict[str, Any]], unmetered_steps: int = 0
+) -> dict[str, Any]:
+    """Aggregate llm_invocations exactly once for every consumer of run totals.
+
+    ``total_tokens`` is the provider-reported total (which already includes
+    reasoning for new runs); the prompt/completion/reasoning breakdown is kept
+    alongside it so the viewer can label the total explicitly. ``by_stage`` also
+    covers invocations with no step_id (triage calls), which a step-only sum
+    would miss.
+    """
+
+    def empty_bucket() -> dict[str, int]:
+        return {
+            "llm_calls": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "reasoning_tokens": 0,
+            "total_tokens": 0,
+            "total_latency_ms": 0,
+        }
+
+    total = empty_bucket()
+    total["unmetered_steps"] = max(0, row_int({"v": unmetered_steps}, "v"))
+    total["by_stage"] = {}
+    for inv in invocations:
+        prompt = row_int(inv, "prompt_tokens")
+        completion = row_int(inv, "completion_tokens")
+        reasoning = row_int(inv, "reasoning_tokens")
+        tokens = invocation_total(inv)
+        latency = row_int(inv, "latency_ms")
+        stage = str(inv.get("stage") or "unknown")
+        by_stage = total["by_stage"].setdefault(stage, empty_bucket())
+        for bucket in (total, by_stage):
+            bucket["llm_calls"] += 1
+            bucket["prompt_tokens"] += prompt
+            bucket["completion_tokens"] += completion
+            bucket["reasoning_tokens"] += reasoning
+            bucket["total_tokens"] += tokens
+            bucket["total_latency_ms"] += latency
+    return total
+
+
 def resolve_cas_dir(cache_dir: Path, step_name: str, cas_key: str | None) -> Path | None:
     if not cas_key:
         return None
@@ -1080,15 +1175,24 @@ def fetch_runs_list(db_path: Path) -> list[dict[str, Any]]:
             ).fetchall()
         )
 
+        step_cols = table_columns(conn, "step_trajectories")
+        view_cols = table_columns(conn, "v_step_summaries")
+        unmetered_col = "st.unmetered_steps" if "unmetered_steps" in step_cols else "NULL AS unmetered_steps"
+        reasoning_view_col = (
+            "vs.total_reasoning_tokens" if "total_reasoning_tokens" in view_cols else "NULL AS total_reasoning_tokens"
+        )
+
         steps_by_run: dict[str, list[dict[str, Any]]] = {}
         for s in rows_to_dicts(
             conn.execute(
-                """
+                f"""
                 SELECT
                     st.run_id, st.step_id, st.step_number, st.attempt_number, st.step_name,
                     st.success, st.cache_hit, st.started_at, st.completed_at, st.compiler_diagnostics,
-                    vs.turns_taken, vs.total_tokens, vs.checker_invocations,
-                    vs.test_invocations, vs.checker_diagnostic_count
+                    {unmetered_col},
+                    vs.turns_taken, vs.total_prompt_tokens, vs.total_completion_tokens,
+                    vs.total_tokens, {reasoning_view_col},
+                    vs.checker_invocations, vs.test_invocations, vs.checker_diagnostic_count
                 FROM step_trajectories st
                 LEFT JOIN v_step_summaries vs ON st.step_id = vs.step_id
                 ORDER BY st.step_number ASC, st.attempt_number ASC
@@ -1097,24 +1201,24 @@ def fetch_runs_list(db_path: Path) -> list[dict[str, Any]]:
         ):
             steps_by_run.setdefault(s["run_id"], []).append(s)
 
+        # Aggregate the raw invocation rows (including triage calls that carry
+        # no step_id) with the same helper the detail view uses, so the list,
+        # the detail header and the matrix can never disagree.
         llm_by_run: dict[str, dict[str, Any]] = {}
+        invocations_by_run: dict[str, list[dict[str, Any]]] = {}
         for row in rows_to_dicts(
             conn.execute(
-                """
-                SELECT
-                    run_id,
-                    COUNT(*) AS llm_calls,
-                    COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
-                    COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
-                    COALESCE(SUM(total_tokens), 0) AS total_tokens,
-                    COALESCE(SUM(latency_ms), 0) AS total_latency_ms
+                f"""
+                SELECT run_id, stage, prompt_tokens, completion_tokens, total_tokens,
+                       latency_ms, {llm_reasoning_expr(conn)} AS reasoning_tokens
                 FROM llm_invocations
                 WHERE run_id IS NOT NULL
-                GROUP BY run_id
                 """
             ).fetchall()
         ):
-            llm_by_run[row["run_id"]] = row
+            invocations_by_run.setdefault(row["run_id"], []).append(normalize_invocation(row))
+        for run_id, invocations in invocations_by_run.items():
+            llm_by_run[run_id] = token_accounting(invocations)
 
         # Stage-level retries are run-wide; keep them separate from the
         # per-attempt/session information attached to each step.
@@ -1142,16 +1246,13 @@ def fetch_runs_list(db_path: Path) -> list[dict[str, Any]]:
             r["steps"] = steps_by_run.get(run_id, [])
             reconcile_run_status(r)
             mark_in_progress(r["steps"], r.get("status"))
-            r["llm_stats"] = llm_by_run.get(
-                run_id,
-                {
-                    "llm_calls": 0,
-                    "prompt_tokens": 0,
-                    "completion_tokens": 0,
-                    "total_tokens": 0,
-                    "total_latency_ms": 0,
-                },
+            accounting = llm_by_run.get(run_id) or token_accounting([])
+            accounting["unmetered_steps"] = sum(
+                max(0, row_int(s, "unmetered_steps")) for s in r["steps"]
             )
+            r["token_accounting"] = accounting
+            # Legacy key: kept as an alias so every consumer shares one source.
+            r["llm_stats"] = accounting
             retries = retry_by_run.get(run_id, {})
             r["stage_retries"] = retries.get("stage_retries", 0)
             r["final_stage_failures"] = retries.get("final_stage_failures", 0)
@@ -1209,15 +1310,20 @@ def fetch_run_detail(db_path: Path, cache_dir: Path, logs_dir: Path, run_id: str
         run["config_snapshot"] = config_snapshot
         run["key_config"] = extract_key_config(config_snapshot, run)
 
+        view_cols = table_columns(conn, "v_step_summaries")
+        reasoning_view_col = (
+            "vs.total_reasoning_tokens" if "total_reasoning_tokens" in view_cols else "NULL AS total_reasoning_tokens"
+        )
         steps = rows_to_dicts(
             conn.execute(
-                """
+                f"""
                 SELECT
                     st.*,
                     vs.turns_taken,
                     vs.total_prompt_tokens,
                     vs.total_completion_tokens,
                     vs.total_tokens,
+                    {reasoning_view_col},
                     vs.checker_invocations,
                     vs.test_invocations,
                     vs.checker_diagnostic_count
@@ -1251,6 +1357,17 @@ def fetch_run_detail(db_path: Path, cache_dir: Path, logs_dir: Path, run_id: str
         guardrail_events = group_by_step("guardrail_events", "turn_index ASC, created_at ASC")
         agent_turns = group_by_step("agent_turns", "turn_index ASC, created_at ASC")
         llm_invocations = group_by_step("llm_invocations", "COALESCE(turn_index, 0) ASC, created_at ASC")
+        llm_invocations = {
+            sid: [normalize_invocation(inv) for inv in rows]
+            for sid, rows in llm_invocations.items()
+        }
+        # All calls for the run, including triage calls with no step_id. This is
+        # the same aggregation used by the runs list and the matrix.
+        all_invocations = [inv for rows in llm_invocations.values() for inv in rows]
+        run["token_accounting"] = token_accounting(
+            all_invocations, sum(max(0, row_int(s, "unmetered_steps")) for s in steps)
+        )
+        run["llm_stats"] = run["token_accounting"]
         try:
             run["subprocess_metrics"] = rows_to_dicts(conn.execute(
                 """SELECT stage, kind, duration_ms, exit_code, timed_out
@@ -1278,6 +1395,17 @@ def fetch_run_detail(db_path: Path, cache_dir: Path, logs_dir: Path, run_id: str
             sid = step["step_id"]
             step["artifacts_manifest"] = safe_json_loads(step.get("artifacts_manifest"), None)
             step["agent_transcript"] = safe_json_loads(step.get("agent_transcript"), None)
+
+            step_invocations = llm_invocations.get(sid, [])
+            step_accounting = token_accounting(step_invocations)
+            if not step_invocations:
+                # Older DBs may expose a view sum without per-call rows.
+                step_accounting["prompt_tokens"] = row_int(step, "total_prompt_tokens")
+                step_accounting["completion_tokens"] = row_int(step, "total_completion_tokens")
+                step_accounting["reasoning_tokens"] = row_int(step, "total_reasoning_tokens")
+                step_accounting["total_tokens"] = row_int(step, "total_tokens")
+            step_accounting["unmetered_steps"] = max(0, row_int(step, "unmetered_steps"))
+            step["token_accounting"] = step_accounting
 
             cas_dir = resolve_cas_dir(cache_dir, step["step_name"], step.get("cas_key"))
             step["cas_dir_exists"] = cas_dir is not None

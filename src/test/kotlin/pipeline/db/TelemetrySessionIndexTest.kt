@@ -105,16 +105,16 @@ class TelemetrySessionIndexTest {
                 val transcript = listOf(
                     AgentTranscriptEvent("t1", AgentEventType.INITIAL_PROMPT, 0, content = "session 1 prompt"),
                     AgentTranscriptEvent("t2", AgentEventType.TOOL_CALL, 1, toolName = "edit"),
-                    AgentTranscriptEvent("t3", AgentEventType.STEP_FINISH, 1, tokenUsage = TokenUsage(10, 5, 15)),
+                    AgentTranscriptEvent("t3", AgentEventType.STEP_FINISH, 1, tokenUsage = TokenUsage(10, 5, 15), latencyMs = 11),
                     AgentTranscriptEvent("t4", AgentEventType.INITIAL_PROMPT, 0, content = "session 2 prompt"),
                     AgentTranscriptEvent("t5", AgentEventType.MESSAGE, 1, content = "session 2 answer"),
-                    AgentTranscriptEvent("t6", AgentEventType.STEP_FINISH, 1, tokenUsage = TokenUsage(20, 7, 27)),
+                    AgentTranscriptEvent("t6", AgentEventType.STEP_FINISH, 1, tokenUsage = TokenUsage(20, 7, 27), latencyMs = 22),
                 )
 
                 database.recordStageTelemetry(
                     TelemetryProjection(
                         agentTurns = AgentTelemetry.turns(ctx, StageName.APPLICATION, transcript),
-                        llmInvocations = AgentTelemetry.llmInvocations(ctx, StageName.APPLICATION, transcript, "model", 42L),
+                        llmInvocations = AgentTelemetry.llmInvocations(ctx, StageName.APPLICATION, transcript, "model"),
                         guardrailEvents = listOf(
                             GuardrailEventRecord(
                                 "g1", runId, stepId, "application", 1, "ast_gate",
@@ -141,6 +141,10 @@ class TelemetrySessionIndexTest {
                     }
                     assertEquals(listOf(1 to 1, 2 to 1), rows, "$table session indexes / turn indexes")
                 }
+                val latencies = database.jdbc.prepareStatement("SELECT latency_ms FROM llm_invocations ORDER BY session_index").use { statement ->
+                    statement.executeQuery().use { rs -> buildList { while (rs.next()) add(rs.getLong(1)) } }
+                }
+                assertEquals(listOf(11L, 22L), latencies, "latency must come from each event, not a whole-stage value")
             }
         } finally {
             dir.deleteRecursively()

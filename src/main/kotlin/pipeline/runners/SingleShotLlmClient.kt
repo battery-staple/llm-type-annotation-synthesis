@@ -75,7 +75,8 @@ class OpenCodeSingleShotLlmClient(
                 usage = usage.copy(
                     promptTokens = usage.promptTokens + u.promptTokens,
                     completionTokens = usage.completionTokens + u.completionTokens,
-                    totalTokens = usage.totalTokens + u.totalTokens
+                    totalTokens = usage.totalTokens + u.totalTokens,
+                    reasoningTokens = usage.reasoningTokens + u.reasoningTokens
                 )
             }
         }
@@ -94,7 +95,8 @@ class OpenCodeSingleShotLlmClient(
             throw SingleShotLlmException(
                 buildFailureMessage(reason, result, maxSteps, messageContents, decoded),
                 transcript = result.transcript,
-                reason = reason
+                reason = reason,
+                usage = usage
             )
         }
         val value = decoded.value

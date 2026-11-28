@@ -148,7 +148,71 @@ class SQLiteDatabaseManager(private val databaseFile: File) :
         private fun openConnection(file: File): Connection {
             file.parentFile?.mkdirs()
             Class.forName("org.sqlite.JDBC")
-            return DriverManager.getConnection("jdbc:sqlite:${file.absolutePath}")
+            return DriverManager.getConnection("jdbc:sqlite:${file.absolutePath}").also { connection ->
+                migrateTokenAccountingColumns(connection)
+            }
+        }
+
+        /**
+         * Add token-accounting columns to databases created before reasoning and
+         * unmetered-step tracking existed. Like the `session_index` migration,
+         * this runs before the superclass applies the current DDL: `CREATE TABLE
+         * IF NOT EXISTS` never adds columns to an existing table. The defaults
+         * keep every legacy row intact, and the column check makes reopening
+         * idempotent.
+         */
+        private fun migrateTokenAccountingColumns(connection: Connection) {
+            fun tableColumns(table: String): Set<String> = buildSet {
+                connection.createStatement().use { statement ->
+                    statement.executeQuery("PRAGMA table_info($table)").use { rs ->
+                        while (rs.next()) add(rs.getString("name"))
+                    }
+                }
+            }
+
+            var columnsAdded = false
+
+            val llmColumns = tableColumns("llm_invocations")
+            if (llmColumns.isNotEmpty() && "reasoning_tokens" !in llmColumns) {
+                connection.createStatement().use { statement ->
+                    statement.execute("ALTER TABLE llm_invocations ADD COLUMN reasoning_tokens INTEGER NOT NULL DEFAULT 0")
+                }
+                columnsAdded = true
+            }
+
+            val stepColumns = tableColumns("step_trajectories")
+            if (stepColumns.isNotEmpty() && "unmetered_steps" !in stepColumns) {
+                connection.createStatement().use { statement ->
+                    statement.execute("ALTER TABLE step_trajectories ADD COLUMN unmetered_steps INTEGER NOT NULL DEFAULT 0")
+                }
+                columnsAdded = true
+            }
+
+            // CREATE VIEW IF NOT EXISTS leaves an old view definition in place,
+            // so rebuild the derived step view to expose the new aggregates.
+            // Recreate it here, on this very connection: openConnection() is also
+            // used by the shutdown hook, which never runs the superclass DDL that
+            // would otherwise put the view back. Rebuilding whenever the view is
+            // missing or stale (not just when a column was added here) also
+            // repairs databases opened by an earlier, view-dropping migration.
+            val viewSql = connection.createStatement().use { statement ->
+                statement.executeQuery(
+                    "SELECT sql FROM sqlite_master WHERE type='view' AND name='v_step_summaries'"
+                ).use { rs -> if (rs.next()) rs.getString(1) else null }
+            }
+            // The current view exposes both new aggregates. A database opened by
+            // an intermediate migration can already have the table columns and a
+            // view carrying only `total_reasoning_tokens`, so require both here;
+            // otherwise that stale view would never be rebuilt.
+            val viewIsStale = viewSql == null ||
+                "total_reasoning_tokens" !in viewSql ||
+                "unmetered_steps" !in viewSql
+            if (columnsAdded || viewIsStale) {
+                connection.createStatement().use { statement ->
+                    statement.execute("DROP VIEW IF EXISTS v_step_summaries")
+                    statement.execute(Schema.STEP_SUMMARIES_VIEW_DDL)
+                }
+            }
         }
     }
 
@@ -209,8 +273,8 @@ class SQLiteDatabaseManager(private val databaseFile: File) :
                 """INSERT INTO step_trajectories
                    (step_id, run_id, step_number, attempt_number, step_name, cas_key, cache_hit,
                     success, artifacts_manifest, diff_patch, compiler_diagnostics, agent_transcript,
-                    started_at, completed_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    started_at, completed_at, unmetered_steps)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                    ON CONFLICT(step_id) DO UPDATE SET
                      cas_key=excluded.cas_key,
                      cache_hit=excluded.cache_hit,
@@ -219,7 +283,8 @@ class SQLiteDatabaseManager(private val databaseFile: File) :
                      diff_patch=excluded.diff_patch,
                      compiler_diagnostics=excluded.compiler_diagnostics,
                      agent_transcript=excluded.agent_transcript,
-                     completed_at=excluded.completed_at"""
+                     completed_at=excluded.completed_at,
+                     unmetered_steps=excluded.unmetered_steps"""
             ).use { s ->
                 s.setString(1, step.stepId)
                 s.setString(2, step.runId.value)
@@ -240,6 +305,7 @@ class SQLiteDatabaseManager(private val databaseFile: File) :
                 )
                 s.setString(13, step.startedAt)
                 s.setString(14, step.completedAt)
+                s.setInt(15, step.unmeteredSteps)
                 s.executeUpdate()
             }
         }
