@@ -1,0 +1,170 @@
+package pipeline.config
+
+import pipeline.stages.FreedomLevel
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+
+class FreedomPolicyTest {
+    private fun enabledIds(policy: EffectiveFreedomPolicy): Set<String> =
+        FeatureCatalog.features.filter { policy.enabled(it.id) }.map { it.id }.toSet()
+
+    @Test
+    fun `level0 enables the baseline lattice and source restriction`() {
+        val policy = EffectiveFreedomPolicy(FreedomLevel.LEVEL_0, emptyMap())
+
+        assertEquals(
+            setOf("marker_lattice", "default_qualifier", "default_qualifier_must_be_root", "annotation_only_sources"),
+            enabledIds(policy)
+        )
+    }
+
+    @Test
+    fun `level1 adds method contract capabilities`() {
+        val policy = EffectiveFreedomPolicy(FreedomLevel.LEVEL_1, emptyMap())
+
+        assertEquals(
+            setOf(
+                "marker_lattice", "default_qualifier", "annotation_only_sources",
+                "requires_qualifier", "ensures_qualifier", "ensures_qualifier_if"
+            ),
+            enabledIds(policy)
+        )
+        assertFalse(policy.enabled("default_qualifier_must_be_root"))
+    }
+
+    @Test
+    fun `level2 adds dependent qualifier capabilities`() {
+        val policy = EffectiveFreedomPolicy(FreedomLevel.LEVEL_2, emptyMap())
+
+        assertEquals(
+            setOf(
+                "marker_lattice", "default_qualifier", "annotation_only_sources",
+                "requires_qualifier", "ensures_qualifier", "ensures_qualifier_if",
+                "value_range_qualifiers", "regex_qualifiers", "key_for_qualifiers"
+            ),
+            enabledIds(policy)
+        )
+    }
+
+    @Test
+    fun `restrictions have inverted polarity to capabilities`() {
+        val level0 = EffectiveFreedomPolicy(FreedomLevel.LEVEL_0, emptyMap())
+        val level1 = EffectiveFreedomPolicy(FreedomLevel.LEVEL_1, emptyMap())
+
+        assertTrue(level0.enabled("default_qualifier_must_be_root"))
+        assertFalse(level1.enabled("default_qualifier_must_be_root"))
+
+        assertFalse(level0.enabled("ensures_qualifier"))
+        assertTrue(level1.enabled("ensures_qualifier"))
+
+        val widened = EffectiveFreedomPolicy(
+            FreedomLevel.LEVEL_1,
+            mapOf("default_qualifier_must_be_root" to FeatureLevel.LEVEL_1)
+        )
+        assertTrue(widened.enabled("default_qualifier_must_be_root"))
+    }
+
+    @Test
+    fun `disabled beats ceiling`() {
+        val policy = EffectiveFreedomPolicy(
+            FreedomLevel.LEVEL_2,
+            mapOf(
+                "value_range_qualifiers" to FeatureLevel.DISABLED,
+                "requires_qualifier" to FeatureLevel.DISABLED
+            )
+        )
+
+        assertFalse(policy.enabled("value_range_qualifiers"))
+        assertFalse(policy.enabled("requires_qualifier"))
+        assertTrue(policy.enabled("regex_qualifiers"))
+        assertTrue(policy.promptVariables().getValue("prohibited_features").contains("value_range_qualifiers"))
+    }
+
+    @Test
+    fun `required features cannot be disabled`() {
+        val marker = assertFailsWith<IllegalArgumentException> {
+            EffectiveFreedomPolicy(FreedomLevel.LEVEL_0, mapOf("marker_lattice" to FeatureLevel.DISABLED))
+        }
+        val source = assertFailsWith<IllegalArgumentException> {
+            EffectiveFreedomPolicy(FreedomLevel.LEVEL_0, mapOf("annotation_only_sources" to FeatureLevel.DISABLED))
+        }
+
+        assertTrue(marker.message.orEmpty().contains("required"))
+        assertTrue(source.message.orEmpty().contains("annotation_only_sources"))
+    }
+
+    @Test
+    fun `fingerprint is order independent and includes the ceiling`() {
+        val first = EffectiveFreedomPolicy(
+            FreedomLevel.LEVEL_1,
+            linkedMapOf(
+                "ensures_qualifier" to FeatureLevel.LEVEL_2,
+                "value_range_qualifiers" to FeatureLevel.LEVEL_1
+            )
+        )
+        val second = EffectiveFreedomPolicy(
+            FreedomLevel.LEVEL_1,
+            linkedMapOf(
+                "value_range_qualifiers" to FeatureLevel.LEVEL_1,
+                "ensures_qualifier" to FeatureLevel.LEVEL_2
+            )
+        )
+        val explicitDefaults = EffectiveFreedomPolicy(
+            FreedomLevel.LEVEL_1,
+            mapOf("requires_qualifier" to FeatureLevel.LEVEL_1)
+        )
+
+        assertEquals(first.fingerprint(), second.fingerprint())
+        assertEquals(EffectiveFreedomPolicy(FreedomLevel.LEVEL_1, emptyMap()).fingerprint(), explicitDefaults.fingerprint())
+        assertTrue(first.fingerprint().startsWith("level1|"))
+        assertTrue(first.fingerprint().contains("ensures_qualifier=level2"))
+        assertFalse(first.fingerprint() == EffectiveFreedomPolicy(FreedomLevel.LEVEL_2, emptyMap()).fingerprint())
+    }
+
+    @Test
+    fun `prompt variables carry catalog rule text for the effective features`() {
+        val level0 = EffectiveFreedomPolicy(FreedomLevel.LEVEL_0, emptyMap()).promptVariables()
+        val level1 = EffectiveFreedomPolicy(FreedomLevel.LEVEL_1, emptyMap()).promptVariables()
+        val level2 = EffectiveFreedomPolicy(FreedomLevel.LEVEL_2, emptyMap()).promptVariables()
+
+        assertEquals(
+            setOf(
+                "freedom_level", "enabled_features", "prohibited_features", "lattice_rules",
+                "contract_rules", "dependent_qualifier_rules", "source_shape_rule"
+            ),
+            level0.keys
+        )
+        assertEquals("level0", level0.getValue("freedom_level"))
+        assertTrue(level0.getValue("lattice_rules").contains("@DefaultQualifierInHierarchy must also be the lattice root"))
+        assertFalse(level1.getValue("lattice_rules").contains("must also be the lattice root"))
+        assertEquals("", level0.getValue("contract_rules"))
+        assertTrue(level1.getValue("contract_rules").contains("@EnsuresQualifierIf"))
+        assertEquals("", level1.getValue("dependent_qualifier_rules"))
+        assertTrue(level2.getValue("dependent_qualifier_rules").contains("@IntRange"))
+        assertTrue(level2.getValue("dependent_qualifier_rules").contains("@MinLen"))
+        assertTrue(level2.getValue("dependent_qualifier_rules").contains("@Regex"))
+        assertTrue(level2.getValue("dependent_qualifier_rules").contains("@KeyFor"))
+        assertFalse(level2.getValue("dependent_qualifier_rules").contains("@Range"))
+        assertFalse(level2.getValue("dependent_qualifier_rules").contains("@Pattern"))
+        assertTrue(level0.getValue("source_shape_rule").contains("annotation declarations"))
+    }
+
+    @Test
+    fun `from synthesis section merges catalog defaults with overrides`() {
+        val section = SynthesisSection(
+            freedomLevel = FreedomLevel.LEVEL_2,
+            featureLevels = mapOf("ensures_qualifier" to "level2", "regex_qualifiers" to "disabled")
+        )
+
+        val policy = EffectiveFreedomPolicy.from(section)
+
+        assertEquals(FreedomLevel.LEVEL_2, policy.ceiling)
+        assertTrue(policy.enabled("ensures_qualifier"))
+        assertFalse(policy.enabled("regex_qualifiers"))
+        assertTrue(policy.enabled("key_for_qualifiers"))
+        assertEquals(policy.fingerprint(), FreedomPolicy.from(section).fingerprint())
+    }
+}

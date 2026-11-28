@@ -1,10 +1,15 @@
 package pipeline.config
 
+import java.io.File
 import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlinx.serialization.json.jsonObject
+import pipeline.stages.FreedomLevel
+import pipeline.util.PipelineJson
 
 class ProjectConfigTest {
     @Test
@@ -140,5 +145,153 @@ class ProjectConfigTest {
         } finally {
             dir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun `legacy config resolves catalog feature defaults`() = withTempConfig(
+        """
+        synthesis:
+          freedom_level: "level0"
+        """
+    ) { file ->
+        val config = ProjectConfig.load(file)
+
+        assertEquals(emptyMap(), config.synthesis.featureLevels)
+        val policy = config.effectiveFreedomPolicy()
+        assertEquals(
+            EffectiveFreedomPolicy(FreedomLevel.LEVEL_0, emptyMap()).fingerprint(),
+            policy.fingerprint()
+        )
+        assertTrue(policy.enabled("marker_lattice"))
+        assertTrue(policy.enabled("default_qualifier_must_be_root"))
+        assertFalse(policy.enabled("ensures_qualifier"))
+    }
+
+    @Test
+    fun `decodes feature level overrides`() = withTempConfig(
+        """
+        synthesis:
+          freedom_level: "level1"
+          feature_levels:
+            ensures_qualifier: "level2"
+            value_range_qualifiers: "disabled"
+            default_qualifier_must_be_root: "level1"
+        """
+    ) { file ->
+        val config = ProjectConfig.load(file)
+
+        assertEquals(
+            mapOf(
+                "ensures_qualifier" to "level2",
+                "value_range_qualifiers" to "disabled",
+                "default_qualifier_must_be_root" to "level1"
+            ),
+            config.synthesis.featureLevels
+        )
+        val policy = config.effectiveFreedomPolicy()
+        assertTrue(policy.enabled("requires_qualifier"))
+        assertFalse(policy.enabled("ensures_qualifier"))
+        assertFalse(policy.enabled("value_range_qualifiers"))
+        assertTrue(policy.enabled("default_qualifier_must_be_root"))
+    }
+
+    @Test
+    fun `rejects unknown feature id with valid ids and a suggestion`() = withTempConfig(
+        """
+        synthesis:
+          feature_levels:
+            marker_lattic: "level1"
+        """
+    ) { file ->
+        val error = assertFailsWith<IllegalArgumentException> { ProjectConfig.load(file) }
+
+        assertTrue(error.message.orEmpty().contains("marker_lattic"), error.message)
+        assertTrue(error.message.orEmpty().contains("did you mean 'marker_lattice'"), error.message)
+        assertTrue(error.message.orEmpty().contains("annotation_only_sources"), error.message)
+    }
+
+    @Test
+    fun `rejects invalid feature level with the valid values`() = withTempConfig(
+        """
+        synthesis:
+          feature_levels:
+            marker_lattice: "level3"
+        """
+    ) { file ->
+        val error = assertFailsWith<IllegalArgumentException> { ProjectConfig.load(file) }
+
+        assertTrue(error.message.orEmpty().contains("invalid level 'level3'"), error.message)
+        assertTrue(error.message.orEmpty().contains("level0, level1, level2, disabled"), error.message)
+    }
+
+    @Test
+    fun `rejects duplicate feature level keys`() = withTempConfig(
+        """
+        synthesis:
+          feature_levels:
+            ensures_qualifier: "level1"
+            ensures_qualifier: "level2"
+        """
+    ) { file ->
+        val error = assertFailsWith<IllegalArgumentException> { ProjectConfig.load(file) }
+
+        assertTrue(error.message.orEmpty().contains("duplicate key 'ensures_qualifier'"), error.message)
+    }
+
+    @Test
+    fun `rejects disabling a required feature`() = withTempConfig(
+        """
+        synthesis:
+          feature_levels:
+            annotation_only_sources: "disabled"
+        """
+    ) { file ->
+        val error = assertFailsWith<IllegalArgumentException> { ProjectConfig.load(file) }
+
+        assertTrue(error.message.orEmpty().contains("required features cannot be disabled"), error.message)
+        assertTrue(error.message.orEmpty().contains("annotation_only_sources"), error.message)
+    }
+
+    @Test
+    fun `rejects non-map feature levels clearly`() = withTempConfig(
+        """
+        synthesis:
+          feature_levels: "level1"
+        """
+    ) { file ->
+        val error = assertFailsWith<IllegalArgumentException> { ProjectConfig.load(file) }
+
+        assertTrue(error.message.orEmpty().contains("synthesis.feature_levels must be a map"), error.message)
+    }
+
+    @Test
+    fun `config snapshot retains feature levels`() = withTempConfig(
+        """
+        synthesis:
+          freedom_level: "level2"
+          feature_levels:
+            ensures_qualifier: "level2"
+        """
+    ) { file ->
+        val config = ProjectConfig.load(file)
+        val snapshot = PipelineJson.compact.encodeToString(ProjectConfig.serializer(), config)
+        val synthesis = PipelineJson.compact.parseToJsonElement(snapshot).jsonObject.getValue("synthesis").jsonObject
+
+        assertEquals("level2", synthesis.getValue("freedom_level").toString().trim('"'))
+        assertEquals(
+            "level2",
+            synthesis.getValue("feature_levels").jsonObject.getValue("ensures_qualifier").toString().trim('"')
+        )
+    }
+}
+
+private fun withTempConfig(yaml: String, block: (File) -> Unit) {
+    val dir = Files.createTempDirectory("project-config-features").toFile()
+    try {
+        val file = dir.resolve("project.yaml")
+        file.writeText(yaml.trimIndent())
+        block(file)
+    } finally {
+        dir.deleteRecursively()
     }
 }

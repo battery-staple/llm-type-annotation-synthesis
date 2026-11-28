@@ -121,7 +121,8 @@ data class SynthesisSection(
      */
     @SerialName("builtin_checker") val builtinChecker: String = "org.checkerframework.checker.nullness.NullnessChecker",
     /** Number of agent sessions (feedback rounds) inside one stage execution. */
-    @SerialName("retry_sessions") val retrySessions: Int = 3
+    @SerialName("retry_sessions") val retrySessions: Int = 3,
+    @SerialName("feature_levels") val featureLevels: Map<String, String> = emptyMap()
 ) {
     init {
         require(retrySessions >= 1) { "synthesis.retry_sessions must be at least 1" }
@@ -206,13 +207,18 @@ data class ProjectConfig(
     val verification: VerificationSection = VerificationSection(),
     @Transient val sourceFile: File = File("project_config.yaml")
 ) {
+    fun effectiveFreedomPolicy(): EffectiveFreedomPolicy = FreedomPolicy.from(synthesis)
+
     companion object {
         private val yaml = Yaml(configuration = YamlConfiguration(strictMode = false))
 
         fun load(file: File): ProjectConfig {
             val absolute = file.absoluteFile
             require(absolute.isFile) { "Configuration file not found: ${absolute.absolutePath}" }
-            val decoded = yaml.decodeFromString(ProjectConfig.serializer(), absolute.readText())
+            val raw = absolute.readText()
+            validateFeatureLevelKeys(raw)
+            val decoded = yaml.decodeFromString(ProjectConfig.serializer(), raw)
+            validateFeatureLevels(decoded.synthesis.featureLevels)
             val base = absolute.parentFile ?: File(".")
             fun resolve(raw: String): String = if (raw.isBlank()) raw else {
                 val path = File(raw).let { if (it.isAbsolute) it else File(base, raw) }
@@ -248,4 +254,84 @@ data class ProjectConfig(
             return config
         }
     }
+}
+
+private fun validateFeatureLevelKeys(raw: String) {
+    val lines = raw.lines()
+    lines.forEachIndexed { index, line ->
+        val trimmed = line.trimStart()
+        if (!trimmed.startsWith("feature_levels:")) return@forEachIndexed
+        val inline = trimmed.substringAfter(":", "").trim()
+        if (inline.isNotEmpty() && !inline.startsWith("{")) {
+            throw IllegalArgumentException(
+                "synthesis.feature_levels must be a map of feature id to level; got '$inline'"
+            )
+        }
+        if (inline.startsWith("{")) {
+            val body = inline.removePrefix("{").substringBeforeLast("}")
+            val seen = mutableSetOf<String>()
+            body.split(",").forEach { entry ->
+                if (entry.isNotBlank()) {
+                    addFeatureKey(seen, entry.substringBefore(":").trim().trim('"', '\''))
+                }
+            }
+            return@forEachIndexed
+        }
+        val indent = line.length - trimmed.length
+        val seen = mutableSetOf<String>()
+        for (child in lines.drop(index + 1)) {
+            if (child.isBlank() || child.trimStart().startsWith("#")) continue
+            val childTrimmed = child.trimStart()
+            if (child.length - childTrimmed.length <= indent) break
+            if (childTrimmed.contains(":")) {
+                addFeatureKey(seen, childTrimmed.substringBefore(":").trim().trim('"', '\''))
+            }
+        }
+    }
+}
+
+private fun addFeatureKey(seen: MutableSet<String>, key: String) {
+    require(seen.add(key)) { "synthesis.feature_levels contains duplicate key '$key'" }
+}
+
+private fun validateFeatureLevels(levels: Map<String, String>) {
+    levels.forEach { (id, raw) ->
+        val spec = FeatureCatalog.find(id)
+        if (spec == null) {
+            val suggestion = closestFeatureId(id)?.let { "; did you mean '$it'?" } ?: ""
+            throw IllegalArgumentException(
+                "synthesis.feature_levels contains unknown feature '$id'$suggestion; " +
+                    "valid feature ids: ${FeatureCatalog.validIds.joinToString(", ")}"
+            )
+        }
+        val level = FeatureCatalog.parseLevel(id, raw)
+        require(!(spec.required && level == FeatureLevel.DISABLED)) {
+            "synthesis.feature_levels['$id'] cannot be 'disabled': required features cannot be disabled"
+        }
+    }
+}
+
+private fun closestFeatureId(id: String): String? =
+    FeatureCatalog.validIds
+        .map { it to editDistance(id.lowercase(), it) }
+        .minByOrNull { it.second }
+        ?.takeIf { it.second <= maxOf(2, id.length / 3) }
+        ?.first
+
+private fun editDistance(a: String, b: String): Int {
+    var previous = (0..b.length).toList()
+    a.forEachIndexed { i, ca ->
+        val current = mutableListOf(i + 1)
+        b.forEachIndexed { j, cb ->
+            current.add(
+                minOf(
+                    current[j] + 1,
+                    previous[j + 1] + 1,
+                    previous[j] + if (ca == cb) 0 else 1
+                )
+            )
+        }
+        previous = current
+    }
+    return previous.last()
 }

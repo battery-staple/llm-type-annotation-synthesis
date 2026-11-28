@@ -69,7 +69,23 @@ sample:
   temperature: 0.0
 
 synthesis:
+  # Ceiling preset: capabilities switch on at this level or below it, while
+  # restrictions apply while the ceiling is at or under their threshold.
   freedom_level: "level0"
+  # Per-feature levels override that preset. Defaults:
+  #   marker_lattice=level0 (required), default_qualifier=level0 (required),
+  #   default_qualifier_must_be_root=level0,
+  #   annotation_only_sources=level2 (required),
+  #   requires_qualifier=level1, ensures_qualifier=level1,
+  #   ensures_qualifier_if=level1, value_range_qualifiers=level2,
+  #   regex_qualifiers=level2, key_for_qualifiers=level2.
+  # Example moves: promote ensures_qualifier to level2, disable
+  # value_range_qualifiers, or widen the default-must-be-root restriction to
+  # level1. Required features cannot be disabled.
+  # feature_levels:
+  #   ensures_qualifier: "level2"
+  #   value_range_qualifiers: "disabled"
+  #   default_qualifier_must_be_root: "level1"
   allowed_checkers: "all"
   # The single built-in processor an agent may choose when allowed_checkers is
   # "all" or "builtin_only". Never used as a silent fallback.
