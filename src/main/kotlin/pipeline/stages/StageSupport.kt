@@ -165,7 +165,10 @@ data class QualifierInfo(
      * empty edge the Checker Framework needs to build its hierarchy map.
      */
     val hasSubtypeOf: Boolean,
+    /** Structural root of the lattice: an explicit `@SubtypeOf` with no parents. */
     val isTop: Boolean,
+    /** Carries `@DefaultQualifierInHierarchy`; at Level 1 this need not be [isTop]. */
+    val isDefaultQualifier: Boolean,
     val isBottom: Boolean,
     val typeUse: Boolean,
     val targetType: String = "java.lang.Object"
@@ -181,7 +184,10 @@ object QualifierDiscovery {
             .toList()
         val parentNames = discovered.flatMap { it.subtypesOf }.toSet()
         return discovered.map { info ->
-            info.copy(isBottom = info.subtypesOf.isNotEmpty() && info.simpleName !in parentNames)
+            info.copy(
+                isTop = info.hasSubtypeOf && info.subtypesOf.isEmpty(),
+                isBottom = info.subtypesOf.isNotEmpty() && info.simpleName !in parentNames,
+            )
         }
     }
 
@@ -193,7 +199,9 @@ object QualifierDiscovery {
             val typeUse = target?.toString()?.contains("TYPE_USE") == true
             val subtypeAnnotation = declaration.annotations.firstOrNull { it.nameAsString.endsWith("SubtypeOf") }
             val parents = subtypeAnnotation?.let { parseSubtypeOf(it) } ?: emptyList()
-            val isTop = declaration.annotations.any { it.nameAsString.endsWith("DefaultQualifierInHierarchy") }
+            val isDefaultQualifier = declaration.annotations.any {
+                it.nameAsString.endsWith("DefaultQualifierInHierarchy")
+            }
             val simple = declaration.nameAsString
             QualifierInfo(
                 fqcn = Fqcn(if (pkg.isEmpty()) simple else "$pkg.$simple"),
@@ -201,7 +209,8 @@ object QualifierDiscovery {
                 simpleName = simple,
                 subtypesOf = parents,
                 hasSubtypeOf = subtypeAnnotation != null,
-                isTop = isTop,
+                isTop = false,
+                isDefaultQualifier = isDefaultQualifier,
                 isBottom = false,
                 typeUse = typeUse
             )
@@ -270,15 +279,24 @@ object QualifierValidator {
 
     /**
      * Structural validation for a custom marker hierarchy. Compilation only
-     * proves the annotations are legal Java; this proves they form the single
-     * root / single bottom strict lattice the Level 0 contract requires.
+     * proves the annotations are legal Java; this proves they form a single-root /
+     * single-bottom strict lattice.
      *
-     * Every qualifier must carry an explicit `@SubtypeOf`: the root is the sole
-     * `@DefaultQualifierInHierarchy` marker and must declare `@SubtypeOf({})`.
-     * Without that empty edge the Checker Framework omits the root from its
+     * Every qualifier must carry an explicit `@SubtypeOf`: the root must declare
+     * `@SubtypeOf({})`, otherwise the Checker Framework omits it from its
      * directSuperMap and crashes before reporting any source diagnostics.
+     *
+     * The lattice root is a structural notion (empty `@SubtypeOf`), distinct from
+     * the default qualifier marked `@DefaultQualifierInHierarchy`. Level 0 requires
+     * those to be the same qualifier. From Level 1 on, the default may sit anywhere
+     * in the lattice: the Checker Framework only requires exactly one default per
+     * hierarchy, and a non-root default is legal (it may merely produce an
+     * `inconsistent.constructor.type` warning).
      */
-    fun validateTypeUseLattice(sourceDir: File): List<String> {
+    fun validateTypeUseLattice(
+        sourceDir: File,
+        freedomLevel: FreedomLevel = FreedomLevel.LEVEL_0,
+    ): List<String> {
         if (!sourceDir.isDirectory) return listOf("custom_quals_src/ is missing")
         val all = QualifierDiscovery.discover(sourceDir)
         if (all.isEmpty()) return listOf("custom_quals_src/ contains no annotation declarations")
@@ -318,16 +336,33 @@ object QualifierValidator {
             problems += "qualifier hierarchy contains a @SubtypeOf cycle: ${cycle.joinToString(" -> ")}"
         }
 
+        // The root is defined by the empty @SubtypeOf edge, not by the default
+        // qualifier marker. This keeps Level 1 free to place the default anywhere
+        // in the lattice while still giving Checker an unambiguous top.
         val roots = unique.filter { it.isTop }
         when {
-            roots.isEmpty() -> problems += "no root qualifier; exactly one qualifier must be " +
-                "annotated @DefaultQualifierInHierarchy and declare @SubtypeOf({})"
+            roots.isEmpty() -> problems += "no root qualifier; exactly one qualifier must declare @SubtypeOf({})"
             roots.size > 1 -> problems += "multiple root qualifiers: " +
                 roots.joinToString(", ") { "@${it.simpleName}" } + "; exactly one is required"
         }
-        roots.filter { it.hasSubtypeOf && it.subtypesOf.isNotEmpty() }.forEach {
-            problems += "root qualifier @${it.simpleName} must declare @SubtypeOf({}) with an empty " +
-                "supertype edge, not @SubtypeOf parents"
+
+        // Checker crashes with BugInCF both when no default exists ("Every checker
+        // must specify a default qualifier") and when two qualifiers in the same
+        // hierarchy carry the marker ("Only one qualifier from a hierarchy can be
+        // the default"). Exactly one default is therefore the weakest legal rule
+        // at every freedom level; only its placement is relaxed at Level 1+.
+        val defaults = unique.filter { it.isDefaultQualifier }
+        when {
+            defaults.isEmpty() -> problems += "no default qualifier; exactly one qualifier must be " +
+                "annotated @DefaultQualifierInHierarchy"
+            defaults.size > 1 -> problems += "multiple default qualifiers: " +
+                defaults.joinToString(", ") { "@${it.simpleName}" } + "; exactly one is required"
+        }
+        if (freedomLevel == FreedomLevel.LEVEL_0 && roots.size == 1 && defaults.size == 1 &&
+            roots.single().simpleName != defaults.single().simpleName
+        ) {
+            problems += "root qualifier @${roots.single().simpleName} must also carry " +
+                "@DefaultQualifierInHierarchy; Level 0 requires the default to be the lattice root"
         }
 
         val parentNames = qualifiers.flatMap { it.subtypesOf }.toSet()

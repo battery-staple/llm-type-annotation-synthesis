@@ -175,6 +175,27 @@ class SynthesisStageTest {
     }
 
     @Test
+    fun `level 0 rejects a custom hierarchy whose default qualifier is a child`() = runBlocking {
+        withFixture(AllowedCheckers.CUSTOM_ONLY, sourcesWriter = ::writeDefaultOnChildSources) { fixture ->
+            val result = fixture.stage.execute(fixture.context, SynthesisInput(bug))
+            val failure = assertIs<StageResult.TransientFailure>(result)
+            assertContains(failure.error.message.orEmpty(), "@DefaultQualifierInHierarchy")
+        }
+    }
+
+    @Test
+    fun `level 1 accepts a custom hierarchy whose default qualifier is a child`() = runBlocking {
+        withFixture(
+            AllowedCheckers.CUSTOM_ONLY,
+            freedomLevel = FreedomLevel.LEVEL_1,
+            sourcesWriter = ::writeDefaultOnChildSources,
+        ) { fixture ->
+            val result = fixture.stage.execute(fixture.context, SynthesisInput(bug))
+            assertIs<StageResult.Success<SynthesizedLattice>>(result)
+        }
+    }
+
+    @Test
     fun `builtin decision rejects custom qualifier sources`() = runBlocking {
         withFixture(AllowedCheckers.BUILTIN_ONLY, customDecision = false) { fixture ->
             val result = fixture.stage.execute(fixture.context, SynthesisInput(bug))
@@ -242,6 +263,8 @@ class SynthesisStageTest {
         processor: String? = null,
         canaryScript: String? = null,
         retrySessions: Int? = null,
+        freedomLevel: FreedomLevel = FreedomLevel.LEVEL_0,
+        sourcesWriter: ((File) -> Unit)? = null,
         block: suspend (Fixture) -> Unit,
     ) {
         val root = Files.createTempDirectory("synthesis-stage-test").toFile()
@@ -271,7 +294,9 @@ class SynthesisStageTest {
             val agent = FakeAgent { cwd ->
                 if (decision) writeDecision(cwd, customDecision, processor)
                 writeGuide(cwd)
-                if (sources) writeSources(cwd, malformed)
+                if (sources) {
+                    if (sourcesWriter != null) sourcesWriter(cwd) else writeSources(cwd, malformed)
+                }
             }
             val javac = FakeJavac()
             val database = RecordingDatabase()
@@ -284,6 +309,7 @@ class SynthesisStageTest {
                 synthesis = base.synthesis.copy(
                     allowedCheckers = allowed,
                     retrySessions = retrySessions ?: base.synthesis.retrySessions,
+                    freedomLevel = freedomLevel,
                 ),
             )
             val context = RunContext(
@@ -359,6 +385,41 @@ class SynthesisStageTest {
             import org.checkerframework.framework.qual.SubtypeOf;
             @Target(ElementType.TYPE_USE)
             @Retention(RetentionPolicy.RUNTIME)
+            @SubtypeOf(Root.class)
+            public @interface Child {}
+            """.trimIndent(),
+        )
+    }
+
+    private fun writeDefaultOnChildSources(cwd: File) {
+        val dir = cwd.resolve("custom_quals_src")
+        dir.mkdirs()
+        dir.resolve("Root.java").writeText(
+            """
+            package demo.qual;
+            import java.lang.annotation.ElementType;
+            import java.lang.annotation.Retention;
+            import java.lang.annotation.RetentionPolicy;
+            import java.lang.annotation.Target;
+            import org.checkerframework.framework.qual.SubtypeOf;
+            @Target(ElementType.TYPE_USE)
+            @Retention(RetentionPolicy.RUNTIME)
+            @SubtypeOf({})
+            public @interface Root {}
+            """.trimIndent(),
+        )
+        dir.resolve("Child.java").writeText(
+            """
+            package demo.qual;
+            import java.lang.annotation.ElementType;
+            import java.lang.annotation.Retention;
+            import java.lang.annotation.RetentionPolicy;
+            import java.lang.annotation.Target;
+            import org.checkerframework.framework.qual.DefaultQualifierInHierarchy;
+            import org.checkerframework.framework.qual.SubtypeOf;
+            @Target(ElementType.TYPE_USE)
+            @Retention(RetentionPolicy.RUNTIME)
+            @DefaultQualifierInHierarchy
             @SubtypeOf(Root.class)
             public @interface Child {}
             """.trimIndent(),

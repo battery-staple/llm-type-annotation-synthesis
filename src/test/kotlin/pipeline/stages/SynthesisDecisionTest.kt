@@ -158,6 +158,132 @@ class SynthesisDecisionTest {
     }
 
     @Test
+    fun `lattice validator at level 0 rejects a default qualifier on a child`() = withTempDir { dir ->
+        writeQualifier(dir, "Root", """
+            @SubtypeOf({})
+            @Target(ElementType.TYPE_USE)
+            @Retention(RetentionPolicy.RUNTIME)
+            public @interface Root {}
+        """)
+        writeQualifier(dir, "Child", """
+            @DefaultQualifierInHierarchy
+            @SubtypeOf(Root.class)
+            @Target(ElementType.TYPE_USE)
+            @Retention(RetentionPolicy.RUNTIME)
+            public @interface Child {}
+        """)
+        val problems = QualifierValidator.validateTypeUseLattice(dir, FreedomLevel.LEVEL_0)
+        assertTrue(problems.any { it.contains("root qualifier") && it.contains("@DefaultQualifierInHierarchy") }, problems.toString())
+    }
+
+    @Test
+    fun `lattice validator at level 1 accepts a default qualifier on a child`() = withTempDir { dir ->
+        writeQualifier(dir, "Root", """
+            @SubtypeOf({})
+            @Target(ElementType.TYPE_USE)
+            @Retention(RetentionPolicy.RUNTIME)
+            public @interface Root {}
+        """)
+        writeQualifier(dir, "Child", """
+            @DefaultQualifierInHierarchy
+            @SubtypeOf(Root.class)
+            @Target(ElementType.TYPE_USE)
+            @Retention(RetentionPolicy.RUNTIME)
+            public @interface Child {}
+        """)
+        assertTrue(QualifierValidator.validateTypeUseLattice(dir, FreedomLevel.LEVEL_1).isEmpty())
+    }
+
+    @Test
+    fun `lattice validator at level 2 accepts a default qualifier on a child`() = withTempDir { dir ->
+        writeQualifier(dir, "Root", """
+            @SubtypeOf({})
+            @Target(ElementType.TYPE_USE)
+            @Retention(RetentionPolicy.RUNTIME)
+            public @interface Root {}
+        """)
+        writeQualifier(dir, "Child", """
+            @DefaultQualifierInHierarchy
+            @SubtypeOf(Root.class)
+            @Target(ElementType.TYPE_USE)
+            @Retention(RetentionPolicy.RUNTIME)
+            public @interface Child {}
+        """)
+        assertTrue(QualifierValidator.validateTypeUseLattice(dir, FreedomLevel.LEVEL_2).isEmpty())
+    }
+
+    @Test
+    fun `lattice validator at level 1 accepts a default on a middle qualifier`() = withTempDir { dir ->
+        writeQualifier(dir, "Root", """
+            @SubtypeOf({})
+            @Target(ElementType.TYPE_USE)
+            @Retention(RetentionPolicy.RUNTIME)
+            public @interface Root {}
+        """)
+        writeQualifier(dir, "Middle", """
+            @DefaultQualifierInHierarchy
+            @SubtypeOf(Root.class)
+            @Target(ElementType.TYPE_USE)
+            @Retention(RetentionPolicy.RUNTIME)
+            public @interface Middle {}
+        """)
+        writeQualifier(dir, "Bottom", child("Bottom", "Middle"))
+        assertTrue(QualifierValidator.validateTypeUseLattice(dir, FreedomLevel.LEVEL_1).isEmpty())
+    }
+
+    @Test
+    fun `lattice validator at level 1 still requires exactly one default qualifier`() = withTempDir { dir ->
+        writeQualifier(dir, "Root", """
+            @SubtypeOf({})
+            @Target(ElementType.TYPE_USE)
+            @Retention(RetentionPolicy.RUNTIME)
+            public @interface Root {}
+        """)
+        writeQualifier(dir, "Child", child("Child", "Root"))
+        val noDefault = QualifierValidator.validateTypeUseLattice(dir, FreedomLevel.LEVEL_1)
+        assertTrue(noDefault.any { it.contains("no default qualifier") }, noDefault.toString())
+
+        dir.resolve("Root.java").writeText(
+            """
+            import org.checkerframework.framework.qual.*;
+            import java.lang.annotation.*;
+            @DefaultQualifierInHierarchy
+            @SubtypeOf({})
+            @Target(ElementType.TYPE_USE)
+            @Retention(RetentionPolicy.RUNTIME)
+            public @interface Root {}
+            """.trimIndent(),
+        )
+        dir.resolve("Child.java").writeText(
+            """
+            import org.checkerframework.framework.qual.*;
+            import java.lang.annotation.*;
+            @DefaultQualifierInHierarchy
+            @SubtypeOf(Root.class)
+            @Target(ElementType.TYPE_USE)
+            @Retention(RetentionPolicy.RUNTIME)
+            public @interface Child {}
+            """.trimIndent(),
+        )
+        val twoDefaults = QualifierValidator.validateTypeUseLattice(dir, FreedomLevel.LEVEL_1)
+        assertTrue(twoDefaults.any { it.contains("multiple default qualifiers") }, twoDefaults.toString())
+    }
+
+    @Test
+    fun `lattice validator at level 0 rejects multiple default qualifiers`() = withTempDir { dir ->
+        writeQualifier(dir, "Root", root("Root"))
+        writeQualifier(dir, "Child", """
+            @DefaultQualifierInHierarchy
+            @SubtypeOf(Root.class)
+            @Target(ElementType.TYPE_USE)
+            @Retention(RetentionPolicy.RUNTIME)
+            public @interface Child {}
+        """)
+        val problems = QualifierValidator.validateTypeUseLattice(dir, FreedomLevel.LEVEL_0)
+        assertTrue(problems.any { it.contains("multiple default qualifiers") }, problems.toString())
+    }
+
+    @Test
     fun `lattice validator reports missing TYPE_USE target`() = withTempDir { dir ->
         writeQualifier(dir, "Root", """
             @DefaultQualifierInHierarchy

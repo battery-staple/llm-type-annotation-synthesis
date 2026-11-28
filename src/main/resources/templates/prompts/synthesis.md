@@ -65,11 +65,7 @@ harness validates the guide even when the Java sources are already present.
    Each file declares exactly one qualifier annotation:
    - `@Target({ElementType.TYPE_USE, ElementType.TYPE_PARAMETER})`
    - `@Retention(RetentionPolicy.RUNTIME)`
-   - An explicit `@SubtypeOf(...)` annotation on EVERY qualifier, root included.
-     The root (the one marked `@DefaultQualifierInHierarchy`) MUST be written as
-     `@SubtypeOf({})` so it registers an empty supertype edge. Omitting
-     `@SubtypeOf` on the root or relying on `@DefaultQualifierInHierarchy` alone
-     makes the Checker Framework crash with "is not a key in the directSuperMap".
+   {{default_qualifier_rule}}
      The other annotations build a strict lattice with that single root and at
      least one child qualifier.
    - EXACTLY ONE bottom qualifier. The Checker Framework rejects a hierarchy with

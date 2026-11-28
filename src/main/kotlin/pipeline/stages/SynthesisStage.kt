@@ -202,6 +202,7 @@ class SynthesisStage(
                 "description" to bug.bugDescription,
                 "commit_diff" to bug.commitDiff,
                 "freedom_level" to freedomLevelName(ctx.config.synthesis.freedomLevel),
+                "default_qualifier_rule" to defaultQualifierRule(ctx.config.synthesis.freedomLevel),
                 "allowed_checkers" to allowedCheckersName(ctx.config.synthesis.allowedCheckers),
                 "custom_processor" to ctx.config.checker.processor,
                 "builtin_checker" to builtinChecker.processor,
@@ -524,7 +525,10 @@ class SynthesisStage(
                         "under custom_quals_src/"
                 } else {
                     problems += QualifierValidator.validatePureMarkerSources(sourcesWorkspace)
-                    problems += QualifierValidator.validateTypeUseLattice(sourcesWorkspace)
+                    problems += QualifierValidator.validateTypeUseLattice(
+                        sourcesWorkspace,
+                        ctx.config.synthesis.freedomLevel,
+                    )
                     val stagingJar = stagingDir.resolve(ArtifactNames.CUSTOM_QUALS_JAR)
                     val classpath = if (checkerQualJar.isFile) listOf(checkerQualJar) else emptyList()
                     val result = runCatching { javac.compileAndPackageJar(javaFiles, stagingJar, classpath) }.getOrElse { error ->
@@ -689,6 +693,23 @@ internal fun freedomLevelName(level: FreedomLevel): String = when (level) {
     FreedomLevel.LEVEL_0 -> "level0"
     FreedomLevel.LEVEL_1 -> "level1"
     FreedomLevel.LEVEL_2 -> "level2"
+}
+
+/** Level-specific wording for the qualifier-source rules in `synthesis.md`. */
+internal fun defaultQualifierRule(level: FreedomLevel): String = when (level) {
+    FreedomLevel.LEVEL_0 ->
+        "- An explicit `@SubtypeOf(...)` annotation on EVERY qualifier, root included.\n" +
+            "     The root (the one marked `@DefaultQualifierInHierarchy`) MUST be written as\n" +
+            "     `@SubtypeOf({})` so it registers an empty supertype edge. Omitting\n" +
+            "     `@SubtypeOf` on the root or relying on `@DefaultQualifierInHierarchy` alone\n" +
+            "     makes the Checker Framework crash with \"is not a key in the directSuperMap\"."
+    FreedomLevel.LEVEL_1, FreedomLevel.LEVEL_2 ->
+        "- An explicit `@SubtypeOf(...)` annotation on EVERY qualifier. The lattice\n" +
+            "     root MUST be written as `@SubtypeOf({})` so it registers an empty supertype\n" +
+            "     edge; omitting `@SubtypeOf` on it makes the Checker Framework crash with\n" +
+            "     \"is not a key in the directSuperMap\". Exactly one qualifier must carry\n" +
+            "     `@DefaultQualifierInHierarchy`, but at this level it may be any qualifier\n" +
+            "     in the lattice (root or child), not necessarily the root."
 }
 
 internal fun allowedCheckersName(allowed: AllowedCheckers): String = when (allowed) {
