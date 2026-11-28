@@ -1,6 +1,7 @@
 package pipeline.cas
 
 import java.io.File
+import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -178,6 +179,26 @@ class CacheKeySampleIdentityTest {
             stage.computeCacheKey(context(sampleIndex = 0), input),
             stage.computeCacheKey(context(sampleIndex = 3, temperature = 0.1), input)
         )
+    }
+
+    @Test
+    fun `ingestion key ignores worktree path and the settings stub`() {
+        val stage = IngestionStage(noopRunner)
+        val input = IngestionInput(benchmarkId, "/nonexistent/repo", commit, parent)
+        val first = Files.createTempDirectory("cache-key-worktree-a").toFile()
+        val second = Files.createTempDirectory("cache-key-worktree-b").toFile()
+        try {
+            val ctxA = context(sampleIndex = 0).copy(worktreeDir = first)
+            val ctxB = context(sampleIndex = 0).copy(worktreeDir = second)
+            assertEquals(stage.computeCacheKey(ctxA, input), stage.computeCacheKey(ctxB, input))
+
+            File(first, "settings.gradle").writeText("rootProject.name = 'stub'\n")
+            assertEquals(stage.computeCacheKey(ctxA, input), stage.computeCacheKey(ctxA, input))
+            assertEquals(stage.computeCacheKey(ctxA, input), stage.computeCacheKey(ctxB, input))
+        } finally {
+            first.deleteRecursively()
+            second.deleteRecursively()
+        }
     }
 
     @Test

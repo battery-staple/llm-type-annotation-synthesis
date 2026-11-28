@@ -13,8 +13,10 @@ import pipeline.ports.TestStatus
 import pipeline.stages.CheckerCategory
 import pipeline.stages.CheckerConfig
 import pipeline.stages.Fqcn
+import pipeline.stages.GuardrailsMode
 import pipeline.stages.TestCoordinate
 import pipeline.util.FileOps
+import pipeline.util.Git
 
 /**
  * Regression tests for the project-qualified Gradle invocation.
@@ -205,6 +207,151 @@ class GradleBuildRunnerTest {
         assertTrue(isTestCompileFailure(exitCode = 1, noXml = true, output = "BUILD FAILED"), "no XML and no explanation stays a compile failure")
         assertFalse(isTestCompileFailure(exitCode = 0, noXml = true, output = "Compilation failed"), "a zero exit is never a failure")
     }
+
+    @Test
+    fun `no settings-related CLI flag is added and core flags stay pinned`() = runBlocking {
+        val dir = tempDir("gradle-runner-args")
+        try {
+            runner().compile(dir, checker = null)
+            val args = FakeGradle.args(dir)
+            assertTrue("--console=plain" in args, "got: $args")
+            assertTrue("--stacktrace" in args, "got: $args")
+            assertTrue("--no-watch-fs" in args, "got: $args")
+            val settingsFlags = setOf("-c", "-u", "--settings-file", "--no-search-parents", "-Dorg.gradle.settings.file")
+            assertFalse(args.any { settingsFlags.contains(it) || it.startsWith("-c=") || it.startsWith("--settings-file=") },
+                "settings isolation must be a real file in the worktree, not a wrapper flag: $args")
+            assertFalse(args.any { it.startsWith("-Dorg.gradle.settings.file=") }, "got: $args")
+
+            runner().runTests(dir, testFilter = null)
+            val testArgs = FakeGradle.args(dir)
+            assertTrue("--console=plain" in testArgs && "--stacktrace" in testArgs && "--no-watch-fs" in testArgs)
+            assertFalse(testArgs.any { settingsFlags.contains(it) }, "got: $testArgs")
+        } finally {
+            FileOps.deleteRecursively(dir)
+        }
+    }
+
+    @Test
+    fun `checker task and absolute init script outside the worktree stay pinned`() = runBlocking {
+        val dir = tempDir("gradle-runner-checker-args")
+        try {
+            runner().runChecker(
+                worktreeDir = dir,
+                checkerHome = File(dir, "checker-home"),
+                customQualsJar = File(dir, "quals.jar"),
+                processor = "org.checkerframework.common.subtyping.SubtypingChecker",
+                quals = emptyList(),
+                checkerCategory = CheckerCategory.BUILTIN_CHECKER,
+                guardrailsMode = GuardrailsMode.DISABLED
+            )
+            val args = FakeGradle.args(dir)
+            assertTrue(":checkerPass" in args, "got: $args")
+            assertTrue("--console=plain" in args && "--stacktrace" in args && "--no-watch-fs" in args)
+            val index = args.indexOf("--init-script")
+            assertTrue(index >= 0 && index + 1 < args.size, "init script must be passed: $args")
+            val script = File(args[index + 1])
+            assertTrue(script.isAbsolute, "init script path must be absolute: $args")
+            assertEquals(File(dir.absoluteFile.parentFile, ".pipeline-init"), script.parentFile)
+            assertFalse(script.absolutePath.startsWith(dir.absolutePath + File.separator),
+                "init script must live outside the worktree: $args")
+        } finally {
+            FileOps.deleteRecursively(dir)
+        }
+    }
+
+    /**
+     * Blocker test: application/repair/verification run `git clean -fdx`, which
+     * deletes the ignored stub. Every Gradle entry point must re-create it
+     * before invoking the wrapper. Unlike tempDir()/FakeGradle.install(), this
+     * fixture is a real Git repo with a committed wrapper, so git clean and
+     * git check-ignore behave as they do in production.
+     */
+    @Test
+    fun `compile, runTests and runChecker re-create the stub after git clean`() = runBlocking {
+        val root = Files.createTempDirectory("gradle-runner-clean-stub").toFile()
+        try {
+            val worktree = gitWorktreeWithRecordingWrapper(root)
+            val stub = File(worktree, "settings.gradle")
+            assertTrue(stub.isFile, "creation-time helper should have written the stub")
+
+            suspend fun assertRestoredAfterClean(invoke: suspend () -> Unit) {
+                assertEquals(0, Git.run(worktree, "clean", "-fdx").exitCode)
+                assertFalse(stub.exists(), "git clean -fdx must delete the ignored stub")
+                invoke()
+                assertEquals(
+                    listOf("present", "ignored"),
+                    stubState(worktree),
+                    "stub must exist and be ignored at the moment the wrapper runs"
+                )
+            }
+
+            assertRestoredAfterClean { runner().compile(worktree, checker = null) }
+            assertRestoredAfterClean { runner().runTests(worktree, testFilter = null) }
+            assertRestoredAfterClean {
+                runner().runChecker(
+                    worktreeDir = worktree,
+                    checkerHome = File(root, "checker-home"),
+                    customQualsJar = File(root, "quals.jar"),
+                    processor = "org.checkerframework.common.subtyping.SubtypingChecker",
+                    quals = emptyList(),
+                    checkerCategory = CheckerCategory.BUILTIN_CHECKER,
+                    guardrailsMode = GuardrailsMode.DISABLED
+                )
+            }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    private fun stubState(worktree: File): List<String> =
+        File(worktree, "stub-state.txt").takeIf { it.isFile }?.readLines()?.filter { it.isNotBlank() } ?: emptyList()
+
+    /** Real Git mirror + linked worktree whose committed wrapper records stub state on each invocation. */
+    private fun gitWorktreeWithRecordingWrapper(root: File): File {
+        val source = File(root, "source").apply { mkdirs() }
+        fun git(vararg args: String) {
+            val result = Git.run(source, *args)
+            assertEquals(0, result.exitCode, "${args.joinToString(" ")}: ${result.output}")
+        }
+        git("init", "-q")
+        git("config", "user.email", "test@example.com")
+        git("config", "user.name", "Test")
+        File(source, "build.gradle").writeText("plugins { id 'java' }\n")
+        File(source, "gradlew").writeText(RECORDING_WRAPPER)
+        File(source, "gradlew").setExecutable(true)
+        git("add", "-A")
+        git("commit", "-q", "--no-gpg-sign", "-m", "baseline")
+
+        val mirror = File(root, "mirror.git")
+        val clone = Git.run(root, "clone", "-q", "--mirror", source.absolutePath, mirror.absolutePath)
+        assertEquals(0, clone.exitCode, clone.output)
+        val worktree = File(root, "worktrees/run_1/ingestion")
+        Git.addWorktree(mirror, worktree, Git.revParse(source, "HEAD"))
+        return worktree
+    }
+
+    private val RECORDING_WRAPPER = """
+        #!/usr/bin/env bash
+        set -u
+        printf '%s\n' "${'$'}@" > "${'$'}PWD/args.txt"
+        if [ -f settings.gradle ]; then
+          echo present > "${'$'}PWD/stub-state.txt"
+        else
+          echo missing > "${'$'}PWD/stub-state.txt"
+        fi
+        if git check-ignore -q settings.gradle; then
+          echo ignored >> "${'$'}PWD/stub-state.txt"
+        else
+          echo visible >> "${'$'}PWD/stub-state.txt"
+        fi
+        mkdir -p build/test-results/test
+        cat > build/test-results/test/TEST-example.Sample.xml <<'XML'
+        <testsuite name="example.Sample" tests="1" failures="0" errors="0" skipped="0">
+          <testcase classname="example.Sample" name="works" time="0.01"/>
+        </testsuite>
+        XML
+        exit 0
+    """.trimIndent() + "\n"
 }
 
 /** Installs a fake `./gradlew` that records args and writes one JUnit XML. */

@@ -78,7 +78,7 @@ class IngestionStage(private val buildRunner: BuildRunner) : PipelineStage<Inges
         }
 
         try {
-            Git.addWorktree(mirror, ctx.worktreeDir, input.parentHash.hash)
+            Git.addWorktree(mirror, ctx.worktreeDir, input.parentHash.hash, File(ctx.build.wrapperExecutable).name)
         } catch (t: Throwable) {
             log.warn { "Ingestion: worktree allocation failed (transient): ${t.message}" }
             return StageResult.TransientFailure(

@@ -5,6 +5,7 @@ import java.io.FileOutputStream
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
+import mu.KotlinLogging
 
 data class CommitMetadata(
     val hash: String,
@@ -14,6 +15,12 @@ data class CommitMetadata(
 )
 
 object Git {
+    private val logger = KotlinLogging.logger {}
+
+    /** Name of the pipeline-owned Gradle settings stub written into worktrees. */
+    const val GRADLE_SETTINGS_STUB = "settings.gradle"
+    private val SETTINGS_NAMES = listOf("settings.gradle", "settings.gradle.kts")
+
     private val repositoryLocks = ConcurrentHashMap<String, ReentrantLock>()
     private val worktreeFileLockMutex = ReentrantLock()
     internal val worktreeOperationsLock = ReentrantLock()
@@ -188,7 +195,44 @@ object Git {
         return if (file.exists()) file.absolutePath else repoUrl
     }
 
-    fun addWorktree(repo: File, destination: File, commit: String) {
+    /**
+     * Gradle walks up from the worktree looking for a settings file. Inside the
+     * harness build that finds the harness settings and fails at settings
+     * evaluation. A stub inside the worktree terminates the search without
+     * changing rootDir. It is pipeline-owned, git-ignored, and never patched.
+     * [wrapperName] is derived from BuildSection.wrapperExecutable by callers.
+     *
+     * The ignore rule goes to the path returned by `git rev-parse --git-path
+     * info/exclude`, which Git redirects to the common git dir for linked
+     * worktrees. That is the file `git add -N -A .` actually consults; writing to
+     * the private worktree admin dir would leave the stub visible to diffs.
+     */
+    internal fun ensureGradleSettingsIsolation(worktree: File, wrapperName: String = "gradlew") {
+        val wrapper = File(worktree, wrapperName)
+        if (!wrapper.isFile) return // non-Gradle target / subproject-relative wrapper: no-op
+        if (SETTINGS_NAMES.any { File(worktree, it).exists() }) return // never overwrite a real settings file
+
+        // Resolve the exclude path before creating the stub. If git setup is
+        // broken, the helper throws and callers log-and-continue without
+        // leaving an unignored file that would trip BUILD_TAMPERING in a diff.
+        val exclude = requireOk(
+            run(worktree, "rev-parse", "--path-format=absolute", "--git-path", "info/exclude"),
+            "git rev-parse --git-path info/exclude"
+        ).let(::File)
+        exclude.parentFile?.mkdirs()
+        val rule = "/$GRADLE_SETTINGS_STUB"
+        if (!exclude.isFile || exclude.readLines().none { it.trim() == rule }) {
+            exclude.appendText("\n$rule\n")
+        }
+        val stub = File(worktree, GRADLE_SETTINGS_STUB)
+        stub.writeText(
+            "// Pipeline-owned settings isolation stub; do not edit or commit.\n" +
+                "rootProject.name = '${worktree.name}'\n"
+        )
+        logger.debug { "Gradle settings isolation stub ready at $stub (git ignored via ${exclude.absolutePath})" }
+    }
+
+    fun addWorktree(repo: File, destination: File, commit: String, gradleWrapper: String = "gradlew") {
         worktreeLockFor(repo).withLock {
             withWorktreeFileLock(repo) {
                 destination.parentFile?.mkdirs()
@@ -204,6 +248,10 @@ object Git {
                     )
                 }
                 requireOk(result, "git worktree add $destination")
+                // Materialization is complete. Isolation is best-effort: a
+                // failure here must not undo a successfully registered worktree.
+                runCatching { ensureGradleSettingsIsolation(destination, gradleWrapper) }
+                    .onFailure { logger.warn(it) { "Cannot prepare Gradle settings isolation for $destination" } }
             }
         }
     }

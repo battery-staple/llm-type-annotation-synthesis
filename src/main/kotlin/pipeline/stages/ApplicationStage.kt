@@ -508,7 +508,10 @@ class ApplicationStage(
     }
 
     companion object {
-        val MIRROR_EXCLUDES = setOf(".agent-libs", "run-compile.sh")
+        // The pipeline-owned Gradle settings stub is git-ignored and must not
+        // be copied into agent workspaces. Name-based exclusion also hides a
+        // real settings.gradle, which is acceptable: agents only edit source.
+        val MIRROR_EXCLUDES = setOf(".agent-libs", "run-compile.sh", Git.GRADLE_SETTINGS_STUB)
     }
 }
 

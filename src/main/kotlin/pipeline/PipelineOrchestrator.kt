@@ -12,6 +12,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import mu.KotlinLogging
 import pipeline.cas.CasEngine
+import pipeline.config.BuildSection
 import pipeline.config.ProjectConfig
 import pipeline.db.CommitTriageUpdate
 import pipeline.db.EvaluationRunRecord
@@ -448,7 +449,7 @@ class PipelineOrchestrator(
                 if (data != null) {
                     val restored: O = if (stage.stageName == StageName.INGESTION && input is IngestionInput) {
                         @Suppress("UNCHECKED_CAST")
-                        restoreIngestionWorktree(input, baseCtx.worktreeDir) as O
+                        restoreIngestionWorktree(input, baseCtx.worktreeDir, baseCtx.build) as O
                     } else {
                         data
                     }
@@ -663,11 +664,11 @@ class PipelineOrchestrator(
         else -> data
     }
 
-    private fun restoreIngestionWorktree(input: IngestionInput, destination: File): IngestionWorktree {
+    private fun restoreIngestionWorktree(input: IngestionInput, destination: File, build: BuildSection): IngestionWorktree {
         val evalRepos = config.paths.evalRepos()
         val repoName = File(input.repoUrl).name.removeSuffix(".git")
         val mirror = input.mirror ?: Git.ensureMirror(input.repoUrl, evalRepos, repoName)
-        Git.addWorktree(mirror, destination, input.parentHash.hash)
+        Git.addWorktree(mirror, destination, input.parentHash.hash, File(build.wrapperExecutable).name)
         return IngestionWorktree(input.commitHash, input.parentHash, destination, mirror)
     }
 
@@ -675,7 +676,7 @@ class PipelineOrchestrator(
         val evalRepos = config.paths.evalRepos()
         val repoName = File(entry.repoUrl).name.removeSuffix(".git")
         val mirror = resolvedMirror ?: Git.ensureMirror(entry.repoUrl, evalRepos, repoName)
-        Git.addWorktree(mirror, destination, entry.parentHash.hash)
+        Git.addWorktree(mirror, destination, entry.parentHash.hash, File(entry.build.wrapperExecutable).name)
     }
 
     private fun productionDiff(entry: BenchmarkEntry): String {

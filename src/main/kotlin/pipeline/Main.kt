@@ -119,7 +119,7 @@ class InitCommand : CliktCommand(name = "init", help = "Initialize the SQLite da
                     val mirror = Git.ensureMirror(entry.repoUrl, evalRepos, repoName)
                     val dir = File(".worktrees/init/${entry.benchmarkId.canonical}")
                     try {
-                        Git.addWorktree(mirror, dir, entry.parentHash.hash)
+                        Git.addWorktree(mirror, dir, entry.parentHash.hash, File(entry.build.wrapperExecutable).name)
                         val build = buildRunner.compile(dir)
                         echo("Pre-warm ${entry.benchmarkId.canonical}: ${if (build.success) "ok" else "compile failed"}")
                     } finally {

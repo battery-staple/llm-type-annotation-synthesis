@@ -6,6 +6,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import mu.KotlinLogging
 import org.w3c.dom.Element
 import pipeline.config.BuildSection
 import pipeline.config.ProjectConfig
@@ -21,6 +22,7 @@ import pipeline.stages.CheckerConfig
 import pipeline.stages.Fqcn
 import pipeline.stages.GuardrailsMode
 import pipeline.stages.TestCoordinate
+import pipeline.util.Git
 import pipeline.util.Processes
 
 /**
@@ -35,6 +37,8 @@ class GradleBuildRunner(
     private val targetCompatibility: String,
     private val concurrency: Semaphore = Semaphore(2)
 ) : BuildRunner {
+
+    private val logger = KotlinLogging.logger {}
 
     override suspend fun compile(
         worktreeDir: File,
@@ -232,6 +236,14 @@ class GradleBuildRunner(
         args: List<String>,
         env: Map<String, String>
     ): pipeline.util.ProcResult = concurrency.withPermit { withContext(Dispatchers.IO) {
+        // Application/repair/verification run `git clean -fdx` before their
+        // builds, which deletes the ignored stub. Re-establish it immediately
+        // before every Gradle invocation (compile, test, checker) so the target
+        // wrapper never walks up to the harness settings file. Best-effort: a
+        // failure here must not break an otherwise unrelated build.
+        runCatching {
+            Git.ensureGradleSettingsIsolation(worktreeDir, File(build.wrapperExecutable).name)
+        }.onFailure { logger.warn(it) { "Cannot prepare Gradle settings isolation for $worktreeDir" } }
         val timeoutSeconds = maxOf(60L, config.agent.timeoutMs / 1000L)
         Processes.run(args, worktreeDir, environment = env, timeoutSeconds = timeoutSeconds)
     } }
