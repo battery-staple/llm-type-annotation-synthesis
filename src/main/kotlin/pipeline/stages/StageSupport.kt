@@ -15,6 +15,7 @@ import kotlinx.serialization.builtins.MapSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.JsonElement
 import pipeline.config.BuildSection
+import pipeline.config.EffectiveFreedomPolicy
 import pipeline.db.AgentTurnRecord
 import pipeline.db.AnnotationPlacementRecord
 import pipeline.db.LlmInvocationRecord
@@ -244,7 +245,13 @@ object QualifierValidator {
      * with no elements. Any class, interface, record, enum, or utility method is
      * rejected.
      */
-    fun validatePureMarkerSources(sourceDir: File): List<String> {
+    /** Legacy entry point: identical to passing the level-0 policy. */
+    fun validatePureMarkerSources(sourceDir: File): List<String> =
+        validatePureMarkerSources(sourceDir, EffectiveFreedomPolicy(FreedomLevel.LEVEL_0, emptyMap()))
+
+    /** Annotation-only sources are checked only while that restriction is enabled. */
+    fun validatePureMarkerSources(sourceDir: File, policy: EffectiveFreedomPolicy): List<String> {
+        if (!policy.enabled("annotation_only_sources")) return emptyList()
         if (!sourceDir.isDirectory) return listOf("custom_quals_src/ is missing")
         val problems = mutableListOf<String>()
         val files = sourceDir.walkTopDown().filter { it.isFile && it.extension == "java" }.toList()
@@ -267,6 +274,10 @@ object QualifierValidator {
         }
         return problems
     }
+
+    /** Helpers cannot be counted while annotation-only sources are enforced. */
+    fun helperCount(sourceDir: File, policy: EffectiveFreedomPolicy): Int =
+        if (policy.enabled("annotation_only_sources")) 0 else helperCount(sourceDir)
 
     fun helperCount(sourceDir: File): Int {
         if (!sourceDir.isDirectory) return 0
@@ -293,9 +304,18 @@ object QualifierValidator {
      * hierarchy, and a non-root default is legal (it may merely produce an
      * `inconsistent.constructor.type` warning).
      */
+    /** Legacy entry point: identical to passing a policy with the given ceiling. */
     fun validateTypeUseLattice(
         sourceDir: File,
         freedomLevel: FreedomLevel = FreedomLevel.LEVEL_0,
+    ): List<String> = validateTypeUseLattice(
+        sourceDir,
+        EffectiveFreedomPolicy(freedomLevel, emptyMap()),
+    )
+
+    fun validateTypeUseLattice(
+        sourceDir: File,
+        policy: EffectiveFreedomPolicy,
     ): List<String> {
         if (!sourceDir.isDirectory) return listOf("custom_quals_src/ is missing")
         val all = QualifierDiscovery.discover(sourceDir)
@@ -358,7 +378,7 @@ object QualifierValidator {
             defaults.size > 1 -> problems += "multiple default qualifiers: " +
                 defaults.joinToString(", ") { "@${it.simpleName}" } + "; exactly one is required"
         }
-        if (freedomLevel == FreedomLevel.LEVEL_0 && roots.size == 1 && defaults.size == 1 &&
+        if (policy.enabled("default_qualifier_must_be_root") && roots.size == 1 && defaults.size == 1 &&
             roots.single().simpleName != defaults.single().simpleName
         ) {
             problems += "root qualifier @${roots.single().simpleName} must also carry " +

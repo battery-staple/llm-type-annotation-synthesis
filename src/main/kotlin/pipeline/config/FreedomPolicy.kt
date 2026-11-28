@@ -43,7 +43,11 @@ object FeatureCatalog {
             required = true,
             label = "Marker qualifier lattice",
             group = LATTICE_GROUP,
-            ruleText = "- Build a strict single-root marker lattice with one bottom qualifier.",
+            ruleText = "- Build a strict single-root marker lattice with one bottom qualifier.\n" +
+                "     An explicit `@SubtypeOf(...)` annotation is required on EVERY qualifier, root included.\n" +
+                "     The root MUST be written as `@SubtypeOf({})` so it registers an empty supertype edge.\n" +
+                "     Omitting `@SubtypeOf` on the root or relying on `@DefaultQualifierInHierarchy` alone\n" +
+                "     makes the Checker Framework crash with \"is not a key in the directSuperMap\".",
             validatorRuleId = "lattice.marker",
             nameHints = listOf(
                 "org.checkerframework.framework.qual.SubtypeOf",
@@ -57,7 +61,7 @@ object FeatureCatalog {
             required = true,
             label = "Default qualifier",
             group = LATTICE_GROUP,
-            ruleText = "- Exactly one qualifier carries @DefaultQualifierInHierarchy.",
+            ruleText = "- Exactly one qualifier carries @DefaultQualifierInHierarchy. Unless the root-default restriction is enabled, that default may be any qualifier in the lattice (root or child), not necessarily the root.",
             validatorRuleId = "lattice.default",
             nameHints = listOf("org.checkerframework.framework.qual.DefaultQualifierInHierarchy")
         ),
@@ -67,7 +71,7 @@ object FeatureCatalog {
             defaultLevel = FeatureLevel.LEVEL_0,
             label = "Default qualifier must be the lattice root",
             group = LATTICE_GROUP,
-            ruleText = "- The qualifier marked @DefaultQualifierInHierarchy must also be the lattice root (@SubtypeOf({})).",
+            ruleText = "- The qualifier marked @DefaultQualifierInHierarchy must also be the lattice root (the one declared @SubtypeOf({})).",
             validatorRuleId = "lattice.default_must_be_root"
         ),
         FeatureSpec(
@@ -77,7 +81,8 @@ object FeatureCatalog {
             required = true,
             label = "Annotation-only qualifier sources",
             group = SOURCE_SHAPE_GROUP,
-            ruleText = "- Custom qualifier sources contain only annotation declarations: no classes, methods, fields or helpers.",
+            ruleText = "- Custom qualifier sources contain only annotation declarations: no classes, interfaces, " +
+                "enums, records, methods, fields, or helpers. Annotation declarations with no members only.",
             validatorRuleId = "source.annotation_only"
         ),
         FeatureSpec(

@@ -148,6 +148,147 @@ object CheckerCanary {
         }
     }
 
+    /** Diagnostic categories the contract canary must observe in checker output. */
+    val contractDiagnosticCategories: List<String> = listOf(
+        "contracts.precondition",
+        "contracts.postcondition",
+        "contracts.conditional.postcondition",
+    )
+
+    /**
+     * Forces the selected processor to evaluate all three method-contract kinds.
+     *
+     * Unlike [run], a successful run is expected to report contract diagnostics
+     * and therefore exits nonzero: the pass criterion is the presence of all
+     * three categories with no crash, launch failure, timeout or ordinary compile
+     * error. A contract whose qualifier is not in `-Aquals` is silently ignored,
+     * which is why each category must be asserted explicitly.
+     */
+    fun runContractsCanary(
+        checkerHome: File,
+        customQualsJar: File,
+        checkerQualJar: File,
+        processor: String,
+        qualifiers: List<Fqcn>,
+        rootQualifier: Fqcn,
+        bottomQualifier: Fqcn,
+        javaHome: String? = null,
+        timeoutSeconds: Long = DEFAULT_TIMEOUT_SECONDS,
+    ): CheckerCanaryResult {
+        if (qualifiers.isEmpty()) {
+            return CheckerCanaryResult(
+                invoked = false,
+                exitCode = -1,
+                output = "",
+                problem = "contract canary needs at least one discovered qualifier for -Aquals",
+            )
+        }
+        val checkerJar = File(checkerHome, "checker/dist/checker.jar")
+        if (!checkerJar.isFile) {
+            return CheckerCanaryResult(
+                invoked = false,
+                exitCode = -1,
+                output = "",
+                problem = "checker canary could not start: checker JAR ${checkerJar.absolutePath} is missing",
+                harnessFailure = true,
+            )
+        }
+        val java = javaExecutable(javaHome)
+        if (java == null) {
+            return CheckerCanaryResult(
+                invoked = false,
+                exitCode = -1,
+                output = "",
+                problem = "checker canary could not start: Java executable is missing or not executable (javaHome=${javaHome ?: "<unset>"})",
+                harnessFailure = true,
+            )
+        }
+
+        val workDir = Files.createTempDirectory("synthesis-checker-contract-canary-").toFile()
+        return try {
+            val source = workDir.resolve("SynthesisCheckerCanaryContracts.java")
+            val bottom = bottomQualifier.value
+            val root = rootQualifier.value
+            source.writeText(
+                buildString {
+                    append("// Harness-side contract canary; never published as part of the bundle.\n")
+                    append("import org.checkerframework.framework.qual.EnsuresQualifier;\n")
+                    append("import org.checkerframework.framework.qual.EnsuresQualifierIf;\n")
+                    append("import org.checkerframework.framework.qual.RequiresQualifier;\n")
+                    append("final class SynthesisCheckerCanaryContracts {\n")
+                    append("    @RequiresQualifier(expression=\"#1\", qualifier=$bottom.class)\n")
+                    append("    static void requireBottom(@$root Object p) {}\n")
+                    append("    @EnsuresQualifier(expression=\"#1\", qualifier=$bottom.class)\n")
+                    append("    static void ensureBottom(@$root Object p) {}\n")
+                    append("    @EnsuresQualifierIf(result=true, expression=\"#1\", qualifier=$bottom.class)\n")
+                    append("    static boolean impliesBottom(@$root Object p) { return true; }\n")
+                    append("    static void call(@$root Object p) {\n")
+                    append("        requireBottom(p);\n")
+                    append("        ensureBottom(p);\n")
+                    append("        impliesBottom(p);\n")
+                    append("    }\n")
+                    append("}\n")
+                },
+            )
+            val classesDir = workDir.resolve("classes").also { it.mkdirs() }
+            val classpath = listOf(customQualsJar.absolutePath, checkerQualJar.absolutePath)
+                .joinToString(File.pathSeparator)
+            val command = listOf(
+                java.absolutePath,
+                "-jar", checkerJar.absolutePath,
+                "-cp", classpath,
+                "-processor", processor,
+                "-Aquals=" + qualifiers.joinToString(",") { it.value },
+                "-d", classesDir.absolutePath,
+                source.absolutePath,
+            )
+            val result = try {
+                Processes.run(command, workDir, timeoutSeconds = timeoutSeconds)
+            } catch (t: Throwable) {
+                return CheckerCanaryResult(
+                    invoked = false,
+                    exitCode = -1,
+                    output = "",
+                    problem = "checker canary could not start: invocation threw: ${t.message}",
+                    harnessFailure = true,
+                )
+            }
+            val output = result.output
+            val crashed = outputShowsCheckerCrash(output)
+            val harnessProblem = !crashed && launcherFailurePattern.containsMatchIn(output)
+            val missing = contractDiagnosticCategories.filterNot { it in output }
+            val genericError = firstGenericCompileError(output)
+            // Deliberately no `exitCode != 0` rule: genuine contract diagnostics
+            // are checker errors, so a passing contract canary exits nonzero.
+            val problem = when {
+                result.timedOut -> "contract canary timed out after ${timeoutSeconds}s"
+                crashed -> "contract canary crashed: ${output.take(2000)}"
+                harnessProblem -> "contract canary could not start: ${output.take(2000)}"
+                genericError != null -> "contract canary compile error: ${genericError.take(500)}"
+                missing.isNotEmpty() ->
+                    "contract canary is missing diagnostic categories: ${missing.joinToString(", ")}; " +
+                        "output: ${output.take(1000)}"
+                else -> null
+            }
+            CheckerCanaryResult(
+                invoked = !harnessProblem,
+                exitCode = result.exitCode,
+                output = output,
+                problem = problem,
+                harnessFailure = harnessProblem,
+            )
+        } finally {
+            runCatching { workDir.deleteRecursively() }
+        }
+    }
+
+    private fun firstGenericCompileError(output: String): String? = output.lineSequence()
+        .map { it.trim() }
+        .firstOrNull { line ->
+            line.indexOf("error:", ignoreCase = true) >= 0 &&
+                contractDiagnosticCategories.none { line.contains("[$it]") }
+        }
+
     private fun javaExecutable(javaHome: String?): File? {
         val home = javaHome?.takeIf { it.isNotBlank() }?.let(::File)
             ?: Env.get("JAVA_HOME")?.takeIf { it.isNotBlank() }?.let(::File)

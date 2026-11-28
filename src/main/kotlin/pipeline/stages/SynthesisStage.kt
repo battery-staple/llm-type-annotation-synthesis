@@ -107,6 +107,7 @@ class SynthesisStage(
     override fun computeCacheKey(ctx: RunContext, input: SynthesisInput): CasKey {
         val bug = input.bugContext
         val template = runCatching { PromptTemplates.load("synthesis.md") }.getOrDefault("")
+        val policy = ctx.config.effectiveFreedomPolicy()
         val stageInput = mapOf(
             "benchmark_id" to bug.benchmarkId.canonical,
             "commit" to bug.commitHash.toString(),
@@ -115,7 +116,8 @@ class SynthesisStage(
             "description_sha" to Hashing.sha256(bug.bugDescription),
         )
         val configSlice = buildStageRetryConfig(ctx) + mapOf(
-            "freedom_level" to freedomLevelName(ctx.config.synthesis.freedomLevel),
+            "freedom_level" to policy.promptVariables().getValue("freedom_level"),
+            "policy_fingerprint" to policy.fingerprint(),
             "allowed_checkers" to allowedCheckersName(ctx.config.synthesis.allowedCheckers),
             "builtin_checker" to ctx.config.synthesis.builtinChecker,
             "model_synthesis" to ctx.config.model.synthesisModel,
@@ -193,6 +195,8 @@ class SynthesisStage(
 
         val bug = input.bugContext
         val builtinChecker = BuiltinCheckerCatalog.require(ctx.config.synthesis.builtinChecker)
+        val policy = ctx.config.effectiveFreedomPolicy()
+        val policyVars = policy.promptVariables()
         val basePrompt = PromptTemplates.render(
             template,
             mapOf(
@@ -201,13 +205,11 @@ class SynthesisStage(
                 "parent_hash" to bug.parentHash.toString(),
                 "description" to bug.bugDescription,
                 "commit_diff" to bug.commitDiff,
-                "freedom_level" to freedomLevelName(ctx.config.synthesis.freedomLevel),
-                "default_qualifier_rule" to defaultQualifierRule(ctx.config.synthesis.freedomLevel),
                 "allowed_checkers" to allowedCheckersName(ctx.config.synthesis.allowedCheckers),
                 "custom_processor" to ctx.config.checker.processor,
                 "builtin_checker" to builtinChecker.processor,
                 "builtin_checker_name" to builtinChecker.displayName,
-            ),
+            ) + policyVars,
         )
 
         val fullTranscript = state.fullTranscript
@@ -358,6 +360,7 @@ class SynthesisStage(
 
         val guideFile = workspace.resolve(ArtifactNames.PLACEMENT_GUIDE)
         val guide = PlacementGuideParser.parse(guideFile.readText())
+        val helpersCount = QualifierValidator.helperCount(sourcesWorkspace, policy)
 
         val stagingJar = stagingDir.resolve(ArtifactNames.CUSTOM_QUALS_JAR)
         val stagedSrc = stagingDir.resolve(ArtifactNames.CUSTOM_QUALS_SRC_DIR)
@@ -387,10 +390,11 @@ class SynthesisStage(
                     put("prompt_tokens", JsonPrimitive(promptTokens))
                     put("completion_tokens", JsonPrimitive(completionTokens))
                     put("total_tokens", JsonPrimitive(totalTokens))
+                    put("policy_fingerprint", JsonPrimitive(policy.fingerprint()))
                     put("turns", JsonPrimitive(fullTranscript.maxOfOrNull { it.turnIndex } ?: 0))
                     put("agent_steps", JsonPrimitive(stepsTaken))
                     put("qualifiers_count", JsonPrimitive(qualifierNames.size))
-                    put("helpers_count", JsonPrimitive(0))
+                    put("helpers_count", JsonPrimitive(helpersCount))
                 },
             ),
         )
@@ -403,6 +407,7 @@ class SynthesisStage(
                     put("checker_category", JsonPrimitive(checkerCategoryName(category)))
                     put("allowed_checkers", JsonPrimitive(allowedCheckersName(ctx.config.synthesis.allowedCheckers)))
                     put("fallback_occurred", JsonPrimitive(false))
+                    put("policy_fingerprint", JsonPrimitive(policy.fingerprint()))
                     put(
                         "decision",
                         buildJsonObject {
@@ -417,7 +422,7 @@ class SynthesisStage(
                         JsonArray(qualifierNames.map { JsonPrimitive(it.value) }),
                     )
                     put("qualifiers_count", JsonPrimitive(qualifierNames.size))
-                    put("helpers_count", JsonPrimitive(0))
+                    put("helpers_count", JsonPrimitive(helpersCount))
                     put("policy_rule_count", JsonPrimitive(guide.totalRules))
                     put(
                         "rule_counts_by_category",
@@ -442,7 +447,7 @@ class SynthesisStage(
                 stagingJar.absolutePath,
                 stagedGuide.absolutePath,
                 qualifierNames.size,
-                0,
+                helpersCount,
                 guide.totalRules,
                 processor,
                 category,
@@ -482,7 +487,7 @@ class SynthesisStage(
                 qualifierNames.size,
                 processor,
                 category,
-                helpersCount = 0,
+                helpersCount = helpersCount,
                 policyRuleCount = guide.totalRules,
                 ruleCountsByCategory = guide.countsByCategory,
             ),
@@ -513,6 +518,7 @@ class SynthesisStage(
     ): List<String> {
         val problems = mutableListOf<String>()
         problems += decisionProblems
+        val policy = ctx.config.effectiveFreedomPolicy()
         val javaFiles = if (sourcesWorkspace.isDirectory) {
             sourcesWorkspace.walkTopDown().filter { it.isFile && it.extension == "java" }.toList()
         } else {
@@ -524,11 +530,8 @@ class SynthesisStage(
                     problems += "custom_qualifier_hierarchy decision requires at least one Java source " +
                         "under custom_quals_src/"
                 } else {
-                    problems += QualifierValidator.validatePureMarkerSources(sourcesWorkspace)
-                    problems += QualifierValidator.validateTypeUseLattice(
-                        sourcesWorkspace,
-                        ctx.config.synthesis.freedomLevel,
-                    )
+                    problems += QualifierValidator.validatePureMarkerSources(sourcesWorkspace, policy)
+                    problems += QualifierValidator.validateTypeUseLattice(sourcesWorkspace, policy)
                     val stagingJar = stagingDir.resolve(ArtifactNames.CUSTOM_QUALS_JAR)
                     val classpath = if (checkerQualJar.isFile) listOf(checkerQualJar) else emptyList()
                     val result = runCatching { javac.compileAndPackageJar(javaFiles, stagingJar, classpath) }.getOrElse { error ->
@@ -567,7 +570,8 @@ class SynthesisStage(
                             // The jar compiles, but the Checker may still crash while
                             // building its hierarchy (e.g. a root without @SubtypeOf({})).
                             // Run a harness-side canary before accepting the attempt.
-                            val qualifiers = QualifierDiscovery.typeUseQualifiers(sourcesWorkspace).map { it.fqcn }
+                            val qualifierInfos = QualifierDiscovery.typeUseQualifiers(sourcesWorkspace)
+                            val qualifiers = qualifierInfos.map { it.fqcn }
                             val canary = runCatching {
                                 CheckerCanary.run(
                                     checkerHome = File(ctx.config.environment.checkerFrameworkHome),
@@ -613,6 +617,61 @@ class SynthesisStage(
                                 throw StageHaltException(message)
                             }
                             canary.problem?.let { problems += it }
+
+                            val contractEnabled = listOf(
+                                "requires_qualifier", "ensures_qualifier", "ensures_qualifier_if",
+                            ).any(policy::enabled)
+                            if (contractEnabled) {
+                                val root = qualifierInfos.firstOrNull { it.isTop }
+                                val bottom = qualifierInfos.firstOrNull { it.isBottom }
+                                if (root == null || bottom == null) {
+                                    problems += "contract canary needs exactly one root and one bottom qualifier"
+                                } else {
+                                    val contractCanary = runCatching {
+                                        CheckerCanary.runContractsCanary(
+                                            checkerHome = File(ctx.config.environment.checkerFrameworkHome),
+                                            customQualsJar = stagingJar,
+                                            checkerQualJar = checkerQualJar,
+                                            processor = decision?.processor ?: ctx.config.checker.processor,
+                                            qualifiers = qualifiers,
+                                            rootQualifier = root.fqcn,
+                                            bottomQualifier = bottom.fqcn,
+                                            javaHome = ctx.config.environment.javaHome,
+                                        )
+                                    }.getOrElse { error ->
+                                        CheckerCanaryResult(
+                                            invoked = false,
+                                            exitCode = -1,
+                                            output = "",
+                                            problem = "contract canary could not start: invocation threw: ${error.message}",
+                                            harnessFailure = true,
+                                        )
+                                    }
+                                    compilationEvents += CompilationEventRecord(
+                                        TelemetryIds.id(),
+                                        ctx.runId,
+                                        ctx.stepId,
+                                        null,
+                                        "synthesis_contract_canary",
+                                        attempt,
+                                        contractCanary.exitCode,
+                                        buildString {
+                                            append("contract canary invoked=${contractCanary.invoked} ")
+                                            append("exit=${contractCanary.exitCode}")
+                                            if (contractCanary.problem != null) append("\nproblem=${contractCanary.problem}")
+                                            else append("\n${contractCanary.output.take(1500)}")
+                                        }.take(4000),
+                                        sessionIndex = attempt,
+                                    )
+                                    if (contractCanary.harnessFailure) {
+                                        val message = "contract canary harness failure: " +
+                                            (contractCanary.problem ?: contractCanary.output.take(500))
+                                        logger.error { message }
+                                        throw StageHaltException(message)
+                                    }
+                                    contractCanary.problem?.let { problems += it }
+                                }
+                            }
                         }
                     }
                 }
@@ -666,7 +725,7 @@ class SynthesisStage(
                 meta["qualifiers_count"]?.jsonPrimitive?.content?.toInt() ?: quals.size,
                 processor,
                 category,
-                helpersCount = 0,
+                helpersCount = meta["helpers_count"]?.jsonPrimitive?.content?.toInt() ?: 0,
                 policyRuleCount = meta["policy_rule_count"]?.jsonPrimitive?.content?.toInt() ?: 0,
                 ruleCountsByCategory = ruleCounts,
             )
@@ -687,29 +746,6 @@ private class SynthesisTelemetryState {
     fun projection(): TelemetryProjection = TelemetryProjection(
         compilationEvents = compilationEvents.toList(),
     )
-}
-
-internal fun freedomLevelName(level: FreedomLevel): String = when (level) {
-    FreedomLevel.LEVEL_0 -> "level0"
-    FreedomLevel.LEVEL_1 -> "level1"
-    FreedomLevel.LEVEL_2 -> "level2"
-}
-
-/** Level-specific wording for the qualifier-source rules in `synthesis.md`. */
-internal fun defaultQualifierRule(level: FreedomLevel): String = when (level) {
-    FreedomLevel.LEVEL_0 ->
-        "- An explicit `@SubtypeOf(...)` annotation on EVERY qualifier, root included.\n" +
-            "     The root (the one marked `@DefaultQualifierInHierarchy`) MUST be written as\n" +
-            "     `@SubtypeOf({})` so it registers an empty supertype edge. Omitting\n" +
-            "     `@SubtypeOf` on the root or relying on `@DefaultQualifierInHierarchy` alone\n" +
-            "     makes the Checker Framework crash with \"is not a key in the directSuperMap\"."
-    FreedomLevel.LEVEL_1, FreedomLevel.LEVEL_2 ->
-        "- An explicit `@SubtypeOf(...)` annotation on EVERY qualifier. The lattice\n" +
-            "     root MUST be written as `@SubtypeOf({})` so it registers an empty supertype\n" +
-            "     edge; omitting `@SubtypeOf` on it makes the Checker Framework crash with\n" +
-            "     \"is not a key in the directSuperMap\". Exactly one qualifier must carry\n" +
-            "     `@DefaultQualifierInHierarchy`, but at this level it may be any qualifier\n" +
-            "     in the lattice (root or child), not necessarily the root."
 }
 
 internal fun allowedCheckersName(allowed: AllowedCheckers): String = when (allowed) {

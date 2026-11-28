@@ -1,6 +1,8 @@
 package pipeline.stages
 
 import java.nio.file.Files
+import pipeline.config.EffectiveFreedomPolicy
+import pipeline.config.FeatureLevel
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -346,6 +348,73 @@ class SynthesisDecisionTest {
     fun `lattice validator reports no annotations`() = withTempDir { dir ->
         val problems = QualifierValidator.validateTypeUseLattice(dir)
         assertTrue(problems.any { it.contains("no annotation declarations") || it.contains("no TYPE_USE") })
+    }
+
+    @Test
+    fun `policy overload at level 1 accepts a default qualifier off the root`() = withTempDir { dir ->
+        writeQualifier(dir, "Root", """
+            @SubtypeOf({})
+            @Target(ElementType.TYPE_USE)
+            @Retention(RetentionPolicy.RUNTIME)
+            public @interface Root {}
+        """)
+        writeQualifier(dir, "Child", """
+            @DefaultQualifierInHierarchy
+            @SubtypeOf(Root.class)
+            @Target(ElementType.TYPE_USE)
+            @Retention(RetentionPolicy.RUNTIME)
+            public @interface Child {}
+        """)
+        val policy = EffectiveFreedomPolicy(FreedomLevel.LEVEL_1, emptyMap())
+        assertTrue(QualifierValidator.validateTypeUseLattice(dir, policy).isEmpty())
+        // Config-only promotion of the restriction flips the same sources to a problem.
+        val promoted = EffectiveFreedomPolicy(
+            FreedomLevel.LEVEL_1,
+            mapOf("default_qualifier_must_be_root" to FeatureLevel.LEVEL_1),
+        )
+        assertTrue(promoted.enabled("default_qualifier_must_be_root"))
+        assertTrue(
+            QualifierValidator.validateTypeUseLattice(dir, promoted)
+                .any { it.contains("@DefaultQualifierInHierarchy") },
+        )
+    }
+
+    @Test
+    fun `policy overload at level 2 accepts a default qualifier off the root`() = withTempDir { dir ->
+        writeQualifier(dir, "Root", """
+            @SubtypeOf({})
+            @Target(ElementType.TYPE_USE)
+            @Retention(RetentionPolicy.RUNTIME)
+            public @interface Root {}
+        """)
+        writeQualifier(dir, "Child", """
+            @DefaultQualifierInHierarchy
+            @SubtypeOf(Root.class)
+            @Target(ElementType.TYPE_USE)
+            @Retention(RetentionPolicy.RUNTIME)
+            public @interface Child {}
+        """)
+        assertTrue(
+            QualifierValidator.validateTypeUseLattice(
+                dir,
+                EffectiveFreedomPolicy(FreedomLevel.LEVEL_2, emptyMap()),
+            ).isEmpty(),
+        )
+    }
+
+    @Test
+    fun `annotation only sources validation is gated by the policy`() = withTempDir { dir ->
+        writeQualifier(dir, "Root", root("Root"))
+        dir.resolve("Helper.java").writeText("public final class Helper {}")
+        val enforced = EffectiveFreedomPolicy(FreedomLevel.LEVEL_0, emptyMap())
+        val relaxed = EffectiveFreedomPolicy(
+            FreedomLevel.LEVEL_1,
+            mapOf("annotation_only_sources" to FeatureLevel.LEVEL_0),
+        )
+        assertTrue(QualifierValidator.validatePureMarkerSources(dir, enforced).any { it.contains("not an annotation") })
+        assertTrue(QualifierValidator.validatePureMarkerSources(dir, relaxed).isEmpty())
+        assertEquals(0, QualifierValidator.helperCount(dir, enforced))
+        assertEquals(1, QualifierValidator.helperCount(dir, relaxed))
     }
 
     private fun custom(processor: String, rationale: String = "reason") =

@@ -49,6 +49,8 @@ class SynthesisStageTest {
             assertEquals("false", metadata.getValue("fallback_occurred").jsonPrimitive.content)
             assertEquals("agent", metadata.getValue("decision").jsonObject.getValue("source").jsonPrimitive.content)
             assertContains(metadataText, "custom_qualifier_hierarchy")
+            assertEquals(fixture.context.config.effectiveFreedomPolicy().fingerprint(),
+                metadata.getValue("policy_fingerprint").jsonPrimitive.content)
             assertTrue("builtin" !in metadataText)
             assertTrue(
                 File(success.bundleDir, pipeline.cas.ArtifactNames.SYNTHESIS_DECISION).isFile,
@@ -246,6 +248,24 @@ class SynthesisStageTest {
         }
     }
 
+    @Test
+    fun `feature-level policy forks the synthesis cache key`() = runBlocking {
+        withFixture(AllowedCheckers.CUSTOM_ONLY) { fixture ->
+            val baseline = fixture.stage.computeCacheKey(fixture.context, SynthesisInput(bug))
+            val alternateConfig = fixture.context.config.copy(
+                synthesis = fixture.context.config.synthesis.copy(
+                    freedomLevel = FreedomLevel.LEVEL_0,
+                    featureLevels = mapOf("requires_qualifier" to "level0"),
+                ),
+            )
+            val alternate = fixture.stage.computeCacheKey(
+                fixture.context.copy(config = alternateConfig),
+                SynthesisInput(bug),
+            )
+            assertNotEquals(baseline, alternate)
+        }
+    }
+
     private data class Fixture(
         val context: RunContext,
         val stage: SynthesisStage,
@@ -281,7 +301,23 @@ class SynthesisStageTest {
             // falls back to it, these tests fail because the script is never run.
             val fakeJdkHome = root.resolve("fake-jdk").also { it.resolve("bin").mkdirs() }
             fakeJdkHome.resolve("bin/java").apply {
-                writeText("#!/bin/sh\n${canaryScript ?: "exit 0"}\n")
+                // The contract canary is a separate source file. Emit the three
+                // real diagnostic categories for it; every other invocation uses
+                // the configured regular-canary script.
+                writeText(
+                    buildString {
+                        append("#!/bin/sh\n")
+                        append("case \"\$*\" in\n")
+                        append("  *SynthesisCheckerCanaryContracts.java*)\n")
+                        append("    echo 'SynthesisCheckerCanaryContracts.java:5: error: [contracts.precondition] p'\n")
+                        append("    echo 'SynthesisCheckerCanaryContracts.java:8: error: [contracts.postcondition] p'\n")
+                        append("    echo 'SynthesisCheckerCanaryContracts.java:11: error: [contracts.conditional.postcondition] p'\n")
+                        append("    exit 1;;\n")
+                        append("esac\n")
+                        append(canaryScript ?: "exit 0")
+                        append('\n')
+                    },
+                )
                 setExecutable(true)
             }
             // The stage checks that the benchmark checkout remains clean; keep the

@@ -1,14 +1,17 @@
-# Level 0 Checker Strategy Synthesis
+# Checker Strategy Synthesis
 
-Choose the soundest checker strategy for capturing one latent bug pattern. This is
-Level 0: **pure marker qualifier hierarchy only** when using a custom hierarchy.
+Choose the soundest checker strategy for capturing one latent bug pattern. When
+using a custom hierarchy, obey every rule rendered below from the effective
+freedom policy for this run.
 
 ## Bug context
 
 - Benchmark: {{benchmark_id}}
 - Fixed commit: {{commit_hash}} (you only see its parent {{parent_hash}} plus the diff below)
 - Description: {{description}}
-- Freedom level: {{freedom_level}} (must stay Level 0: no helpers, no methods)
+- Freedom level: {{freedom_level}}
+- Enabled features: {{enabled_features}}
+- Prohibited features: {{prohibited_features}}
 - Allowed checkers: {{allowed_checkers}}
 
 ## Production diff (parent vs fixed commit, production paths only)
@@ -65,17 +68,16 @@ harness validates the guide even when the Java sources are already present.
    Each file declares exactly one qualifier annotation:
    - `@Target({ElementType.TYPE_USE, ElementType.TYPE_PARAMETER})`
    - `@Retention(RetentionPolicy.RUNTIME)`
-   {{default_qualifier_rule}}
-     The other annotations build a strict lattice with that single root and at
-     least one child qualifier.
+   {{lattice_rules}}
+   {{contract_rules}}
+   {{dependent_qualifier_rules}}
+   {{source_shape_rule}}
    - EXACTLY ONE bottom qualifier. The Checker Framework rejects a hierarchy with
      multiple bottoms ("Multiple bottoms found"). If you create two or more sibling
      children, add one dedicated bottom marker (for example `AccountIdBottom`)
      annotated `@SubtypeOf({ChildOne.class, ChildTwo.class})`, and include it in
      the discovered qualifier set. A lattice with a single child needs no extra
      bottom, because that child is the unique bottom.
-   - ZERO classes, interfaces, enums, records, methods, fields, or helpers.
-     Annotation declarations with no members only.
 
 2. **A declarative `placement_guide.md`** in the current working directory with
    exactly these five sections (exact headings required):
@@ -127,7 +129,5 @@ values). Never name concrete repository symbols, files, or the regression test.
   repository or any other checkout outside it.
 - Every custom qualifier source must compile with `javac -proc:none` against
   `checker-qual.jar`.
-- The hierarchy root must be written literally as `@SubtypeOf({})` (an explicitly
-  registered empty supertype edge); never leave the root without `@SubtypeOf`.
 - Keep the package stable; the harness discovers all `@Target(TYPE_USE)`
   qualifiers automatically for `-Aquals`.
