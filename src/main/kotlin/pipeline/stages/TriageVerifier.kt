@@ -57,7 +57,7 @@ internal object TriageVerifier {
         FileOps.deleteRecursively(cSandbox)
         log.info { "Triage ${req.benchmarkId}: materializing C-1 sandbox for ${req.regressionTest}" }
         try {
-            Git.addWorktree(repoAnchor, c1Sandbox, req.worktree.parentHash.hash)
+            Git.addWorktree(repoAnchor, c1Sandbox, req.worktree.parentHash.hash, File(ctx.build.wrapperExecutable).name)
         } catch (t: Throwable) {
             return discardFromVerification(
                 ctx, req, null, DiscardReason.FIXED_COMMIT_UNAVAILABLE,
@@ -167,7 +167,7 @@ internal object TriageVerifier {
 
             log.info { "Triage ${req.benchmarkId}: materializing C sandbox; T_reg must pass" }
             try {
-                Git.addWorktree(repoAnchor, cSandbox, req.worktree.commitHash.hash)
+                Git.addWorktree(repoAnchor, cSandbox, req.worktree.commitHash.hash, File(ctx.build.wrapperExecutable).name)
             } catch (t: Throwable) {
                 return discardFromVerification(
                     ctx, req, patchBytes, DiscardReason.FIXED_COMMIT_UNAVAILABLE,
@@ -255,7 +255,9 @@ internal object TriageVerifier {
             )
         } finally {
             runCatching { Git.removeWorktree(repoAnchor, c1Sandbox) }
+                .onFailure { log.warn(it) { "Triage ${req.benchmarkId}: cannot remove C-1 sandbox $c1Sandbox" } }
             runCatching { Git.removeWorktree(repoAnchor, cSandbox) }
+                .onFailure { log.warn(it) { "Triage ${req.benchmarkId}: cannot remove C sandbox $cSandbox" } }
             log.info { "Triage ${req.benchmarkId}: sandboxes cleaned" }
         }
     }
