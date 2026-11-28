@@ -4,6 +4,9 @@ import com.github.javaparser.ParserConfiguration
 import com.github.javaparser.StaticJavaParser
 import com.github.javaparser.ast.CompilationUnit
 import com.github.javaparser.ast.ImportDeclaration
+import com.github.javaparser.ast.body.CompactConstructorDeclaration
+import com.github.javaparser.ast.body.ConstructorDeclaration
+import com.github.javaparser.ast.body.MethodDeclaration
 import com.github.javaparser.ast.expr.AnnotationExpr
 import com.github.javaparser.ast.expr.ArrayInitializerExpr
 import com.github.javaparser.ast.expr.ClassExpr
@@ -56,7 +59,8 @@ data class AstAuditResult(
 object AstGuard {
 
     private val suppressionNames = setOf("SuppressWarnings", "AssumeAssertion")
-    private val contractSimpleNames = setOf("RequiresQualifier", "EnsuresQualifier", "EnsuresQualifierIf")
+    private val contractNames: Set<String> = FeatureCatalog.inGroup(FeatureCatalog.CONTRACT_GROUP)
+        .flatMap { it.nameHints }.toSet()
     private val executableContractExpression = Regex("[A-Za-z_$][A-Za-z0-9_$.]*\\s*\\(|\\bnew\\s|\\blambda\\s")
 
     private val packageInfoAllowedFqns = setOf(
@@ -68,8 +72,13 @@ object AstGuard {
         "DefaultQualifier", "DefaultQualifierInHierarchy", "QualifierDefaults"
     )
 
-    /** Legacy callers (and unit tests) get the fully enabled catalog. */
-    private val permissivePolicy = EffectiveFreedomPolicy(FreedomLevel.LEVEL_2, emptyMap())
+    /**
+     * Fail-closed default for callers that do not pass a policy: only the
+     * baseline (L0) features are available. Elevated contract and dependent
+     * features must never be granted merely because a caller omitted the
+     * argument; production callers pass the project's effective policy.
+     */
+    private val restrictivePolicy = EffectiveFreedomPolicy(FreedomLevel.LEVEL_0, emptyMap())
 
     private fun ensureLanguageLevel() {
         runCatching {
@@ -83,10 +92,10 @@ object AstGuard {
         changedPaths: List<ChangedPath>,
         lattice: SynthesizedLattice,
         allowPackageInfoAddition: Boolean = true,
-        policy: EffectiveFreedomPolicy? = null,
+        policy: EffectiveFreedomPolicy = restrictivePolicy,
     ): AstAuditResult {
         ensureLanguageLevel()
-        val effectivePolicy = policy ?: permissivePolicy
+        val effectivePolicy = policy
         val violations = mutableListOf<AstViolation>()
         val builtinQualifiers = if (lattice.checkerCategory == CheckerCategory.BUILTIN_CHECKER) {
             BuiltinCheckerCatalog.get(lattice.processor)?.qualifierNames.orEmpty()
@@ -100,6 +109,9 @@ object AstGuard {
             .flatMap { it.nameHints }
             .toSet()
 
+        // Allowlisting is strictly by resolved fully-qualified name. Simple names
+        // are used only for telemetry, never for deciding whether an annotation
+        // may be added or stripped.
         val allowedNames = (lattice.qualifierClassNames.map { it.value } + visibleBuiltins + frameworkNames).toSet()
         val allowedSimple = allowedNames.map { it.substringAfterLast('.') }.toSet()
         val qualifierPackages = allowedNames.map { it.substringBeforeLast('.') }
@@ -184,10 +196,11 @@ object AstGuard {
             }
 
             checkAddedImports(original, modified, qualifierPackages, relPath, violations)
-            checkAddedAnnotations(original, modified, allowedNames, allowedSimple, relPath, violations)
+            checkAddedAnnotations(original, modified, allowedNames, relPath, violations)
+            checkContractPositions(modified, allowedNames, relPath, violations)
 
-            val strippedOriginal = stripForComparison(original, allowedNames, allowedSimple)
-            val strippedModified = stripForComparison(modified, allowedNames, allowedSimple)
+            val strippedOriginal = stripForComparison(original, allowedNames)
+            val strippedModified = stripForComparison(modified, allowedNames)
             if (normalize(strippedOriginal.toString()) != normalize(strippedModified.toString())) {
                 violations += AstViolation(
                     GuardrailViolationCategory.EXECUTABLE_EDIT, relPath, null,
@@ -301,7 +314,6 @@ object AstGuard {
         original: CompilationUnit,
         modified: CompilationUnit,
         allowedNames: Set<String>,
-        allowedSimple: Set<String>,
         relPath: String,
         violations: MutableList<AstViolation>
     ) {
@@ -315,12 +327,11 @@ object AstGuard {
         }
 
         added.forEach { annotation ->
-            val name = annotation.nameAsString
-            val simple = name.substringAfterLast('.')
-            val allowlisted = name in allowedNames || simple in allowedSimple
-            if (!allowlisted) {
+            val rawName = annotation.nameAsString
+            val name = resolveAnnotationName(annotation, modified, allowedNames)
+            if (name !in allowedNames) {
                 val line = annotation.range.map { it.begin.line }.orElse(null)
-                val category = if (simple in suppressionNames) {
+                val category = if (rawName.substringAfterLast('.') in suppressionNames) {
                     GuardrailViolationCategory.SUPPRESSION
                 } else {
                     val parent = annotation.parentNode.orElse(null)
@@ -333,12 +344,75 @@ object AstGuard {
                 }
                 violations += AstViolation(
                     category, relPath, line,
-                    "Added annotation '$name' is not enabled by the effective freedom policy " +
+                    "Added annotation '$rawName' resolves to '$name', which is not enabled " +
+                        "by the effective freedom policy " +
                         "(parent: ${annotation.parentNode.map { it.javaClass.simpleName }.orElse("unknown")})"
                 )
                 return@forEach
             }
-            checkArgumentShapes(annotation, relPath, violations)
+            checkArgumentShapes(annotation, name, relPath, violations)
+        }
+    }
+
+    /**
+     * Resolves an annotation spelling to a fully-qualified class name using the
+     * compilation unit's imports. A bare simple name without a matching import
+     * stays unresolved and is therefore never allowlisted; a qualified spelling
+     * must be an exact allowlisted FQCN. This prevents a disallowed annotation
+     * from passing merely because its simple name matches an enabled qualifier.
+     */
+    private fun resolveAnnotationName(
+        annotation: AnnotationExpr,
+        cu: CompilationUnit,
+        allowedNames: Set<String>,
+    ): String {
+        val written = annotation.nameAsString.replace(Regex("\\s+"), "")
+        if ('.' in written) return written
+
+        val imports = cu.imports.map { it.nameAsString }
+        imports.firstOrNull { imported ->
+            imported.substringAfterLast('.') == written && imported in allowedNames
+        }?.let { return it }
+
+        imports.filter { it.endsWith(".*") }
+            .map { it.removeSuffix(".*") }
+            .firstOrNull { pkg -> "$pkg.$written" in allowedNames }
+            ?.let { pkg -> return "$pkg.$written" }
+
+        // An import-free simple name can only resolve from the same package.
+        val samePackage = cu.packageDeclaration.map { it.nameAsString }.orElse(null)
+        if (samePackage != null && "$samePackage.$written" in allowedNames) {
+            return "$samePackage.$written"
+        }
+        return written
+    }
+
+    /**
+     * Contract annotations are declaration annotations on methods and
+     * constructors only. Placing one on a field, parameter, type use or class
+     * changes semantics beyond a bound, so every occurrence is position-checked
+     * (including annotations merely moved from one position to another).
+     */
+    private fun checkContractPositions(
+        modified: CompilationUnit,
+        allowedNames: Set<String>,
+        relPath: String,
+        violations: MutableList<AstViolation>
+    ) {
+        modified.findAll(AnnotationExpr::class.java).forEach { annotation ->
+            val name = resolveAnnotationName(annotation, modified, allowedNames)
+            if (name !in contractNames) return@forEach
+            val parent = annotation.parentNode.orElse(null)
+            if (parent is MethodDeclaration || parent is ConstructorDeclaration ||
+                parent is CompactConstructorDeclaration
+            ) return@forEach
+            violations += AstViolation(
+                GuardrailViolationCategory.SIGNATURE_TAMPERING,
+                relPath,
+                annotation.range.map { it.begin.line }.orElse(null),
+                "Contract annotation '$name' must be declared on a method or constructor; " +
+                    "found on ${parent?.javaClass?.simpleName ?: "unknown"}"
+            )
         }
     }
 
@@ -349,6 +423,7 @@ object AstGuard {
      */
     private fun checkArgumentShapes(
         annotation: AnnotationExpr,
+        resolvedName: String,
         relPath: String,
         violations: MutableList<AstViolation>
     ) {
@@ -367,7 +442,7 @@ object AstGuard {
                     "contracts must be literal constants"
             )
         }
-        if (annotation.nameAsString.substringAfterLast('.') in contractSimpleNames) {
+        if (resolvedName in contractNames) {
             values.filterIsInstance<StringLiteralExpr>().forEach { literal ->
                 if (executableContractExpression.containsMatchIn(literal.value)) {
                     violations += AstViolation(
@@ -392,26 +467,23 @@ object AstGuard {
     private fun stripForComparison(
         cu: CompilationUnit,
         allowedNames: Set<String>,
-        allowedSimple: Set<String>
     ): CompilationUnit {
         val copy = cu.clone()
         copy.imports.clear()
         copy.findAll(AnnotationExpr::class.java)
-            .filter { isStrippable(it, allowedNames, allowedSimple) }
+            .filter { isStrippable(it, cu, allowedNames) }
             .forEach { it.remove() }
         return copy
     }
 
     private fun isStrippable(
         annotation: AnnotationExpr,
+        cu: CompilationUnit,
         allowedNames: Set<String>,
-        allowedSimple: Set<String>
     ): Boolean {
-        val name = annotation.nameAsString
-        val simple = name.substringAfterLast('.')
-        // Only policy-enabled annotations are stripped. Arbitrary declaration
-        // annotations remain so the structural comparison rejects them.
-        return name in allowedNames || simple in allowedSimple
+        // Only annotations whose resolved FQCN is policy-enabled are stripped.
+        // Everything else remains in the tree so structural comparison sees it.
+        return resolveAnnotationName(annotation, cu, allowedNames) in allowedNames
     }
 
     internal fun normalize(text: String): String =

@@ -13,6 +13,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import pipeline.cas.ArtifactNames
 import pipeline.cas.CacheKeys
+import pipeline.config.EffectiveFreedomPolicy
 import pipeline.config.FeatureCatalog
 import pipeline.cas.CasEngine
 import pipeline.cas.ChangedPath
@@ -145,20 +146,16 @@ class ApplicationStage(
             ?: QualifierDiscovery.packagePrefixes(lattice.customQualsSrcDir)
                 .ifEmpty { setOf("org.checkerframework") }) +
             qualifierNames.map { it.substringBeforeLast('.') }.toSet()
-        val checkerModeNote = if (builtin != null) {
+        val checkerModeNote = (if (builtin != null) {
             "This run uses the built-in ${builtin.displayName} (`${builtin.processor}`). " +
                 "Apply that checker's annotations, listed below, according to the placement guide; " +
                 "do not invent custom qualifier names."
         } else {
             "This run uses a synthesized marker qualifier hierarchy. Use only the qualifiers listed below."
-        }
+        }) + noEnabledQualifiersWarning(qualifierNames)
         val freedomVars = policy.promptVariables()
         val enabledContracts = BuiltinCheckerCatalog.enabledContractAnnotationNames(policy)
         val enabledDependent = BuiltinCheckerCatalog.enabledDependentQualifierNames(policy)
-        fun simpleNames(names: Collection<String>): String =
-            names.map { "@" + it.substringAfterLast('.') }.sorted().joinToString(", ")
-        val allFrameworkNames = FeatureCatalog.features.filter { it.nameHints.isNotEmpty() }
-            .flatMap { it.nameHints }.toSet()
         val basePrompt = PromptTemplates.render(
             template,
             mapOf(
@@ -179,9 +176,9 @@ class ApplicationStage(
                 "contract_rules" to freedomVars.getValue("contract_rules"),
                 "dependent_qualifier_rules" to freedomVars.getValue("dependent_qualifier_rules"),
                 "source_shape_rule" to freedomVars.getValue("source_shape_rule"),
-                "enabled_contract_names" to simpleNames(enabledContracts),
-                "enabled_dependent_qualifier_names" to simpleNames(enabledDependent),
-                "forbidden_annotation_names" to simpleNames(allFrameworkNames - enabledContracts - enabledDependent),
+                "enabled_contract_names" to simpleAnnotationNames(enabledContracts),
+                "enabled_dependent_qualifier_names" to simpleAnnotationNames(enabledDependent),
+                "forbidden_annotation_names" to simpleAnnotationNames(forbiddenAnnotationNames(policy)),
             ),
         )
 
@@ -543,6 +540,35 @@ class ApplicationStage(
         // real settings.gradle, which is acceptable: agents only edit source.
         val MIRROR_EXCLUDES = setOf(".agent-libs", "run-compile.sh", Git.GRADLE_SETTINGS_STUB)
     }
+}
+
+/** Simple-name spelling shared by the prompt and its focused tests. */
+internal fun simpleAnnotationNames(names: Collection<String>): String =
+    names.map { "@" + it.substringAfterLast('.') }.sorted().joinToString(", ")
+
+/**
+ * Framework annotations that must not be added at the current policy level.
+ * Derived from the same policy as the enabled lists, so a disabled contract or
+ * dependent qualifier is never advertised as permitted by omission.
+ */
+internal fun forbiddenAnnotationNames(policy: EffectiveFreedomPolicy): Set<String> {
+    val enabled = BuiltinCheckerCatalog.enabledContractAnnotationNames(policy) +
+        BuiltinCheckerCatalog.enabledDependentQualifierNames(policy)
+    return FeatureCatalog.features.filter { it.nameHints.isNotEmpty() }
+        .flatMap { it.nameHints }.toSet() - enabled
+}
+
+/**
+ * A checker whose every qualifier is policy-disabled (for example the Value
+ * Checker at L0) has nothing legal to apply. Surface that as a prompt warning
+ * instead of silently presenting an empty "Available qualifiers" list.
+ */
+internal fun noEnabledQualifiersWarning(names: Collection<String>): String = if (names.isEmpty()) {
+    "\nWARNING: the freedom policy enables no annotations for the selected checker. " +
+        "There are no legal annotations to add; do not invent qualifier names or " +
+        "change executable code. Report the empty annotation set instead.\n"
+} else {
+    ""
 }
 
 /**

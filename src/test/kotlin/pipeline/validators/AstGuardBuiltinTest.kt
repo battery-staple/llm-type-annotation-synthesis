@@ -5,9 +5,11 @@ import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertTrue
 import pipeline.cas.ChangedPath
+import pipeline.config.EffectiveFreedomPolicy
 import pipeline.stages.BuiltinCheckerCatalog
 import pipeline.stages.CheckerCategory
 import pipeline.stages.Fqcn
+import pipeline.stages.FreedomLevel
 import pipeline.stages.GuardrailViolationCategory
 import pipeline.stages.SynthesizedLattice
 
@@ -97,6 +99,32 @@ class AstGuardBuiltinTest {
             )
 
             assertTrue(result.valid, "expected custom qualifier to pass, got: ${result.violations}")
+        }
+    }
+
+    @Test
+    fun `a disabled dependent qualifier is rejected despite sharing the builtin import package`() {
+        withRepo { dir, artifacts ->
+            dir.resolve(sourcePath).writeText("""
+                package demo;
+
+                import org.checkerframework.checker.nullness.qual.KeyFor;
+
+                public class Foo {
+                    @KeyFor("users") String value;
+                }
+            """.trimIndent())
+
+            val result = AstGuard.validate(
+                dir, listOf(ChangedPath("M", sourcePath)), builtinLattice(artifacts),
+                policy = EffectiveFreedomPolicy(FreedomLevel.LEVEL_0, emptyMap())
+            )
+
+            assertTrue(!result.valid, "@KeyFor must be hidden at L0 even though it is in the nullness catalog")
+            assertTrue(
+                result.violations.any { it.message.contains("KeyFor") },
+                "expected the disabled dependent qualifier in the violations, got: ${result.violations}"
+            )
         }
     }
 

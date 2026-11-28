@@ -14,10 +14,6 @@ class ApplicationPromptTest {
         val freedom = policy.promptVariables()
         val enabledContracts = BuiltinCheckerCatalog.enabledContractAnnotationNames(policy)
         val enabledDependent = BuiltinCheckerCatalog.enabledDependentQualifierNames(policy)
-        val allFrameworkNames = FeatureCatalog.features.filter { it.nameHints.isNotEmpty() }
-            .flatMap { it.nameHints }.toSet()
-        fun simpleNames(names: Collection<String>): String =
-            names.map { "@" + it.substringAfterLast('.') }.sorted().joinToString(", ")
         return freedom + mapOf(
             "placement_guide" to "test placement guide",
             "checker_mode_note" to "test checker mode",
@@ -26,9 +22,9 @@ class ApplicationPromptTest {
             "custom_quals_jar_path" to ".agent-libs/custom-quals.jar",
             "production_globs" to "src/**",
             "test_globs" to "test/**",
-            "enabled_contract_names" to simpleNames(enabledContracts),
-            "enabled_dependent_qualifier_names" to simpleNames(enabledDependent),
-            "forbidden_annotation_names" to simpleNames(allFrameworkNames - enabledContracts - enabledDependent),
+            "enabled_contract_names" to simpleAnnotationNames(enabledContracts),
+            "enabled_dependent_qualifier_names" to simpleAnnotationNames(enabledDependent),
+            "forbidden_annotation_names" to simpleAnnotationNames(forbiddenAnnotationNames(policy)),
         )
     }
 
@@ -120,5 +116,48 @@ class ApplicationPromptTest {
             lifted.substringAfter("The only declaration-position annotations you may add are")
                 .contains("@RequiresQualifier"),
         )
+    }
+
+    @Test
+    fun `forbidden list is derived from the production policy helper`() {
+        val l0 = EffectiveFreedomPolicy(FreedomLevel.LEVEL_0, emptyMap())
+        val l1 = EffectiveFreedomPolicy(FreedomLevel.LEVEL_1, emptyMap())
+        val l2 = EffectiveFreedomPolicy(FreedomLevel.LEVEL_2, emptyMap())
+
+        val simpleOf = { names: Set<String> -> names.map { it.substringAfterLast('.') }.toSet() }
+        val forbiddenAtL0 = simpleOf(forbiddenAnnotationNames(l0))
+        assertTrue("RequiresQualifier" in forbiddenAtL0)
+        assertTrue("IntRange" in forbiddenAtL0)
+
+        val forbiddenAtL1 = simpleOf(forbiddenAnnotationNames(l1))
+        assertFalse("RequiresQualifier" in forbiddenAtL1, "enabled contracts must not be forbidden")
+        assertTrue("IntRange" in forbiddenAtL1)
+
+        val forbiddenAtL2 = forbiddenAnnotationNames(l2)
+        val enabledAtL2 = BuiltinCheckerCatalog.enabledContractAnnotationNames(l2) +
+            BuiltinCheckerCatalog.enabledDependentQualifierNames(l2)
+        val forbiddenSimple = forbiddenAtL2.map { "@" + it.substringAfterLast('.') }.toSet()
+        val enabledSimple = enabledAtL2.map { "@" + it.substringAfterLast('.') }.toSet()
+        assertTrue(
+            forbiddenSimple.none { it in enabledSimple },
+            "an annotation cannot be both enabled and forbidden: ${forbiddenSimple intersect enabledSimple}"
+        )
+    }
+
+    @Test
+    fun `empty qualifier set produces an explicit prompt warning`() {
+        val warning = noEnabledQualifiersWarning(emptyList())
+        assertTrue(warning.contains("no annotations for the selected checker"))
+        assertTrue(noEnabledQualifiersWarning(listOf("demo.qual.Positive")).isEmpty())
+
+        val rendered = PromptTemplates.render(
+            PromptTemplates.load("application.md"),
+            variables(EffectiveFreedomPolicy(FreedomLevel.LEVEL_0, emptyMap())) + mapOf(
+                "checker_mode_note" to "test checker mode" + warning,
+                "non_triviality_requirement" to "",
+            ),
+        )
+        assertTrue(rendered.contains("no annotations for the selected checker"))
+        assertFalse(rendered.contains("{{"), "every placeholder must be replaced")
     }
 }

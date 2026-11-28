@@ -202,11 +202,11 @@ class AstGuardTest {
     private fun policy(ceiling: FreedomLevel, levels: Map<String, String> = emptyMap()) =
         EffectiveFreedomPolicy(ceiling, levels.mapValues { (id, level) -> FeatureCatalog.parseLevel(id, level) })
 
-    private fun withRequiresQualifier(body: String): String = """
+    private fun withRequiresQualifier(expression: String = "name"): String = """
         package com.example;
 
         public class Foo {
-            @org.checkerframework.framework.qual.RequiresQualifier(expression = "name", qualifier = com.example.qual.Positive.class)
+            @org.checkerframework.framework.qual.RequiresQualifier(expression = "$expression", qualifier = com.example.qual.Positive.class)
             public String greet(String name) {
                 return "hello " + name;
             }
@@ -216,7 +216,7 @@ class AstGuardTest {
     @Test
     fun `contract declaration is rejected at L0 and accepted at L1`() {
         val rejected = repoWith(mapOf(fooPath to baselineFoo))
-        modify(rejected, fooPath, withRequiresQualifier(baselineFoo))
+        modify(rejected, fooPath, withRequiresQualifier())
         val l0 = AstGuard.validate(
             rejected, listOf(ChangedPath("M", fooPath)), lattice(),
             policy = policy(FreedomLevel.LEVEL_0)
@@ -228,7 +228,7 @@ class AstGuardTest {
         )
 
         val accepted = repoWith(mapOf(fooPath to baselineFoo))
-        modify(accepted, fooPath, withRequiresQualifier(baselineFoo))
+        modify(accepted, fooPath, withRequiresQualifier())
         val l1 = AstGuard.validate(
             accepted, listOf(ChangedPath("M", fooPath)), lattice(),
             policy = policy(FreedomLevel.LEVEL_1)
@@ -238,7 +238,7 @@ class AstGuardTest {
 
     @Test
     fun `config-only feature move flips contract acceptance without code change`() {
-        val source = withRequiresQualifier(baselineFoo)
+        val source = withRequiresQualifier()
         val atLevel0 = repoWith(mapOf(fooPath to baselineFoo))
         modify(atLevel0, fooPath, source)
         val default = AstGuard.validate(
@@ -316,6 +316,221 @@ class AstGuardTest {
         assertTrue(
             result.violations.any { it.category == GuardrailViolationCategory.EXECUTABLE_EDIT },
             "expected EXECUTABLE_EDIT, got: ${result.violations}"
+        )
+    }
+
+    @Test
+    fun `omitting the policy fails closed instead of enabling L1 and L2 features`() {
+        val dir = repoWith(mapOf(fooPath to baselineFoo))
+        modify(dir, fooPath, withRequiresQualifier())
+        val result = AstGuard.validate(
+            dir, listOf(ChangedPath("M", fooPath)), lattice()
+        )
+        assertTrue(!result.valid, "a caller without a policy must not get L1 contracts")
+
+        val explicit = repoWith(mapOf(fooPath to baselineFoo))
+        modify(explicit, fooPath, withRequiresQualifier())
+        val l1 = AstGuard.validate(
+            explicit, listOf(ChangedPath("M", fooPath)), lattice(),
+            policy = policy(FreedomLevel.LEVEL_1)
+        )
+        assertTrue(l1.valid, "explicit L1 policy must accept the contract, got: ${l1.violations}")
+    }
+
+    @Test
+    fun `a different package with the same simple name is not allowlisted`() {
+        val dir = repoWith(mapOf(fooPath to baselineFoo))
+        modify(dir, fooPath, """
+            package com.example;
+
+            public class Foo {
+                @evil.RequiresQualifier(expression = "name", qualifier = com.example.qual.Positive.class)
+                public String greet(String name) {
+                    return "hello " + name;
+                }
+            }
+        """.trimIndent())
+        val result = AstGuard.validate(
+            dir, listOf(ChangedPath("M", fooPath)), lattice(),
+            policy = policy(FreedomLevel.LEVEL_1)
+        )
+        assertTrue(!result.valid, "@evil.RequiresQualifier must not inherit the CF contract allowlist")
+        assertTrue(
+            result.violations.any { it.message.contains("evil.RequiresQualifier") },
+            "expected the disallowed FQCN in the violations, got: ${result.violations}"
+        )
+    }
+
+    @Test
+    fun `a disallowed type-use annotation stays in the structural comparison`() {
+        val baseline = """
+            package com.example;
+
+            public class Foo {
+                public String greet(String name) {
+                    return "hello " + name;
+                }
+            }
+        """.trimIndent()
+        val dir = repoWith(mapOf(fooPath to baseline))
+        modify(dir, fooPath, """
+            package com.example;
+
+            public class Foo {
+                public String greet(@evil.IntRange(from = 1) String name) {
+                    return "hello " + name;
+                }
+            }
+        """.trimIndent())
+        val result = AstGuard.validate(
+            dir, listOf(ChangedPath("M", fooPath)), lattice(),
+            policy = policy(FreedomLevel.LEVEL_2)
+        )
+        assertTrue(!result.valid, "@evil.IntRange must be rejected at L2")
+        assertTrue(
+            result.violations.any { it.message.contains("Non-annotation executable change") },
+            "the disallowed annotation must not be stripped before structural comparison: ${result.violations}"
+        )
+    }
+
+    @Test
+    fun `simple contract names resolve through imports and reject a spoofed import`() {
+        val imported = repoWith(mapOf(fooPath to baselineFoo))
+        modify(imported, fooPath, """
+            package com.example;
+
+            import org.checkerframework.framework.qual.RequiresQualifier;
+
+            public class Foo {
+                @RequiresQualifier(expression = "name", qualifier = com.example.qual.Positive.class)
+                public String greet(String name) {
+                    return "hello " + name;
+                }
+            }
+        """.trimIndent())
+        val valid = AstGuard.validate(
+            imported, listOf(ChangedPath("M", fooPath)), lattice(),
+            policy = policy(FreedomLevel.LEVEL_1)
+        )
+        assertTrue(valid.valid, "an imported enabled contract must pass, got: ${valid.violations}")
+
+        val spoofed = repoWith(mapOf(fooPath to baselineFoo))
+        modify(spoofed, fooPath, """
+            package com.example;
+
+            import evil.RequiresQualifier;
+
+            public class Foo {
+                @RequiresQualifier(expression = "name", qualifier = com.example.qual.Positive.class)
+                public String greet(String name) {
+                    return "hello " + name;
+                }
+            }
+        """.trimIndent())
+        val result = AstGuard.validate(
+            spoofed, listOf(ChangedPath("M", fooPath)), lattice(),
+            policy = policy(FreedomLevel.LEVEL_1)
+        )
+        assertTrue(!result.valid, "a contract imported from another package must be rejected")
+        assertTrue(
+            result.violations.any { it.message.contains("evil.RequiresQualifier") },
+            "expected the spoofed import in the violations, got: ${result.violations}"
+        )
+    }
+
+    @Test
+    fun `contracts are rejected on fields and parameters but allowed on constructors`() {
+        val baseline = """
+            package com.example;
+
+            public class Foo {
+                String value;
+
+                public Foo(String name) {
+                    this.value = name;
+                }
+            }
+        """.trimIndent()
+        val field = repoWith(mapOf(fooPath to baseline))
+        modify(field, fooPath, """
+            package com.example;
+
+            public class Foo {
+                @org.checkerframework.framework.qual.RequiresQualifier(expression = "value", qualifier = com.example.qual.Positive.class)
+                String value;
+
+                public Foo(String name) {
+                    this.value = name;
+                }
+            }
+        """.trimIndent())
+        val fieldResult = AstGuard.validate(
+            field, listOf(ChangedPath("M", fooPath)), lattice(),
+            policy = policy(FreedomLevel.LEVEL_1)
+        )
+        assertTrue(!fieldResult.valid, "a contract on a field must be rejected")
+        assertTrue(
+            fieldResult.violations.any { it.message.contains("must be declared on a method or constructor") },
+            "expected a position violation, got: ${fieldResult.violations}"
+        )
+
+        val parameter = repoWith(mapOf(fooPath to baseline))
+        modify(parameter, fooPath, """
+            package com.example;
+
+            public class Foo {
+                String value;
+
+                public Foo(
+                    @org.checkerframework.framework.qual.RequiresQualifier(expression = "name", qualifier = com.example.qual.Positive.class)
+                    String name
+                ) {
+                    this.value = name;
+                }
+            }
+        """.trimIndent())
+        val parameterResult = AstGuard.validate(
+            parameter, listOf(ChangedPath("M", fooPath)), lattice(),
+            policy = policy(FreedomLevel.LEVEL_1)
+        )
+        assertTrue(!parameterResult.valid, "a contract on a parameter must be rejected")
+        assertTrue(
+            parameterResult.violations.any { it.message.contains("must be declared on a method or constructor") },
+            "expected a position violation, got: ${parameterResult.violations}"
+        )
+
+        val constructor = repoWith(mapOf(fooPath to baseline))
+        modify(constructor, fooPath, """
+            package com.example;
+
+            public class Foo {
+                String value;
+
+                @org.checkerframework.framework.qual.RequiresQualifier(expression = "name", qualifier = com.example.qual.Positive.class)
+                public Foo(String name) {
+                    this.value = name;
+                }
+            }
+        """.trimIndent())
+        val constructorResult = AstGuard.validate(
+            constructor, listOf(ChangedPath("M", fooPath)), lattice(),
+            policy = policy(FreedomLevel.LEVEL_1)
+        )
+        assertTrue(constructorResult.valid, "a contract on a constructor must pass: ${constructorResult.violations}")
+    }
+
+    @Test
+    fun `executable contract expressions are rejected when contracts are enabled`() {
+        val dir = repoWith(mapOf(fooPath to baselineFoo))
+        modify(dir, fooPath, withRequiresQualifier("name.startsWith(secret)"))
+        val result = AstGuard.validate(
+            dir, listOf(ChangedPath("M", fooPath)), lattice(),
+            policy = policy(FreedomLevel.LEVEL_1)
+        )
+        assertTrue(!result.valid, "a method call in a contract expression must be rejected")
+        assertTrue(
+            result.violations.any { it.message.contains("symbolic expression") },
+            "expected a contract-expression violation, got: ${result.violations}"
         )
     }
 }

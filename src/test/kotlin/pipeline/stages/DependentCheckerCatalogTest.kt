@@ -35,24 +35,26 @@ class DependentCheckerCatalogTest {
     }
 
     @Test
-    fun `nullness entry carries KeyFor and regex entry carries Regex`() {
-        assertTrue(
-            BuiltinCheckerCatalog.nullness.qualifierNames.contains(
-                "org.checkerframework.checker.nullness.qual.KeyFor"
-            )
+    fun `every catalog dependent qualifier is policy gated at its use site`() {
+        val catalogDependent = setOf(
+            "org.checkerframework.common.value.qual.IntRange",
+            "org.checkerframework.common.value.qual.MinLen",
+            "org.checkerframework.checker.regex.qual.Regex",
+            "org.checkerframework.checker.nullness.qual.KeyFor",
         )
-        assertEquals(
-            listOf("org.checkerframework.checker.regex.qual.Regex"),
-            BuiltinCheckerCatalog.regex.qualifierNames,
-        )
-    }
+        assertEquals(catalogDependent, BuiltinCheckerCatalog.dependentQualifierFeature.keys)
 
-    @Test
-    fun `catalog entries do not change across policies`() {
-        val atL0 = BuiltinCheckerCatalog.value.qualifierNames
-        val atL2 = BuiltinCheckerCatalog.value.qualifierNames
-        assertEquals(atL0, atL2)
-        assertEquals(atL0, BuiltinCheckerCatalog.get("org.checkerframework.common.value.ValueChecker")?.qualifierNames)
+        val l0 = policy(FreedomLevel.LEVEL_0)
+        val l2 = policy(FreedomLevel.LEVEL_2)
+        assertEquals(emptySet<String>(), BuiltinCheckerCatalog.enabledDependentQualifierNames(l0))
+        assertEquals(catalogDependent, BuiltinCheckerCatalog.enabledDependentQualifierNames(l2))
+
+        val advertised = BuiltinCheckerCatalog.visibleQualifierNames(catalogDependent.toList(), l2).toSet()
+        assertEquals(catalogDependent, advertised)
+        assertTrue(
+            BuiltinCheckerCatalog.visibleQualifierNames(catalogDependent.toList(), l0).isEmpty(),
+            "no dependent qualifier may be advertised at L0"
+        )
     }
 
     @Test

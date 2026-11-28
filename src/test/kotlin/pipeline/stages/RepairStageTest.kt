@@ -109,4 +109,69 @@ class RepairStageTest {
             worktree.deleteRecursively()
         }
     }
+
+    @Test
+    fun `whitespace after at-sign and non-literal arguments are redacted`() {
+        val worktree = Files.createTempDirectory("repair-redaction").toFile()
+        try {
+            val raw = """
+                error: [value] src/Foo.java:1: incompatible bounds
+                  found: @ org.checkerframework.common.value.qual.IntRange(from = LOWER_BOUND, to = UPPER_BOUND) on String s
+                  required: @KeyFor ( MAP_NAME ) and @MinLen(min = MIN_LENGTH)
+            """.trimIndent()
+            val redacted = sanitizeCheckerLogPaths(worktree, raw)
+
+            assertFalse(redacted.contains("LOWER_BOUND"), "identifier bound must be withheld")
+            assertFalse(redacted.contains("UPPER_BOUND"), "identifier bound must be withheld")
+            assertFalse(redacted.contains("MAP_NAME"), "non-literal map name must be withheld")
+            assertFalse(redacted.contains("MIN_LENGTH"), "identifier bound must be withheld")
+            assertTrue(redacted.contains("@ org.checkerframework.common.value.qual.IntRange("))
+            assertTrue(redacted.contains("@KeyFor"))
+            assertTrue(redacted.contains("@MinLen"))
+            assertEquals(3, redacted.count { it == '<' }, "each sensitive argument list must be replaced")
+            assertTrue(redacted.contains("error: [value] src/Foo.java:1"), "location and category must survive")
+        } finally {
+            worktree.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `character literals do not terminate annotation argument scanning`() {
+        val worktree = Files.createTempDirectory("repair-redaction").toFile()
+        try {
+            val raw = """
+                error: [regex] src/Foo.java:2: bad pattern
+                  found: @Regex(pattern = ')') and @RequiresQualifier(expression = "leakMe", qualifier = Foo.class)
+            """.trimIndent()
+            val redacted = sanitizeCheckerLogPaths(worktree, raw)
+
+            assertFalse(redacted.contains("leakMe"), "contract after a char literal must still be redacted")
+            assertTrue(redacted.contains("<bound redacted>"))
+            assertTrue(redacted.contains("<contract redacted>"))
+            assertTrue(redacted.contains("@RequiresQualifier("))
+        } finally {
+            worktree.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `nested executable expressions in contracts are fully redacted`() {
+        val worktree = Files.createTempDirectory("repair-redaction").toFile()
+        try {
+            val raw = """
+                error: [nullness] src/Foo.java:3: unmatched contract
+                  found: @RequiresQualifier(expression = compute("secret", other(42)), qualifier = Foo.class)
+            """.trimIndent()
+            val redacted = sanitizeCheckerLogPaths(worktree, raw)
+
+            assertFalse(redacted.contains("secret"))
+            assertFalse(redacted.contains("compute"))
+            assertFalse(redacted.contains("other"))
+            assertFalse(redacted.contains("42"))
+            assertTrue(redacted.contains("<contract redacted>"))
+            assertTrue(redacted.contains("error: [nullness] src/Foo.java:3"))
+        } finally {
+            worktree.deleteRecursively()
+        }
+    }
 }

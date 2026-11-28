@@ -16,6 +16,7 @@ import pipeline.cas.CacheKeys
 import pipeline.cas.CasEngine
 import pipeline.cas.PatchManager
 import pipeline.cas.StageArtifactWriter
+import pipeline.config.FeatureCatalog
 import pipeline.db.CheckerDiagnosticRecord
 import pipeline.db.CheckerRunRecord
 import pipeline.db.DiscardCheck
@@ -560,13 +561,26 @@ internal fun sanitizeCheckerLogPaths(worktree: File, text: String): String {
     return redactAnnotationArguments(relative)
 }
 
-private val contractAnnotationNames = setOf("RequiresQualifier", "EnsuresQualifier", "EnsuresQualifierIf")
+/** Contract and dependent annotation simple names whose arguments are sensitive. */
+private val redactableAnnotationNames: Set<String> =
+    FeatureCatalog.inGroup(FeatureCatalog.CONTRACT_GROUP).flatMap { it.nameHints }.toSet() +
+        FeatureCatalog.inGroup(FeatureCatalog.DEPENDENT_GROUP).flatMap { it.nameHints }.toSet()
+
+private val contractAnnotationNames: Set<String> =
+    FeatureCatalog.inGroup(FeatureCatalog.CONTRACT_GROUP)
+        .flatMap { it.nameHints }.map { it.substringAfterLast('.') }.toSet()
+
+/**
+ * Matches a sensitive annotation usage with whitespace allowed after `@`,
+ * around qualified-name dots and before `(`. Names come from the feature
+ * catalog, so a newly enabled dependent qualifier cannot leak by omission.
+ */
 private val annotatedArgumentPattern = Regex(
-    "@(?:[A-Za-z_]\\w*\\.)*(?:RequiresQualifier|EnsuresQualifier|EnsuresQualifierIf|" +
-        "IntRange|MinLen|Regex|KeyFor)\\s*\\("
+    "@\\s*(?:[A-Za-z_$][\\w$]*\\s*\\.\\s*)*(" +
+        redactableAnnotationNames.sortedByDescending { it.length }
+            .joinToString("|") { Regex.escape(it.substringAfterLast('.')) } +
+        ")\\s*\\("
 )
-private val stringLiteralPattern = Regex("\"(?:[^\"\\\\]|\\\\.)*\"")
-private val numericLiteralPattern = Regex("(?<![A-Za-z0-9_$])-?\\d+(?:[Ll])?(?![A-Za-z0-9_$])")
 
 private fun redactAnnotationArguments(text: String): String {
     val output = StringBuilder()
@@ -584,31 +598,41 @@ private fun redactAnnotationArguments(text: String): String {
             output.append(text, match.range.first, text.length)
             break
         }
-        val name = match.value.substringBefore('(').substringAfterLast('.').trim()
-        val args = text.substring(open + 1, close)
-        output.append(match.value.substringBefore('('))
-        output.append('(')
-        output.append(
-            if (name in contractAnnotationNames) "<contract redacted>"
-            else numericLiteralPattern.replace(stringLiteralPattern.replace(args, "\"<redacted>\""), "<bound redacted>")
-        )
+        val name = match.groupValues[1]
+        // Replace the entire argument list: identifiers (MAP_NAME, LOWER_BOUND),
+        // non-literal expressions, regexes and contract code must not reach the
+        // blind repair agent. Only the annotation category remains visible.
+        output.append(text, match.range.first, open + 1)
+        output.append(if (name in contractAnnotationNames) "<contract redacted>" else "<bound redacted>")
         output.append(')')
         cursor = close + 1
     }
     return output.toString()
 }
 
-/** Index of the `)` matching the `(` at [open], respecting quoted literals. */
+/** Index of the `)` matching the `(` at [open], respecting quoted literals and comments. */
 private fun matchingCloseParen(text: String, open: Int): Int? {
     var depth = 0
     var i = open
     while (i < text.length) {
         when (val ch = text[i]) {
-            '"' -> {
-                i++
-                while (i < text.length && text[i] != '"') {
-                    if (text[i] == '\\') i++
-                    i++
+            '"', '\'' -> {
+                i = skipQuoted(text, i, ch)
+                continue
+            }
+            '/' -> {
+                when (text.getOrNull(i + 1)) {
+                    '/' -> {
+                        i += 2
+                        while (i < text.length && text[i] != '\n') i++
+                        continue
+                    }
+                    '*' -> {
+                        i += 2
+                        while (i + 1 < text.length && !(text[i] == '*' && text[i + 1] == '/')) i++
+                        i = minOf(i + 2, text.length)
+                        continue
+                    }
                 }
             }
             '(' -> depth++
@@ -620,6 +644,19 @@ private fun matchingCloseParen(text: String, open: Int): Int? {
         i++
     }
     return null
+}
+
+/** Index just past the closing quote, honouring backslash escapes. */
+private fun skipQuoted(text: String, start: Int, quote: Char): Int {
+    var i = start + 1
+    while (i < text.length) {
+        when (text[i]) {
+            '\\' -> i += 2
+            quote -> return i + 1
+            else -> i++
+        }
+    }
+    return text.length
 }
 
 /** Commits a dirty annotated-baseline worktree so HEAD becomes the annotated baseline. */
