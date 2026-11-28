@@ -130,19 +130,25 @@ class PipelineOrchestrator(
 
     suspend fun runSingleSample(entry: BenchmarkEntry, sampleSeed: Int): PipelineRunOutcome {
         val (runId, worktreeBase, baseCtx) = initRunContext(entry, sampleSeed)
-        val outcome = withRunHandling(runId) {
-            val worktree = stageOrDiscard(baseCtx, 1, ingestion, IngestionInput(entry.benchmarkId, entry.repoUrl, entry.commitHash, entry.parentHash))
-                ?: return@withRunHandling finishDiscarded(runId, "triage preconditions failed during ingestion")
-            stopIfDue(runId, StageName.INGESTION)?.let { return@withRunHandling it }
-            val sample = stageOrDiscard(
-                baseCtx, 2, triage,
-                ManifestTriageInput(entry.benchmarkId, worktree, entry.regressionTest, entry.testPatchFile)
-            ) ?: return@withRunHandling finishDiscarded(runId, "triage discarded the sample")
+        try {
+            val outcome = withRunHandling(runId) {
+                val worktree = stageOrDiscard(baseCtx, 1, ingestion, IngestionInput(entry.benchmarkId, entry.repoUrl, entry.commitHash, entry.parentHash))
+                    ?: return@withRunHandling finishDiscarded(runId, "triage preconditions failed during ingestion")
+                stopIfDue(runId, StageName.INGESTION)?.let { return@withRunHandling it }
+                val sample = stageOrDiscard(
+                    baseCtx, 2, triage,
+                    ManifestTriageInput(entry.benchmarkId, worktree, entry.regressionTest, entry.testPatchFile)
+                ) ?: return@withRunHandling finishDiscarded(runId, "triage discarded the sample")
 
-            runDownstreamStages(runId, entry, sample, baseCtx, worktreeBase)
+                runDownstreamStages(runId, entry, sample, baseCtx, worktreeBase)
+            }
+            cleanupCompletedRun(outcome, entry, worktreeBase)
+            return outcome
+        } finally {
+            // Also covers the rethrow after transient-retry exhaustion, where
+            // cleanupCompletedRun is never reached. Files stay for forensics.
+            unregisterRetainedRunWorktrees(runId, worktreeBase, resolveRunMirror(entry))
         }
-        cleanupCompletedRun(outcome, entry, worktreeBase)
-        return outcome
     }
 
     private suspend fun runSingleSampleCrawler(
@@ -155,30 +161,48 @@ class PipelineOrchestrator(
         gate: DownstreamGate
     ): PipelineRunOutcome {
         val (runId, worktreeBase, baseCtx) = initRunContext(entry, sampleSeed, batchId)
-        val outcome = withRunHandling(runId) {
-            if (meta.parents.size != 1) {
-                database.updateCommit(
-                    CommitTriageUpdate(
-                        commitHash = entry.commitHash.hash,
-                        triageStatus = DiscardReason.MERGE_COMMIT.dbTriageStatus,
-                        discardReason = DiscardReason.MERGE_COMMIT.wireName
+        try {
+            val outcome = withRunHandling(runId) {
+                if (meta.parents.size != 1) {
+                    database.updateCommit(
+                        CommitTriageUpdate(
+                            commitHash = entry.commitHash.hash,
+                            triageStatus = DiscardReason.MERGE_COMMIT.dbTriageStatus,
+                            discardReason = DiscardReason.MERGE_COMMIT.wireName
+                        )
                     )
-                )
-                return@withRunHandling finishDiscarded(runId, "merge commit (${meta.parents.size} parents) skipped")
-            }
-            val worktree = stageOrDiscard(baseCtx, 1, ingestion, IngestionInput(entry.benchmarkId, entry.repoUrl, entry.commitHash, entry.parentHash, mirror))
-                ?: return@withRunHandling finishDiscarded(runId, "triage preconditions failed during ingestion")
-            stopIfDue(runId, StageName.INGESTION)?.let { return@withRunHandling it }
-            val sample = stageOrDiscard(
-                baseCtx, 2, autoTriage,
-                AutomatedTriageInput(entry.benchmarkId, worktree, meta)
-            ) ?: return@withRunHandling finishDiscarded(runId, "automated triage discarded the sample")
+                    return@withRunHandling finishDiscarded(runId, "merge commit (${meta.parents.size} parents) skipped")
+                }
+                val worktree = stageOrDiscard(baseCtx, 1, ingestion, IngestionInput(entry.benchmarkId, entry.repoUrl, entry.commitHash, entry.parentHash, mirror))
+                    ?: return@withRunHandling finishDiscarded(runId, "triage preconditions failed during ingestion")
+                stopIfDue(runId, StageName.INGESTION)?.let { return@withRunHandling it }
+                val sample = stageOrDiscard(
+                    baseCtx, 2, autoTriage,
+                    AutomatedTriageInput(entry.benchmarkId, worktree, meta)
+                ) ?: return@withRunHandling finishDiscarded(runId, "automated triage discarded the sample")
 
-            val verifiedEntry = entry.copy(regressionTest = sample.regressionTest)
-            runDownstreamStages(runId, verifiedEntry, sample, baseCtx, worktreeBase, mirror, gate)
+                val verifiedEntry = entry.copy(regressionTest = sample.regressionTest)
+                runDownstreamStages(runId, verifiedEntry, sample, baseCtx, worktreeBase, mirror, gate)
+            }
+            cleanupCompletedRun(outcome, entry, worktreeBase, mirror)
+            return outcome
+        } finally {
+            unregisterRetainedRunWorktrees(runId, worktreeBase, resolveRunMirror(entry, mirror))
         }
-        cleanupCompletedRun(outcome, entry, worktreeBase, mirror)
-        return outcome
+    }
+
+    /** Resolves the run's mirror once, so cleanup and its `finally` arm agree. */
+    private fun resolveRunMirror(entry: BenchmarkEntry, resolvedMirror: File? = null): File? =
+        resolvedMirror ?: run {
+            val name = File(entry.repoUrl).name.removeSuffix(".git")
+            Git.mirrorPath(config.paths.evalRepos(), name).takeIf { it.exists() }
+        }
+
+    /** The four worktree destinations a run may materialize under [worktreeBase]. */
+    private fun forRunWorktrees(worktreeBase: File, action: (File) -> Unit) {
+        listOf("ingestion", "application", "repair", "verification").forEach { name ->
+            action(worktreeBase.resolve(name))
+        }
     }
 
     private fun cleanupCompletedRun(
@@ -190,13 +214,9 @@ class PipelineOrchestrator(
         if (outcome.haltMessage != null || outcome.discarded || outcome.stoppedAfter != null) return
         if (!outcome.limitSkipped && outcome.result.verdict == EvalVerdict.VERIFICATION_MISSING) return
         runCatching {
-            val mirror = resolvedMirror ?: run {
-                val name = File(entry.repoUrl).name.removeSuffix(".git")
-                Git.mirrorPath(config.paths.evalRepos(), name).takeIf { it.exists() }
-            }
+            val mirror = resolveRunMirror(entry, resolvedMirror)
             var worktreesUnregistered = true
-            listOf("ingestion", "application", "repair", "verification").forEach { name ->
-                val worktree = worktreeBase.resolve(name)
+            forRunWorktrees(worktreeBase) { worktree ->
                 if (worktree.exists() && mirror == null) {
                     worktreesUnregistered = false
                     logger.warn { "Cannot unregister ${worktree.path}; no existing Git mirror is available" }
@@ -216,6 +236,25 @@ class PipelineOrchestrator(
                 ?: File(System.getProperty("java.io.tmpdir"), "pipeline-scratch")
             RuntimeCleanup.deleteTree(scratchRoot.resolve("run_${outcome.runId}"))
         }.onFailure { logger.warn(it) { "Best-effort cleanup failed for run ${outcome.runId}" } }
+    }
+
+    /**
+     * Registration-only cleanup for outcomes that keep their worktree files
+     * (discards, halts, `--stop-after`, and transient-retry exhaustion). Runs
+     * from the `finally` around `withRunHandling`, so even the rethrow path is
+     * covered. Never throws and never deletes retained files or artifacts.
+     */
+    private fun unregisterRetainedRunWorktrees(runId: RunId, worktreeBase: File, mirror: File?) {
+        if (mirror == null) {
+            logger.warn { "Cannot unregister retained worktrees for run $runId; no existing Git mirror is available" }
+            return
+        }
+        runCatching {
+            forRunWorktrees(worktreeBase) { worktree ->
+                runCatching { Git.unregisterWorktreeOnly(mirror, worktree) }
+                    .onFailure { logger.warn(it) { "Could not unregister retained run worktree ${worktree.path}" } }
+            }
+        }.onFailure { logger.warn(it) { "Best-effort retained-worktree cleanup failed for run $runId" } }
     }
 
     private suspend fun withRunHandling(

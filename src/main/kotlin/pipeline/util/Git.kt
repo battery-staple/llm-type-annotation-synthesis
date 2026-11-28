@@ -78,22 +78,34 @@ object Git {
             .toSet()
     }
 
+    /** Resolves an admin entry's gitdir pointer, or null when it is unreadable. */
+    private fun gitdirTarget(gitDir: File, entry: File): String? {
+        val raw = runCatching { File(entry, "gitdir").readText().trim() }.getOrNull()?.takeIf { it.isNotBlank() }
+            ?: return null
+        val target = File(raw)
+        return if (target.isAbsolute) canonicalPath(target) else canonicalPath(File(gitDir, raw))
+    }
+
     /**
      * Last-resort cleanup: remove only the administrative entries whose gitdir
      * file points at [destination]. This is a targeted prune, never a blanket
-     * `git worktree prune` over unrelated registrations.
+     * `git worktree prune` over unrelated registrations. An entry whose pointer
+     * was redirected elsewhere is left registered: deleting it could remove
+     * another run's live worktree.
      */
     internal fun pruneStaleWorktreeEntry(repo: File, destination: File) {
         val gitDir = gitCommonDir(repo)
         val destinationGitFile = canonicalPath(File(destination, ".git"))
         val destinationPath = canonicalPath(destination)
         File(gitDir, "worktrees").takeIf { it.isDirectory }?.listFiles()?.forEach { entry ->
-            val target = runCatching { File(entry, "gitdir").readText().trim() }.getOrNull()?.takeIf { it.isNotBlank() }
-                ?: return@forEach
-            val pointedAt = if (File(target).isAbsolute) canonicalPath(File(target))
-                            else canonicalPath(File(gitDir, target))
+            val pointedAt = gitdirTarget(gitDir, entry) ?: return@forEach
             if (pointedAt == destinationGitFile || pointedAt == destinationPath) {
                 FileOps.deleteRecursively(entry)
+            } else {
+                logger.warn {
+                    "Leaving Git worktree registration ${entry.name} registered: " +
+                        "gitdir points at $pointedAt, not expected destination $destinationPath"
+                }
             }
         }
     }
@@ -258,6 +270,7 @@ object Git {
                 // Last-resort fallback, still under the lock: only a missing
                 // worktree registered at this exact path may be overridden.
                 if (result.exitCode != 0 && !destination.exists() && canonicalPath(destination) in worktreePaths(repo)) {
+                    logger.warn { "Stale worktree registration for ${destination.path} (directory missing); retrying git worktree add --force" }
                     result = run(
                         repo, "worktree", "add", "--detach", "--force", destination.absolutePath, commit,
                         timeoutSeconds = 600
@@ -282,6 +295,38 @@ object Git {
                     throw GitException("git worktree remove $destination failed: registration still present; git reported: ${error.trim()}")
                 }
                 FileOps.deleteRecursively(destination)
+            }
+        }
+    }
+
+    /**
+     * Clears the registration for [destination] but keeps its files on disk.
+     * Used by the run-scoped `finally` cleanup for retained (failed/discarded/
+     * stopped) runs: [removeWorktree] would delete the forensic checkout.
+     * Only admin entries whose gitdir resolves to this exact destination are
+     * removed; a redirected pointer is another run's worktree and is left alone.
+     */
+    fun unregisterWorktreeOnly(repo: File, destination: File) {
+        worktreeLockFor(repo).withLock {
+            withWorktreeFileLock(repo) {
+                val gitDir = gitCommonDir(repo)
+                val destinationGitFile = canonicalPath(File(destination, ".git"))
+                val destinationPath = canonicalPath(destination)
+                val hasRegistration = File(gitDir, "worktrees").takeIf { it.isDirectory }
+                    ?.listFiles().orEmpty().any { entry ->
+                        gitdirTarget(gitDir, entry).let {
+                            it == destinationGitFile || it == destinationPath
+                        }
+                    }
+                if (!hasRegistration) return@withWorktreeFileLock
+
+                pruneStaleWorktreeEntry(repo, destination)
+                // The admin entry is gone, so a lingering .git file would dangle.
+                // Removing it turns the retained directory into a plain checkout.
+                val pointer = File(destination, ".git")
+                if (pointer.isFile && !pointer.delete()) {
+                    logger.warn { "Could not remove stale Git pointer ${pointer.path}" }
+                }
             }
         }
     }

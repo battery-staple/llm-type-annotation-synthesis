@@ -2,6 +2,11 @@ package pipeline.util
 
 import java.io.File
 import java.nio.file.Files
+import ch.qos.logback.classic.Level
+import ch.qos.logback.classic.Logger
+import ch.qos.logback.classic.spi.ILoggingEvent
+import ch.qos.logback.core.read.ListAppender
+import org.slf4j.LoggerFactory
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -175,6 +180,126 @@ class GitWorktreeLifecycleTest {
             assertTrue(other.canonicalPath in registeredPaths(mirror))
             assertEquals(commit, Git.currentCommit(other))
             assertEquals(3, registeredPaths(mirror).size)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `re-add after a failed stage attempt is idempotent`() {
+        val root = tempDir("git-worktree-retry")
+        try {
+            val (mirror, commit) = mirrorWithCommit(root)
+            val destination = File(root, "worktrees/run_retry/ingestion")
+            Git.addWorktree(mirror, destination, commit)
+            File(destination, "failed-prewarm-marker").writeText("attempt 1")
+
+            // A failed pre-warm leaves the registration behind; the next attempt
+            // materializes the same destination again.
+            assertFailsWith<IllegalStateException> { error("pre-warm failed") }
+            Git.addWorktree(mirror, destination, commit)
+
+            assertEquals(commit, Git.currentCommit(destination))
+            assertEquals(2, registeredPaths(mirror).size)
+            assertEquals(1, File(mirror, "worktrees").listFiles()!!.size)
+            assertFalse(File(destination, "failed-prewarm-marker").exists())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `unregisterWorktreeOnly clears registration but keeps files`() {
+        val root = tempDir("git-worktree-unregister-only")
+        try {
+            val (mirror, commit) = mirrorWithCommit(root)
+            val destination = File(root, "worktrees/run_retained/ingestion")
+            Git.addWorktree(mirror, destination, commit)
+            val sentinel = File(destination, "incomplete_summary.json").apply { writeText("{\"kept\":true}") }
+            assertTrue(destination.canonicalPath in registeredPaths(mirror))
+
+            Git.unregisterWorktreeOnly(mirror, destination)
+
+            assertFalse(destination.canonicalPath in registeredPaths(mirror))
+            assertEquals(1, registeredPaths(mirror).size)
+            assertTrue(destination.isDirectory)
+            assertTrue(sentinel.isFile)
+            assertEquals("{\"kept\":true}", sentinel.readText())
+            assertFalse(File(destination, ".git").exists())
+
+            // Idempotent: a second call must be a no-op, not touch retained files.
+            Git.unregisterWorktreeOnly(mirror, destination)
+            assertTrue(sentinel.isFile)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `prune leaves an entry whose gitdir pointer was rewritten elsewhere`() {
+        val root = tempDir("git-worktree-redirected")
+        try {
+            val (mirror, commit) = mirrorWithCommit(root)
+            val destination = File(root, "worktrees/run_redirect/ingestion")
+            val other = File(root, "worktrees/run_other/ingestion")
+            Git.addWorktree(mirror, destination, commit)
+            Git.addWorktree(mirror, other, commit)
+            val redirectedAdmin = adminEntryFor(mirror, destination)
+            val otherAdmin = adminEntryFor(mirror, other)
+            val redirectedTo = File(root, "elsewhere/ingestion/.git")
+
+            // Emulate a pointer rewritten to another run's location. Git reports
+            // the redirected location, so a porcelain-based match cannot find it.
+            File(redirectedAdmin, "gitdir").writeText(redirectedTo.absolutePath + "\n")
+            assertFalse(destination.canonicalPath in registeredPaths(mirror))
+
+            val gitLogger = LoggerFactory.getLogger(Git::class.java) as Logger
+            val appender = ListAppender<ILoggingEvent>().apply { start() }
+            gitLogger.addAppender(appender)
+            try {
+                Git.pruneStaleWorktreeEntry(mirror, destination)
+            } finally {
+                gitLogger.detachAppender(appender)
+                appender.stop()
+            }
+
+            assertTrue(redirectedAdmin.exists())
+            assertTrue(otherAdmin.exists())
+            val porcelain = Git.run(mirror, "worktree", "list", "--porcelain").stdout
+            assertTrue(redirectedTo.parentFile.canonicalPath in porcelain, porcelain)
+            assertTrue(porcelain.lines().any { it.startsWith("prunable") }, porcelain)
+            val warnings = appender.list.filter { it.level == Level.WARN }.map { it.formattedMessage }
+            assertTrue(
+                warnings.any {
+                    it.contains(redirectedTo.canonicalPath) && it.contains(destination.canonicalPath)
+                },
+                warnings.toString()
+            )
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `no prunable entries remain after a simulated failed run`() {
+        val root = tempDir("git-worktree-failed-run")
+        try {
+            val (mirror, commit) = mirrorWithCommit(root)
+            val names = listOf("ingestion", "application", "repair", "verification")
+            val worktrees = names.map { File(root, "worktrees/run_failed").resolve(it) }
+            worktrees.forEach { Git.addWorktree(mirror, it, commit) }
+            val sentinel = File(worktrees.first(), "incomplete_summary.json").apply { writeText("kept") }
+
+            // Retained run: unregister every destination the run could have
+            // materialized, without deleting a single worktree directory.
+            worktrees.forEach { Git.unregisterWorktreeOnly(mirror, it) }
+
+            val porcelain = Git.run(mirror, "worktree", "list", "--porcelain").stdout
+            worktrees.forEach { assertFalse(it.canonicalPath in registeredPaths(mirror)) }
+            assertFalse(porcelain.lines().any { it.startsWith("prunable") }, porcelain)
+            assertEquals(1, registeredPaths(mirror).size)
+            assertTrue(sentinel.isFile)
+            assertTrue(worktrees.all { it.isDirectory })
         } finally {
             root.deleteRecursively()
         }
