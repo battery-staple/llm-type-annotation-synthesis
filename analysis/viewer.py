@@ -211,10 +211,30 @@ def load_cas_transcript(cas_dir: Path | None) -> list[dict[str, Any]]:
 PATCH_ARTIFACT_NAMES = (
     "annotations.patch",
     "repair.patch",
+    "commit.diff",
     "diff.patch",
     "patch.diff",
     "test_patch.diff",
 )
+
+# Canonical per-stage patch artifacts. Application and Repair store their full
+# unified diff under these names (see pipeline.cas.ArtifactNames), so a stage's
+# "Files changed" view can be rendered straight from the CAS bundle. Triage
+# stores the full C-1..C commit diff (all paths), while test_patch.diff is only
+# its test-only subset; prefer the full diff and fall back to the test patch for
+# older bundles. The generic names remain as fallbacks for other stages.
+STAGE_PATCH_ARTIFACTS = {
+    "application": ("annotations.patch",),
+    "repair": ("repair.patch",),
+    "triage": ("commit.diff", "test_patch.diff"),
+}
+GENERIC_PATCH_ARTIFACTS = ("diff.patch", "patch.diff")
+
+
+def stage_patch_artifacts(step_name: str) -> tuple[str, ...]:
+    """Patch artifact names to try, in priority order, for a stage."""
+
+    return STAGE_PATCH_ARTIFACTS.get(step_name, ()) + GENERIC_PATCH_ARTIFACTS
 
 JAVA_TYPE_RE = re.compile(r"\b(class|interface|enum|record)\s+([A-Za-z_$][\w$]*)")
 JAVA_ANNOTATION_RE = re.compile(r"@[A-Za-z_$][\w$.]*\s*(?:\([^()]*\))?")
@@ -877,6 +897,32 @@ def base_commit_for_run(run_row: dict[str, Any], repo: Path | None) -> str | Non
     return str(commit) if commit else None
 
 
+def commit_diff_for_run(run_row: dict[str, Any]) -> str | None:
+    """Full C-1..C diff computed on demand for older triage bundles.
+
+    Bundles published before `commit.diff` was recorded only carry the test-only
+    patch. The commit hashes and source repository are in the DB, so the viewer
+    can reconstruct the complete diff without re-running the pipeline.
+    """
+    config_snapshot = safe_json_loads(run_row.get("config_snapshot"), {}) or {}
+    paths_config = config_snapshot.get("paths") or {}
+    eval_repos_dir = Path(paths_config.get("eval_repos_dir") or REPO_ROOT / "eval-repos")
+    if not eval_repos_dir.is_dir():
+        eval_repos_dir = REPO_ROOT / "eval-repos"
+    commit = str(run_row.get("commit_hash") or "")
+    repo = find_repo_for_commit(run_row, eval_repos_dir, commit)
+    if repo is None:
+        return None
+    parent = base_commit_for_run(run_row, repo)
+    if not parent or parent == commit:
+        return None
+    code, output = run_git(
+        ["git", "-C", str(repo), "diff", "--no-color", "--binary", f"{parent}..{commit}"],
+        timeout=60,
+    )
+    return output if code == 0 and output.strip() else None
+
+
 def worktree_source_file(run_id: str, step_name: str, file_path: str) -> Path | None:
     if not is_safe_relative_path(file_path):
         return None
@@ -1391,6 +1437,9 @@ def fetch_run_detail(db_path: Path, cache_dir: Path, logs_dir: Path, run_id: str
         except sqlite3.Error:
             pass
 
+        # Old triage bundles lack commit.diff; compute it at most once per run.
+        retro_commit_diff: str | None | bool = False
+
         for step in steps:
             sid = step["step_id"]
             step["artifacts_manifest"] = safe_json_loads(step.get("artifacts_manifest"), None)
@@ -1428,9 +1477,16 @@ def fetch_run_detail(db_path: Path, cache_dir: Path, logs_dir: Path, run_id: str
             else:
                 step["cache_origin"] = None
 
-            # Fallback patch from CAS (e.g., triage test_patch.diff) if diff_patch is empty
+            # Fallback patch from CAS when step_trajectories.diff_patch is empty
+            # (it currently always is). Each stage writes a complete unified diff
+            # to its bundle: annotations.patch for application (relative to clean
+            # C-1), repair.patch for repair (relative to the committed annotated
+            # baseline), and commit.diff for triage (the full C-1..C diff; the
+            # test-only test_patch.diff is kept as a fallback for older bundles).
+            # Loading these makes the stage Patch tab a full GitHub-PR-style
+            # "Files changed" view for those stages.
             if not step.get("diff_patch") and cas_dir is not None:
-                for diff_name in ("diff.patch", "patch.diff", "test_patch.diff"):
+                for diff_name in stage_patch_artifacts(step["step_name"]):
                     diff_file = cas_dir / diff_name
                     if diff_file.is_file():
                         step["cas_diff_patch"] = diff_file.read_text(encoding="utf-8", errors="replace")
@@ -1445,6 +1501,19 @@ def fetch_run_detail(db_path: Path, cache_dir: Path, logs_dir: Path, run_id: str
                     (cas_dir / "triage_metadata.json").read_text(encoding="utf-8", errors="replace"),
                     None,
                 )
+
+            # Retroactive full diff: prefer the recorded commit.diff, but for
+            # older bundles only holding test_patch.diff, derive it from git.
+            if step["step_name"] == "triage" and step.get("cas_diff_name") != "commit.diff":
+                if retro_commit_diff is False:
+                    retro_commit_diff = commit_diff_for_run(run)
+                if retro_commit_diff:
+                    step["cas_diff_patch"] = retro_commit_diff
+                    step["cas_diff_name"] = "commit.diff"
+                    step["cas_diff_source"] = "git diff C-1..C (computed from repository)"
+                    metadata = step.get("triage_metadata")
+                    if isinstance(metadata, dict):
+                        metadata.setdefault("commit_diff_lines", retro_commit_diff.count("\n"))
 
             turns = agent_turns.get(sid, [])
             for t in turns:

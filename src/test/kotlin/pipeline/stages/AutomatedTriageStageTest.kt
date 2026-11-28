@@ -286,6 +286,13 @@ class AutomatedTriageStageTest {
             val transcriptFile = res.bundleDir!!.resolve(ArtifactNames.TRIAGE_TRANSCRIPT)
             assertTrue(transcriptFile.isFile)
             assertTrue(transcriptFile.readText().contains("triage-transcript-marker"))
+            // The full C-1..C diff is kept alongside the test-only patch so the
+            // viewer shows production changes too.
+            val fullDiff = res.bundleDir!!.resolve(ArtifactNames.COMMIT_DIFF)
+            assertTrue(fullDiff.isFile)
+            assertTrue(fullDiff.readText().contains("return 2"))
+            assertTrue(fullDiff.readText().contains("testFix"))
+            assertTrue(res.artifactsManifest!!.artifacts.any { it.path == ArtifactNames.COMMIT_DIFF })
         } finally {
             tmp.deleteRecursively()
         }
@@ -359,6 +366,11 @@ class AutomatedTriageStageTest {
             assertTrue(res is StageResult.Success)
             assertEquals(testCoord, res.data.regressionTest)
             assertTrue(res.data.testPatchFile.isFile)
+            assertTrue(res.bundleDir!!.resolve(ArtifactNames.TEST_PATCH).isFile)
+            val commitDiff = res.bundleDir!!.resolve(ArtifactNames.COMMIT_DIFF).readText()
+            assertTrue(commitDiff.contains("return 2"))
+            assertTrue(commitDiff.contains("testFix"))
+            assertTrue(res.artifactsManifest.artifacts.any { it.path == ArtifactNames.COMMIT_DIFF })
             assertEquals("verified", db.updates.last().triageStatus)
             val transcriptFile = res.bundleDir!!.resolve(ArtifactNames.TRIAGE_TRANSCRIPT)
             assertTrue(transcriptFile.isFile)

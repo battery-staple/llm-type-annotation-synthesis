@@ -18,6 +18,8 @@ import pipeline.util.Git
  * Classifies a single commit via [SingleShotLlmClient] using `prompts/triage.md`
  * and the full `git diff C-1..C`, then delegates to [TriageVerifier] to enforce
  * the deterministic C-1/C regression-test invariant before emitting [VerifiedSample].
+ * The full diff is persisted as `commit.diff` in the triage CAS bundle, so the
+ * viewer shows every changed path rather than only the regression test patch.
  */
 class AutomatedTriageStage(
     private val llmClient: SingleShotLlmClient,
@@ -97,7 +99,8 @@ class AutomatedTriageStage(
                 cacheKey = key,
                 reason = DiscardReason.DIFF_TOO_LARGE,
                 details = "Commit diff is $diffLines lines (exceeds $MAX_DIFF_LINES line limit)",
-                sourceProvenance = TriageMode.CRAWLER
+                sourceProvenance = TriageMode.CRAWLER,
+                commitDiff = fullDiff
             )
         }
 
@@ -189,6 +192,7 @@ class AutomatedTriageStage(
                 reason = DiscardReason.NOT_BUGFIX,
                 details = "Classified as non-bugfix (isBugfix=${classification.isBugfix}, score=${classification.bugfixScore}, threshold=$threshold): ${classification.rationale}",
                 sourceProvenance = TriageMode.CRAWLER,
+                commitDiff = fullDiff,
                 extraMetadata = extraMeta,
                 transcript = transcript
             )
@@ -204,6 +208,7 @@ class AutomatedTriageStage(
                 reason = DiscardReason.NO_TEST_FOUND,
                 details = "LLM classified commit as bugfix (score=${classification.bugfixScore}) but identified no regressionTest: ${classification.rationale}",
                 sourceProvenance = TriageMode.CRAWLER,
+                commitDiff = fullDiff,
                 extraMetadata = extraMeta,
                 transcript = transcript
             )
@@ -216,6 +221,7 @@ class AutomatedTriageStage(
                 worktree = input.worktree,
                 regressionTest = regressionTest,
                 testPatchFile = null,
+                commitDiff = fullDiff,
                 cacheKey = key,
                 sourceProvenance = TriageMode.CRAWLER,
                 sampleIndex = ctx.sampleIndex,

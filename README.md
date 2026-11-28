@@ -198,7 +198,15 @@ stage, subprocess kind, duration, exit code, timeout status, and success.
 The viewer exposes subprocess summaries, and the `evaluate_metrics.py`
 subprocess section provides offline aggregate timing/outcome reporting. The
 viewer also provides run-level lifecycle context; use these alongside the
-database-operation and retry summaries.
+database-operation and retry summaries. In a run's stage inspector, the
+**Patch / Diff** tab renders the full per-stage diff from the CAS bundle:
+`commit.diff` for Triage (the entire C-1..C commit diff, production and test
+paths), `annotations.patch` for Application (against clean C-1), and
+`repair.patch` for Repair (against the committed annotated baseline). Triage
+also keeps `test_patch.diff` as the test-only subset consumed by verification.
+Old bundles without `commit.diff` are shown the test patch, and the viewer
+reconstructs the full diff on demand from the recorded commit hashes and the
+local source repository. The diff base is shown above the file list.
 
 Runtime state (`data/`, `logs/`, `.cache/`, `.worktrees/`, `vendor/`, build output) is gitignored. A fresh checkout needs the Checker Framework vendored before running.
 

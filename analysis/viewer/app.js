@@ -2522,6 +2522,7 @@
               <tr><th>Regression Test</th><td colspan="3"><code>${esc(regTest)}</code></td></tr>
               <tr><th>Path Audit</th><td><code>${esc(tm.path_audit_result || "-")}</code></td><th>C-1 Build</th><td><code>${esc(tm.c1_build_status || "-")}</code></td></tr>
               <tr><th>C-1 Test</th><td><code>${esc(tm.c1_test_status || "-")}</code></td><th>C Test</th><td><code>${esc(tm.c_test_status || "-")}</code></td></tr>
+              <tr><th>Commit Diff</th><td colspan="3">${tm.commit_diff_lines !== undefined && tm.commit_diff_lines !== null ? `<code>${esc(tm.commit_diff_lines)}</code> lines (full C-1..C diff; see the Patch tab)` : "-"}</td></tr>
             </tbody>
           </table>
           ${tm.llm_rationale ? `<div style="margin-top:10px;"><strong>LLM Rationale:</strong> ${esc(tm.llm_rationale)}</div>` : ""}
@@ -2670,16 +2671,39 @@
     return files;
   }
 
+  // What each stage's patch is diffed against. Triage shows the full C-1..C
+  // commit diff (production and test paths) against clean C-1; Application also
+  // runs on clean C-1. Repair commits the annotated tree first, so its patch is
+  // relative to that annotated baseline rather than to C-1 directly.
+  const STAGE_DIFF_BASE = {
+    application: "clean C-1 (parent commit)",
+    repair: "annotated baseline (clean C-1 + annotations.patch)",
+    triage: "clean C-1 (parent commit)",
+  };
+
   function renderStagePatch(step) {
     const patch = step.diff_patch || step.cas_diff_patch;
     if (!patch) {
       return `<div class="card"><div class="muted">No diff patch recorded for this stage.</div></div>`;
     }
-    const label = step.diff_patch ? "step_trajectories.diff_patch" : `CAS: ${step.cas_diff_name || "patch"}`;
+    const label = step.diff_patch
+      ? "step_trajectories.diff_patch"
+      : (step.cas_diff_source || `CAS: ${step.cas_diff_name || "patch"}`);
     const files = parseUnifiedDiff(patch);
+    const totalAdds = files.reduce((sum, f) => sum + f.adds, 0);
+    const totalDels = files.reduce((sum, f) => sum + f.dels, 0);
+    const base = STAGE_DIFF_BASE[step.step_name];
     return `
+      <div class="pr-diff-summary">
+        <div class="pr-diff-summary-stats">
+          <span class="pr-diff-count">${files.length} changed file${files.length === 1 ? "" : "s"}</span>
+          <span class="badge badge-green">+${totalAdds}</span>
+          <span class="badge badge-red">-${totalDels}</span>
+        </div>
+        ${base ? `<div class="muted">Diff base: <code>${esc(base)}</code></div>` : ""}
+      </div>
       <div class="diff-toolbar">
-        <span class="muted">Source: <code>${esc(label)}</code> &middot; ${files.length} file(s)</span>
+        <span class="muted">Source: <code>${esc(label)}</code></span>
         <button id="copyPatchBtn" class="btn">Copy Patch</button>
       </div>
       ${files.map((f, idx) => `

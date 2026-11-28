@@ -33,6 +33,8 @@ internal object TriageVerifier {
         val worktree: IngestionWorktree,
         val regressionTest: TestCoordinate,
         val testPatchFile: File? = null,
+        /** Full C-1..C diff, when the caller already computed it (crawler mode). */
+        val commitDiff: String? = null,
         val cacheKey: CasKey,
         val sourceProvenance: TriageMode,
         val sampleIndex: Int,
@@ -207,6 +209,8 @@ internal object TriageVerifier {
             writeTriageTranscript(writer, req.transcript)
             writer.writeBytes(ArtifactNames.TEST_PATCH, patchBytes)
             val patchFileRef = stagingDir.resolve(ArtifactNames.TEST_PATCH)
+            val commitDiff = fullCommitDiff(req)
+            commitDiff?.let { writer.writeText(ArtifactNames.COMMIT_DIFF, it) }
             writer.writeJson(
                 ArtifactNames.TRIAGE_METADATA,
                 buildJsonObject {
@@ -218,6 +222,7 @@ internal object TriageVerifier {
                     put("c1_build_status", JsonPrimitive("ok"))
                     put("c1_test_status", JsonPrimitive("failed_as_expected"))
                     put("c_test_status", JsonPrimitive("passed"))
+                    commitDiff?.let { put("commit_diff_lines", JsonPrimitive(it.lineSequence().count())) }
                     put("regression_test_class", JsonPrimitive(req.regressionTest.testClass.value))
                     put("regression_test_method", JsonPrimitive(req.regressionTest.testMethod))
                     put("source_provenance", JsonPrimitive(req.sourceProvenance.name.lowercase()))
@@ -255,6 +260,17 @@ internal object TriageVerifier {
         }
     }
 
+    /** Full C-1..C diff (all paths), recomputed only when the caller has no copy. */
+    private fun fullCommitDiff(req: VerificationRequest): String? {
+        req.commitDiff?.let { return it }
+        return runCatching {
+            Git.diffBetween(req.worktree.repoDir, req.worktree.parentHash.hash, req.worktree.commitHash.hash)
+        }.getOrElse {
+            log.warn { "Triage ${req.benchmarkId}: cannot record full commit diff: ${it.message}" }
+            null
+        }
+    }
+
     private suspend fun discardFromVerification(
         ctx: RunContext,
         req: VerificationRequest,
@@ -277,6 +293,7 @@ internal object TriageVerifier {
         sampleIndex = req.sampleIndex,
         sampleTemperature = req.sampleTemperature,
         patchBytes = patchBytes,
+        commitDiff = fullCommitDiff(req),
         transcript = req.transcript,
         extraMetadata = buildMap {
             put("test_patch_path", JsonPrimitive(req.testPatchFile?.name ?: "generated"))
@@ -310,6 +327,7 @@ internal object TriageVerifier {
         sampleIndex: Int = ctx.sampleIndex,
         sampleTemperature: Double = ctx.sampleTemperature,
         patchBytes: ByteArray? = null,
+        commitDiff: String? = null,
         extraMetadata: Map<String, JsonPrimitive> = emptyMap(),
         transcript: List<AgentTranscriptEvent> = emptyList()
     ): StageResult.Discard {
@@ -333,6 +351,9 @@ internal object TriageVerifier {
         writeTriageTranscript(writer, transcript)
         if (patchBytes != null) {
             writer.writeBytes(ArtifactNames.TEST_PATCH, patchBytes)
+        }
+        if (commitDiff != null) {
+            writer.writeText(ArtifactNames.COMMIT_DIFF, commitDiff)
         }
         writer.writeJson(
             ArtifactNames.TRIAGE_METADATA,

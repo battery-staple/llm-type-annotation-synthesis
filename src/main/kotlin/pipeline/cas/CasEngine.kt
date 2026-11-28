@@ -21,6 +21,8 @@ object ArtifactNames {
     const val MANIFEST = "manifest.json"
     const val WORKTREE_INFO = "worktree_info.json"
 
+    /** Full C-1..C diff recorded by triage; TEST_PATCH is its test-only subset. */
+    const val COMMIT_DIFF = "commit.diff"
     const val TEST_PATCH = "test_patch.diff"
     const val TRIAGE_METADATA = "triage_metadata.json"
     const val TRIAGE_TRANSCRIPT = "triage_transcript.json"
