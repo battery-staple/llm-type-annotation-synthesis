@@ -71,7 +71,7 @@ sample:
 synthesis:
   # Ceiling preset: capabilities switch on at this level or below it, while
   # restrictions apply while the ceiling is at or under their threshold.
-  freedom_level: "level0"
+  freedom_level: "level2"
   # Per-feature levels override that preset. Defaults:
   #   marker_lattice=level0 (required), default_qualifier=level0 (required),
   #   default_qualifier_must_be_root=level0,
@@ -79,15 +79,21 @@ synthesis:
   #   requires_qualifier=level1, ensures_qualifier=level1,
   #   ensures_qualifier_if=level1, value_range_qualifiers=level2,
   #   regex_qualifiers=level2, key_for_qualifiers=level2.
-  # Overrides only change outcomes the ceiling allows: at level0 capabilities
-  # above the ceiling stay off, and widening a restriction that already applies
-  # changes nothing. To change level0 itself, disable the non-required
-  # default-must-be-root restriction. The other examples matter at level2 (and
-  # level1 for the disable). Required features cannot be disabled.
-  # feature_levels:
-  #   default_qualifier_must_be_root: "disabled"  # effective at level0
-  #   ensures_qualifier: "level2"                 # effective at level2
-  #   value_range_qualifiers: "disabled"          # effective at level1/level2
+  # Maximum freedom at this ceiling: every capability is available at every
+  # ceiling, and the only non-required restriction is disabled. This is
+  # behaviorally identical to the catalog defaults at level2, but makes the
+  # intent explicit and keeps it if the ceiling is lowered.
+  feature_levels:
+    marker_lattice: "level0"             # required; catalog default
+    default_qualifier: "level0"          # required; catalog default
+    default_qualifier_must_be_root: "disabled"
+    requires_qualifier: "level0"
+    ensures_qualifier: "level0"
+    ensures_qualifier_if: "level0"
+    value_range_qualifiers: "level0"
+    regex_qualifiers: "level0"
+    key_for_qualifiers: "level0"
+    # annotation_only_sources is a required restriction and cannot be disabled.
   allowed_checkers: "all"
   # The single built-in processor an agent may choose when allowed_checkers is
   # "all" or "builtin_only". Never used as a silent fallback.
