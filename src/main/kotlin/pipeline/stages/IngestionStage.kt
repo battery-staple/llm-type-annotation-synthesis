@@ -9,12 +9,114 @@ import pipeline.cas.CacheKeys
 import pipeline.cas.CasEngine
 import pipeline.cas.StageArtifactWriter
 import pipeline.db.CommitTriageUpdate
+import pipeline.ports.BuildResult
 import pipeline.ports.BuildRunner
 import pipeline.runners.BuildMetrics
 import pipeline.util.FileOps
 import pipeline.util.Git
 import pipeline.util.Hashing
 import pipeline.util.PipelineJson
+
+/** Why an unpatched-tree pre-warm failed. Used to decide retry vs discard. */
+internal enum class PrewarmFailureClass {
+    /** Settings discovery / Gradle configuration error: harness-side, not a property of the commit. */
+    DETERMINISTIC_BUILD_CONFIG,
+
+    /** Target source/tree does not compile: a property of the commit's parent. */
+    DETERMINISTIC_COMPILE,
+
+    /** Dependency resolution / download / host / timeout: retryable. */
+    TRANSIENT_NETWORK
+}
+
+/** The winning class together with the exact signature that selected it. */
+internal data class PrewarmFailure(val kind: PrewarmFailureClass, val signature: String)
+
+/**
+ * Ordered pre-warm failure classifier.
+ *
+ * Evaluation is bounded to the first 8 KiB of [output] so a late `--stacktrace`
+ * frame cannot flip the verdict. Explicit deterministic configuration markers
+ * win over every network keyword; `timedOut` wins first so a genuine timeout is
+ * never discarded. The bare `org.gradle.api.InvalidUserDataException` is not a
+ * config marker by itself (Gradle uses it for bad task names and filters), but
+ * it always accompanies the settings-discovery markers below when the failure
+ * is the harness settings error.
+ */
+internal fun classifyPrewarmFailure(
+    result: BuildResult,
+    output: String = result.output
+): PrewarmFailure {
+    val prefix = output.take(8192).lowercase()
+
+    if (result.timedOut) return PrewarmFailure(PrewarmFailureClass.TRANSIENT_NETWORK, "timedOut")
+
+    // 1. Explicit deterministic configuration signatures. These outrank every
+    //    network marker, including the observed client-socket timeout line.
+    val configMarkers = listOf(
+        "is not part of the build defined by settings file",
+        "must have its own settings file"
+    )
+    configMarkers.firstOrNull { it in prefix }?.let {
+        return PrewarmFailure(PrewarmFailureClass.DETERMINISTIC_BUILD_CONFIG, it)
+    }
+    if ("settings file '" in prefix && "does not exist" in prefix) {
+        return PrewarmFailure(PrewarmFailureClass.DETERMINISTIC_BUILD_CONFIG, "settings file does not exist")
+    }
+    if ("could not create service of type" in prefix) {
+        return PrewarmFailure(PrewarmFailureClass.DETERMINISTIC_BUILD_CONFIG, "could not create service of type")
+    }
+
+    // 2. Explicit deterministic compile signatures.
+    val compileMarkers = listOf(
+        "error: cannot find symbol",
+        "compilation failed",
+        "compilejava failed",
+        "unsupported class file major version"
+    )
+    compileMarkers.firstOrNull { it in prefix }?.let {
+        return PrewarmFailure(PrewarmFailureClass.DETERMINISTIC_COMPILE, it)
+    }
+
+    // 3. Narrow network signatures. The client-socket timeout is listed
+    //    explicitly because it was observed alongside the settings error in
+    //    the field logs; on its own it is a genuine retryable timeout.
+    val networkMarkers = listOf(
+        "timed out waiting for finished message from client socket connection",
+        "could not resolve all files for configuration",
+        "could not download",
+        "could not get resource",
+        "connection refused",
+        "connection reset",
+        "unknownhost",
+        "network is unreachable",
+        "read timed out",
+        "temporary failure"
+    )
+    networkMarkers.firstOrNull { it in prefix }?.let {
+        return PrewarmFailure(PrewarmFailureClass.TRANSIENT_NETWORK, it)
+    }
+
+    // 4. Demoted legacy fallback. Deliberately excludes the bare "connection"
+    //    substring: a stray client-side word must not make a deterministic
+    //    failure retryable.
+    val fallbackTransientPatterns = listOf(
+        "could not resolve",
+        "unknownhost",
+        "timed out",
+        "read timed out",
+        "temporary failure",
+        "network is unreachable",
+        "connection refused",
+        "connection reset"
+    )
+    fallbackTransientPatterns.firstOrNull { it in prefix }?.let {
+        return PrewarmFailure(PrewarmFailureClass.TRANSIENT_NETWORK, it)
+    }
+
+    // 5. Fail closed: unknown output is deterministic.
+    return PrewarmFailure(PrewarmFailureClass.DETERMINISTIC_COMPILE, "unclassified")
+}
 
 /**
  * Workspace ingestion and Gradle cache pre-warming.
@@ -123,30 +225,48 @@ class IngestionStage(private val buildRunner: BuildRunner) : PipelineStage<Inges
         log.info { "Ingestion: pre-warm exit=${prewarm.exitCode} success=${prewarm.success}" }
 
         if (!prewarm.success) {
-            if (prewarm.timedOut) return StageResult.TransientFailure(
-                RuntimeException("Pre-warm compile timed out: ${prewarm.output.take(2000)}"), 0, emptyList()
-            )
-            if (isTransientOutput(prewarm.output)) {
-                log.warn { "Ingestion: pre-warm failed with network/transient signature; retryable" }
-                return StageResult.TransientFailure(
-                    error = RuntimeException("Transient pre-warm failure: ${prewarm.output.take(2000)}"),
-                    stageTurnsTaken = 0,
-                    transcript = emptyList()
-                )
+            val failure = classifyPrewarmFailure(prewarm)
+            val marker = "[class=${failure.kind.name} signature=\"${failure.signature}\"]"
+            return when (failure.kind) {
+                PrewarmFailureClass.TRANSIENT_NETWORK -> {
+                    log.warn { "Ingestion: pre-warm failed with network/transient signature $marker; retryable" }
+                    StageResult.TransientFailure(
+                        error = RuntimeException("$marker Transient pre-warm failure: ${prewarm.output.take(2000)}"),
+                        stageTurnsTaken = 0,
+                        transcript = emptyList()
+                    )
+                }
+                PrewarmFailureClass.DETERMINISTIC_BUILD_CONFIG -> {
+                    // A harness/settings error is not a property of the commit:
+                    // leave the row at the pending value written above and write
+                    // no build_broken_unpatched metadata. The marker is still
+                    // persisted in step_trajectories.compiler_diagnostics via
+                    // the discard details, so the verdict stays auditable.
+                    log.info { "Ingestion: Gradle configuration failure $marker" }
+                    StageResult.Discard(
+                        reason = DiscardReason.BUILD_BROKEN_UNPATCHED,
+                        details = "$marker Gradle configuration failure: ${prewarm.output.take(2000)}"
+                    )
+                }
+                PrewarmFailureClass.DETERMINISTIC_COMPILE -> {
+                    log.info { "Ingestion: unpatched C-1 does not compile; discarding as build_broken_unpatched $marker" }
+                    ctx.database.updateCommit(
+                        CommitTriageUpdate(
+                            commitHash = input.commitHash.hash,
+                            // BUILD_BROKEN_UNPATCHED.dbTriageStatus is null by design;
+                            // keep this literal rather than changing the enum, which
+                            // would alter the meaning of existing rows.
+                            triageStatus = "discarded_build_broken",
+                            discardReason = DiscardReason.BUILD_BROKEN_UNPATCHED.name.lowercase(),
+                            compilerErrorLog = "$marker ${prewarm.output.take(8000)}"
+                        )
+                    )
+                    StageResult.Discard(
+                        reason = DiscardReason.BUILD_BROKEN_UNPATCHED,
+                        details = "$marker Unpatched parent ${input.parentHash} does not compile: ${prewarm.output.take(2000)}"
+                    )
+                }
             }
-            log.info { "Ingestion: unpatched C-1 does not compile; discarding as build_broken_unpatched" }
-            ctx.database.updateCommit(
-                CommitTriageUpdate(
-                    commitHash = input.commitHash.hash,
-                    triageStatus = "discarded_build_broken",
-                    discardReason = DiscardReason.BUILD_BROKEN_UNPATCHED.name.lowercase(),
-                    compilerErrorLog = prewarm.output.take(8000)
-                )
-            )
-            return StageResult.Discard(
-                reason = DiscardReason.BUILD_BROKEN_UNPATCHED,
-                details = "Unpatched parent ${input.parentHash} does not compile: ${prewarm.output.take(2000)}"
-            )
         }
 
         val cas = CasEngine(ctx.casDir)
@@ -237,23 +357,10 @@ class IngestionStage(private val buildRunner: BuildRunner) : PipelineStage<Inges
             }
         }
 
-        private val TRANSIENT_PATTERNS = listOf(
-            "could not resolve",
-            "could not download",
-            "connection",
-            "unknownhost",
-            "timed out",
-            "read timed out",
-            "temporary failure",
-            "network is unreachable",
-            "connection refused",
-            "connection reset"
-        )
-
-        fun isTransientOutput(output: String): Boolean {
-            val lower = output.lowercase()
-            return TRANSIENT_PATTERNS.any { it in lower }
-        }
+        // Kept for source compatibility; new callers should use classifyPrewarmFailure.
+        @Deprecated("Use classifyPrewarmFailure; keyword-only transient detection is no longer sound")
+        fun isTransientOutput(output: String): Boolean =
+            classifyPrewarmFailure(BuildResult(false, 1, output)).kind == PrewarmFailureClass.TRANSIENT_NETWORK
 
         /** Content hash helper kept local so cache keys hash file bytes, never paths. */
         fun contentHashOrMissing(file: File?): String =

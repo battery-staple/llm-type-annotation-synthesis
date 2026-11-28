@@ -426,16 +426,18 @@ class SQLiteDatabaseManager(private val databaseFile: File) :
         transaction("update_commit") { c ->
             // Each entry owns exactly one '?' placeholder, so the bind ordinal
             // is always the entry's position + 1. Nulls are bound explicitly
-            // with setNull, never skipped, which lets a verified update clear
-            // stale discard metadata without shifting later placeholders.
+            // with setNull, never skipped, which lets fresh ingestion/verified
+            // updates clear stale discard metadata without shifting placeholders.
             val columns = mutableListOf<Pair<String, Any?>>()
             fun add(column: String, value: Any?) {
                 if (value != null) columns += column to value
             }
             add("triage_status", update.triageStatus)
-            if (update.triageStatus == "verified") {
-                // A commit discarded on an early triage attempt may be verified
-                // on retry; discard metadata from that attempt must not linger.
+            if (update.triageStatus == "verified" || update.triageStatus == "pending") {
+                // Each ingestion starts by writing "pending". A commit once
+                // discarded as build_broken_unpatched must not stay poisoned on
+                // a later retry, including when a harness/configuration error
+                // (which writes no new discard metadata) is being retried.
                 columns += "discard_reason" to null
                 columns += "compiler_error_log" to null
             } else {
