@@ -141,6 +141,53 @@ class ContractCanaryTest {
     }
 
     @Test
+    fun `warning severity contract diagnostics also satisfy the canary`() = withFakeChecker(
+        diagnostics = buildString {
+            append("SynthesisCheckerCanaryContracts.java:5: warning: [contracts.precondition] contract\n")
+            append("SynthesisCheckerCanaryContracts.java:8: warning: [contracts.postcondition] contract\n")
+            append("SynthesisCheckerCanaryContracts.java:11: warning: [contracts.conditional.postcondition] contract\n")
+        },
+        exitCode = 0,
+    ) { fixture ->
+        val result = runContractCanary(fixture)
+        assertTrue(result.passed, result.problem ?: result.output)
+        assertNull(result.problem)
+    }
+
+    @Test
+    fun `category echoed outside a diagnostic line does not satisfy the canary`() = withFakeChecker(
+        diagnostics = buildString {
+            append("Note: [contracts.precondition] and [contracts.postcondition] were discussed.\n")
+            append("SynthesisCheckerCanaryContracts.java:11: error: [contracts.conditional.postcondition] contract\n")
+        },
+        exitCode = 1,
+    ) { fixture ->
+        val result = runContractCanary(fixture)
+        assertFalse(result.passed)
+        assertNotNull(result.problem)
+        assertTrue(result.problem.contains("missing diagnostic categories"), result.problem)
+        val diagnosis = result.problem.substringBefore("; output:")
+        assertTrue(diagnosis.contains("contracts.precondition"), diagnosis)
+        assertTrue(diagnosis.contains("contracts.postcondition"), diagnosis)
+        assertFalse(diagnosis.contains("contracts.conditional.postcondition"), diagnosis)
+    }
+
+    @Test
+    fun `error line that merely mentions a category is a compile error`() = withFakeChecker(
+        diagnostics = buildString {
+            append(contractDiagnostics())
+            append("error: cannot resolve [contracts.precondition] annotation on this path\n")
+        },
+        exitCode = 1,
+    ) { fixture ->
+        val result = runContractCanary(fixture)
+        assertFalse(result.passed)
+        assertNotNull(result.problem)
+        assertTrue(result.problem.contains("compile error"), result.problem)
+        assertFalse(result.problem.contains("missing diagnostic categories"), result.problem)
+    }
+
+    @Test
     fun `launcher failure is a harness failure`() = withFakeChecker(
         diagnostics = "Error: Unable to access jarfile /path with space/checker.jar\n",
         exitCode = 1,

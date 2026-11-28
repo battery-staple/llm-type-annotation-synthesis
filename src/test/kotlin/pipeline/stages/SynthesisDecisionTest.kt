@@ -417,6 +417,30 @@ class SynthesisDecisionTest {
         assertEquals(1, QualifierValidator.helperCount(dir, relaxed))
     }
 
+    @Test
+    fun `default policy keeps zero helpers through level 2 and still checks the source dir`() = withTempDir { dir ->
+        writeQualifier(dir, "Root", root("Root"))
+        dir.resolve("Helper.java").writeText("public final class Helper {}")
+        listOf(FreedomLevel.LEVEL_0, FreedomLevel.LEVEL_1, FreedomLevel.LEVEL_2).forEach { ceiling ->
+            val default = EffectiveFreedomPolicy(ceiling, emptyMap())
+            assertEquals(0, QualifierValidator.helperCount(dir, default), "ceiling=$ceiling")
+            assertTrue(
+                QualifierValidator.validatePureMarkerSources(dir, default).any { "not an annotation" in it },
+                "ceiling=$ceiling must still reject the helper",
+            )
+        }
+        // The missing-directory check runs before the policy gate: relaxing the
+        // restriction must not turn a missing source dir into a clean result.
+        val relaxed = EffectiveFreedomPolicy(
+            FreedomLevel.LEVEL_1,
+            mapOf("annotation_only_sources" to FeatureLevel.LEVEL_0),
+        )
+        assertTrue(
+            QualifierValidator.validatePureMarkerSources(dir.resolve("missing"), relaxed)
+                .any { "is missing" in it },
+        )
+    }
+
     private fun custom(processor: String, rationale: String = "reason") =
         SynthesisDecision(CheckerCategory.CUSTOM_QUALIFIER_HIERARCHY, processor, rationale)
 

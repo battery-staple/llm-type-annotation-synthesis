@@ -141,6 +141,15 @@ class SynthesisStageTest {
             assertEquals(builtinProcessor, success.data.processor)
             assertTrue(success.data.qualifierClassNames.isEmpty())
             assertEquals(0, fixture.javac.calls)
+            // Both canaries live on the custom-hierarchy arm; the builtin arm
+            // must never launch either of them.
+            assertEquals(1, fixture.database.projections.size)
+            assertTrue(
+                fixture.database.projections.single().compilationEvents.none { event ->
+                    event.stage in setOf("synthesis_canary", "synthesis_contract_canary")
+                },
+                "the builtin arm must not run a checker or contract canary",
+            )
         }
     }
 

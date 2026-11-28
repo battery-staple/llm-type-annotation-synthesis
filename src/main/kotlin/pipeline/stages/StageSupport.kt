@@ -251,8 +251,8 @@ object QualifierValidator {
 
     /** Annotation-only sources are checked only while that restriction is enabled. */
     fun validatePureMarkerSources(sourceDir: File, policy: EffectiveFreedomPolicy): List<String> {
-        if (!policy.enabled("annotation_only_sources")) return emptyList()
         if (!sourceDir.isDirectory) return listOf("custom_quals_src/ is missing")
+        if (!policy.enabled("annotation_only_sources")) return emptyList()
         val problems = mutableListOf<String>()
         val files = sourceDir.walkTopDown().filter { it.isFile && it.extension == "java" }.toList()
         if (files.isEmpty()) problems += "custom_quals_src/ contains no Java sources"
@@ -275,7 +275,16 @@ object QualifierValidator {
         return problems
     }
 
-    /** Helpers cannot be counted while annotation-only sources are enforced. */
+    /**
+     * Helpers are not admissible while annotation-only sources are enforced.
+     *
+     * `annotation_only_sources` ships as a required restriction at level 2, so
+     * it is enabled at every supported ceiling (level0/1/2) and cannot be set
+     * to `disabled`. Under the default policy the count is therefore always 0,
+     * which is why the telemetry field mirrors the former hardcoded zero. Only
+     * an explicit feature-level downgrade relaxes the restriction enough for
+     * real helpers to be counted.
+     */
     fun helperCount(sourceDir: File, policy: EffectiveFreedomPolicy): Int =
         if (policy.enabled("annotation_only_sources")) 0 else helperCount(sourceDir)
 

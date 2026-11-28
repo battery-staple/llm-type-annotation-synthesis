@@ -622,8 +622,15 @@ class SynthesisStage(
                                 "requires_qualifier", "ensures_qualifier", "ensures_qualifier_if",
                             ).any(policy::enabled)
                             if (contractEnabled) {
-                                val root = qualifierInfos.firstOrNull { it.isTop }
-                                val bottom = qualifierInfos.firstOrNull { it.isBottom }
+                                // `isTop` is the explicit @SubtypeOf({}) root; `isBottom`
+                                // is a structural leaf (has parents, no children), which
+                                // is the correct bottom for a @SubtypeOf hierarchy.
+                                // validateTypeUseLattice already rejects zero or multiple
+                                // roots/bottoms, so singleOrNull keeps this guard aligned
+                                // with its "exactly one" requirement and never picks an
+                                // arbitrary qualifier.
+                                val root = qualifierInfos.singleOrNull { it.isTop }
+                                val bottom = qualifierInfos.singleOrNull { it.isBottom }
                                 if (root == null || bottom == null) {
                                     problems += "contract canary needs exactly one root and one bottom qualifier"
                                 } else {

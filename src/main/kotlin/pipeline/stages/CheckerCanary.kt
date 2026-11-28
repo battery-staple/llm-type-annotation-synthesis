@@ -256,7 +256,7 @@ object CheckerCanary {
             val output = result.output
             val crashed = outputShowsCheckerCrash(output)
             val harnessProblem = !crashed && launcherFailurePattern.containsMatchIn(output)
-            val missing = contractDiagnosticCategories.filterNot { it in output }
+            val missing = contractDiagnosticCategories.filterNot { it in observedContractCategories(output) }
             val genericError = firstGenericCompileError(output)
             // Deliberately no `exitCode != 0` rule: genuine contract diagnostics
             // are checker errors, so a passing contract canary exits nonzero.
@@ -282,11 +282,37 @@ object CheckerCanary {
         }
     }
 
+    /**
+     * Mirrors `BuildRunner.checkerLinePattern`: a Checker diagnostic has the form
+     * `<file>.java:<line>: error|warning: [<category>] <message>`. The pattern
+     * already restricts severity to error/warning. Parsing each line (instead of
+     * searching the whole output) keeps a category echoed in a note or in source
+     * text from counting as an observed contract diagnostic.
+     */
+    private val checkerDiagnosticPattern = Regex(
+        """^(.+\.java):(\d+):\s*(error|warning):\s*(?:\[([^\]]+)\]\s*)?(.*)$"""
+    )
+
+    /** The exact contract category, but only for a real diagnostic line. */
+    private fun contractCategoryIn(rawLine: String): String? {
+        val match = checkerDiagnosticPattern.matchEntire(rawLine.trim()) ?: return null
+        val (_, _, _, category, _) = match.destructured
+        return category.takeIf { it in contractDiagnosticCategories }
+    }
+
+    private fun observedContractCategories(output: String): Set<String> = output.lineSequence()
+        .mapNotNull(::contractCategoryIn)
+        .toSet()
+
+    /**
+     * An `error:` line is a generic compile error unless it is a genuine contract
+     * diagnostic line. A line that merely mentions a bracketed category is not
+     * exempt: only the structured diagnostic form suppresses it.
+     */
     private fun firstGenericCompileError(output: String): String? = output.lineSequence()
         .map { it.trim() }
         .firstOrNull { line ->
-            line.indexOf("error:", ignoreCase = true) >= 0 &&
-                contractDiagnosticCategories.none { line.contains("[$it]") }
+            line.indexOf("error:", ignoreCase = true) >= 0 && contractCategoryIn(line) == null
         }
 
     private fun javaExecutable(javaHome: String?): File? {
