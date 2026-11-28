@@ -47,6 +47,25 @@ class IngestionStageClassificationTest {
     }
 
     @Test
+    fun `contiguous settings file does not exist is DETERMINISTIC_BUILD_CONFIG`() {
+        val failure = classify("What went wrong:\nSettings file '/repo/settings.gradle' does not exist.")
+        assertEquals(PrewarmFailureClass.DETERMINISTIC_BUILD_CONFIG, failure.kind)
+        assertEquals("settings file does not exist", failure.signature)
+    }
+
+    @Test
+    fun `non contiguous settings file and does not exist stay transient`() {
+        // The two substrings occur separately, as they might in an unrelated
+        // build whose own source file is missing; only a contiguous Gradle
+        // settings-discovery signature is deterministic.
+        val output = "Using settings file '/repo/settings.gradle'.\n" +
+            "Source file 'Missing.java' does not exist.\nRead timed out"
+        val failure = classify(output)
+        assertEquals(PrewarmFailureClass.TRANSIENT_NETWORK, failure.kind)
+        assertEquals("read timed out", failure.signature)
+    }
+
+    @Test
     fun `bare InvalidUserDataException is not treated as config error`() {
         val failure = classify("org.gradle.api.InvalidUserDataException: task 'unknownTask' not found")
         assertNotEquals(PrewarmFailureClass.DETERMINISTIC_BUILD_CONFIG, failure.kind)

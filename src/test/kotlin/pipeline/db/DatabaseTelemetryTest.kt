@@ -9,7 +9,7 @@ import kotlin.test.assertTrue
 import pipeline.stages.RunId
 
 class DatabaseTelemetryTest {
-    @Test fun metricsCaptureSuccessfulAndFailedOperationsWithoutNesting() = runBlocking {
+    @Test fun metricsCaptureSuccessfulAndFailedOperationsWithoutNesting(): Unit = runBlocking {
         val dir = Files.createTempDirectory("db-metrics").toFile()
         SQLiteDatabaseManager(File(dir, "test.db")).use { db ->
             db.transaction("successful_test") { it.createStatement().executeUpdate("INSERT INTO repositories(repo_id,name,git_url,default_branch,config_yaml) VALUES('r','r','u','main','')") }
@@ -26,7 +26,7 @@ class DatabaseTelemetryTest {
         dir.deleteRecursively()
     }
 
-    @Test fun finishRunAndCloseFlushBufferedMetrics() = runBlocking {
+    @Test fun finishRunAndCloseFlushBufferedMetrics(): Unit = runBlocking {
         val dir = Files.createTempDirectory("db-metrics-flush").toFile()
         val dbFile = File(dir, "test.db")
         SQLiteDatabaseManager(dbFile).use { db ->
@@ -48,7 +48,7 @@ class DatabaseTelemetryTest {
         dir.deleteRecursively()
     }
 
-    @Test fun metricBufferFlushesAtThreshold() = runBlocking {
+    @Test fun metricBufferFlushesAtThreshold(): Unit = runBlocking {
         val dir = Files.createTempDirectory("db-metrics-threshold").toFile()
         SQLiteDatabaseManager(File(dir, "test.db")).use { db ->
             repeat(200) { db.read("threshold_read") { } }
@@ -60,7 +60,7 @@ class DatabaseTelemetryTest {
         dir.deleteRecursively()
     }
 
-    @Test fun telemetryWritesDoNotCreateDbOperationMetrics() = runBlocking {
+    @Test fun telemetryWritesDoNotCreateDbOperationMetrics(): Unit = runBlocking {
         val dir = Files.createTempDirectory("db-metrics-no-recursion").toFile()
         SQLiteDatabaseManager(File(dir, "test.db")).use { db ->
             db.recordRetry(RetryEvent("id", "run", "step", "triage", 1, 3, true, 2000, "Timeout", "temporary"))
@@ -74,7 +74,7 @@ class DatabaseTelemetryTest {
         dir.deleteRecursively()
     }
 
-    @Test fun retryEventsPersistFinalAttemptAndBoundErrorText() = runBlocking {
+    @Test fun retryEventsPersistFinalAttemptAndBoundErrorText(): Unit = runBlocking {
         val dir = Files.createTempDirectory("db-retry").toFile()
         SQLiteDatabaseManager(File(dir, "test.db")).use { db ->
             db.recordRetry(RetryEvent("id", "run", "step", "triage", 3, 3, false, 0, "Timeout", "x".repeat(1500)))
@@ -85,7 +85,7 @@ class DatabaseTelemetryTest {
         dir.deleteRecursively()
     }
 
-    @Test fun subprocessMetricsPersistAndAggregate() = runBlocking {
+    @Test fun subprocessMetricsPersistAndAggregate(): Unit = runBlocking {
         val dir = Files.createTempDirectory("db-subprocess").toFile()
         SQLiteDatabaseManager(File(dir, "test.db")).use { db ->
             db.recordSubprocess(SubprocessMetricRecord("m1", RunId("run"), "step", "verification", "test", "gradle", 10, 1, true, false, "timeout"))
@@ -98,7 +98,7 @@ class DatabaseTelemetryTest {
         dir.deleteRecursively()
     }
 
-    @Test fun triageOnlyIsNotAnEvaluatedVerdict() = runBlocking {
+    @Test fun triageOnlyIsNotAnEvaluatedVerdict(): Unit = runBlocking {
         val dir = Files.createTempDirectory("db-triage-only").toFile()
         SQLiteDatabaseManager(File(dir, "test.db")).use { db ->
             db.jdbc.createStatement().use { s ->

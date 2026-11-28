@@ -145,6 +145,10 @@ class IngestionStageTest {
             assertEquals(DiscardReason.BUILD_BROKEN_UNPATCHED, result.reason)
             assertTrue(result.details.contains("[class=DETERMINISTIC_BUILD_CONFIG "), result.details)
             assertTrue(result.details.contains("Gradle configuration failure"), result.details)
+            // No discard bundle: stageOrDiscard's cached-discard branch must not
+            // be able to skip this stage's (intentionally absent) DB side effects.
+            assertTrue(result.artifactsManifest == null, "config discard must not publish a CAS manifest")
+            assertTrue(result.bundleDir == null, "config discard must not publish a CAS bundle")
             assertEquals(Triple("pending", null, null), commitState(ctx.database as SQLiteDatabaseManager))
         } finally {
             root.deleteRecursively()

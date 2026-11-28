@@ -13,12 +13,9 @@ import pipeline.config.PathsSection
 import pipeline.config.ProjectConfig
 import pipeline.config.StageRetrySection
 import pipeline.db.CommitTriageUpdate
-import pipeline.db.DiscardedAttemptRecord
-import pipeline.db.EvaluationRunRecord
 import pipeline.db.RetryEvent
+import pipeline.db.SQLiteDatabaseManager
 import pipeline.db.StepTrajectoryRecord
-import pipeline.db.SubprocessMetricRecord
-import pipeline.db.TelemetryProjection
 import pipeline.ports.BuildResult
 import pipeline.ports.BuildRunner
 import pipeline.ports.DatabasePort
@@ -31,7 +28,6 @@ import pipeline.stages.CasKey
 import pipeline.stages.CheckerCategory
 import pipeline.stages.CheckerConfig
 import pipeline.stages.CommitHash
-import pipeline.stages.EvalVerdict
 import pipeline.stages.Fqcn
 import pipeline.stages.GuardrailsMode
 import pipeline.stages.IngestionInput
@@ -85,28 +81,26 @@ class IngestionRetryTest {
         ) = error("unused")
     }
 
-    private class RecordingDatabase : DatabasePort {
+    /**
+     * Delegates every write to a real SQLite database so the orchestrator's
+     * retry events are verified as persisted rows, not just in-memory booleans.
+     */
+    private class RecordingDatabase(private val sqlite: SQLiteDatabaseManager) : DatabasePort by sqlite {
         val retries = mutableListOf<RetryEvent>()
         val steps = mutableListOf<StepTrajectoryRecord>()
         val statuses = mutableListOf<String>()
         val commitUpdates = mutableListOf<CommitTriageUpdate>()
 
-        override suspend fun recordRunStart(run: EvaluationRunRecord) = Unit
-        override suspend fun recordStep(step: StepTrajectoryRecord) { steps += step }
-        override suspend fun recordStageTelemetry(projection: TelemetryProjection) = Unit
-        override suspend fun recordVerdict(runId: RunId, verdict: EvalVerdict) = Unit
-        override suspend fun finishRun(runId: RunId, status: String) { statuses += status }
-        override suspend fun readVerdict(runId: RunId): EvalVerdict? = null
-        override suspend fun updateCommit(update: CommitTriageUpdate) { commitUpdates += update }
-        override suspend fun recordRetry(event: RetryEvent) { retries += event }
-        override suspend fun recordSubprocess(metric: SubprocessMetricRecord) = Unit
-        override suspend fun recordDiscardedAttempt(record: DiscardedAttemptRecord) = Unit
-        override suspend fun readDiscardedAttempts(
-            runId: RunId,
-            stage: String?,
-            stageAttemptNumber: Int?,
-            internalAttemptNumber: Int?
-        ): List<DiscardedAttemptRecord> = emptyList()
+        override suspend fun recordStep(step: StepTrajectoryRecord) { steps += step; sqlite.recordStep(step) }
+        override suspend fun finishRun(runId: RunId, status: String) { statuses += status; sqlite.finishRun(runId, status) }
+        override suspend fun updateCommit(update: CommitTriageUpdate) { commitUpdates += update; sqlite.updateCommit(update) }
+        override suspend fun recordRetry(event: RetryEvent) { retries += event; sqlite.recordRetry(event) }
+
+        /** Will-retry flags read back from the real retry_events rows. */
+        suspend fun persistedWillRetry(): List<Int> = sqlite.read { c ->
+            c.createStatement().executeQuery("SELECT will_retry FROM retry_events ORDER BY attempt_number")
+                .use { rs -> mutableListOf<Int>().also { while (rs.next()) it += rs.getInt(1) } }
+        }
     }
 
     private class FakeStage<TIn, TOut>(
@@ -148,12 +142,14 @@ class IngestionRetryTest {
         root: File,
         mirror: File,
         database: RecordingDatabase,
-        ingestion: PipelineStage<IngestionInput, IngestionWorktree>
+        ingestion: PipelineStage<IngestionInput, IngestionWorktree>,
+        cacheEnabled: Boolean = false
     ): PipelineOrchestrator {
+        val casRoot = File(root, "cas")
         val config = ProjectConfig(
             stage = StageRetrySection(attempts = 3, backoffMs = 0),
             paths = PathsSection(evalReposDir = mirror.parentFile.absolutePath),
-            cache = CacheSection(enabled = false)
+            cache = CacheSection(stagesDir = casRoot.absolutePath, enabled = cacheEnabled)
         )
         return PipelineOrchestrator(
             ingestion = ingestion,
@@ -162,7 +158,7 @@ class IngestionRetryTest {
             application = FakeStage<ApplicationInput, AnnotatedRepo>(StageName.APPLICATION) { _, _ -> error("application must not run") },
             repair = FakeStage<RepairInput, RepairResult>(StageName.REPAIR) { _, _ -> error("repair must not run") },
             verification = FakeStage<VerificationInput, VerificationResult>(StageName.VERIFICATION) { _, _ -> error("verification must not run") },
-            cas = CasEngine(File(root, "cas"), false),
+            cas = CasEngine(casRoot, cacheEnabled),
             database = database,
             config = config,
             stopAfter = StageName.INGESTION
@@ -177,13 +173,16 @@ class IngestionRetryTest {
     private fun runTransientFixture(
         output: String,
         timedOut: Boolean = false,
-        block: (RecordingDatabase, PipelineOrchestrator, BenchmarkEntry) -> Unit
+        cacheEnabled: Boolean = false,
+        block: (RecordingDatabase, PipelineOrchestrator, BenchmarkEntry, File) -> Unit
     ) {
         val root = Files.createTempDirectory("ingestion-retry-").toFile()
         val runBases = mutableListOf<File>()
+        var sqlite: SQLiteDatabaseManager? = null
         try {
             val (mirror, commit) = setupMirror(root)
-            val database = RecordingDatabase()
+            sqlite = SQLiteDatabaseManager(File(root, "test.db"))
+            val database = RecordingDatabase(sqlite)
             val stage = IngestionStage(Runner(BuildResult(false, 1, output, timedOut = timedOut)))
             val ingestion = object : PipelineStage<IngestionInput, IngestionWorktree> by stage {
                 override suspend fun execute(ctx: RunContext, input: IngestionInput): StageResult<IngestionWorktree> {
@@ -191,8 +190,14 @@ class IngestionRetryTest {
                     return stage.execute(ctx, input)
                 }
             }
-            block(database, orchestrator(root, mirror, database, ingestion), entry(root, commit))
+            block(
+                database,
+                orchestrator(root, mirror, database, ingestion, cacheEnabled),
+                entry(root, commit),
+                File(root, "cas")
+            )
         } finally {
+            sqlite?.close()
             runBases.forEach { it.deleteRecursively() }
             root.deleteRecursively()
         }
@@ -200,12 +205,13 @@ class IngestionRetryTest {
 
     @Test
     fun `network signature retries three times with will retry 1 1 0`() {
-        runTransientFixture("Could not resolve all files for configuration ':compileClasspath'.\nRead timed out") { db, orchestrator, entry ->
+        runTransientFixture("Could not resolve all files for configuration ':compileClasspath'.\nRead timed out") { db, orchestrator, entry, _ ->
             runBlocking {
                 val thrown = assertFailsWith<RuntimeException> { orchestrator.runSingleSample(entry, 0) }
                 assertTrue(thrown.message!!.contains("[class=TRANSIENT_NETWORK "), thrown.message)
                 assertEquals(3, db.retries.size)
                 assertEquals(listOf(true, true, false), db.retries.map { it.willRetry })
+                assertEquals(listOf(1, 1, 0), db.persistedWillRetry())
                 assertEquals(
                     3,
                     db.steps.filter { it.stepName == StageName.INGESTION.identifier }.distinctBy { it.stepId }.size
@@ -220,10 +226,11 @@ class IngestionRetryTest {
         runTransientFixture(
             "Timed out waiting for finished message from client socket connection " +
                 "from /127.0.0.1:63445 to /127.0.0.1:63759. Discarding connection."
-        ) { db, orchestrator, entry ->
+        ) { db, orchestrator, entry, _ ->
             runBlocking {
                 assertFailsWith<RuntimeException> { orchestrator.runSingleSample(entry, 0) }
                 assertEquals(listOf(true, true, false), db.retries.map { it.willRetry })
+                assertEquals(listOf(1, 1, 0), db.persistedWillRetry())
             }
         }
     }
@@ -233,11 +240,12 @@ class IngestionRetryTest {
         runTransientFixture(
             "Project directory '<harness>/x' is not part of the build defined by settings file '<harness>/settings.gradle.kts'. " +
                 "If this is an unrelated build, it must have its own settings file."
-        ) { db, orchestrator, entry ->
+        ) { db, orchestrator, entry, _ ->
             runBlocking {
                 val outcome = orchestrator.runSingleSample(entry, 0)
                 assertTrue(outcome.discarded)
                 assertEquals(emptyList(), db.retries)
+                assertEquals(emptyList(), db.persistedWillRetry())
                 assertEquals(
                     1,
                     db.steps.filter { it.stepName == StageName.INGESTION.identifier }.distinctBy { it.stepId }.size
@@ -250,6 +258,27 @@ class IngestionRetryTest {
                 )
                 assertEquals(listOf("failed"), db.statuses)
                 assertTrue(db.commitUpdates.none { it.discardReason != null })
+            }
+        }
+    }
+
+    @Test
+    fun `config error publishes no discard bundle even with cache enabled`() {
+        runTransientFixture(
+            "Project directory '<harness>/x' is not part of the build defined by settings file '<harness>/settings.gradle.kts'. " +
+                "If this is an unrelated build, it must have its own settings file.",
+            cacheEnabled = true
+        ) { db, orchestrator, entry, casRoot ->
+            runBlocking {
+                val outcome = orchestrator.runSingleSample(entry, 0)
+                assertTrue(outcome.discarded)
+                assertEquals(emptyList(), db.retries)
+                assertEquals(emptyList(), db.persistedWillRetry())
+                val ingestionBundles = File(casRoot, StageName.INGESTION.identifier)
+                assertTrue(
+                    !ingestionBundles.isDirectory || ingestionBundles.listFiles().isNullOrEmpty(),
+                    "config discard must not publish a discard bundle: ${ingestionBundles.listFiles()?.toList()}"
+                )
             }
         }
     }

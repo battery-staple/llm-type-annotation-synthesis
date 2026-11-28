@@ -32,6 +32,9 @@ internal enum class PrewarmFailureClass {
 /** The winning class together with the exact signature that selected it. */
 internal data class PrewarmFailure(val kind: PrewarmFailureClass, val signature: String)
 
+/** The contiguous Gradle settings-discovery signature; two stray substrings must not pair up across the output. */
+private val SETTINGS_FILE_MISSING = Regex("settings file '[^']*' does not exist")
+
 /**
  * Ordered pre-warm failure classifier.
  *
@@ -60,7 +63,7 @@ internal fun classifyPrewarmFailure(
     configMarkers.firstOrNull { it in prefix }?.let {
         return PrewarmFailure(PrewarmFailureClass.DETERMINISTIC_BUILD_CONFIG, it)
     }
-    if ("settings file '" in prefix && "does not exist" in prefix) {
+    if (SETTINGS_FILE_MISSING.containsMatchIn(prefix)) {
         return PrewarmFailure(PrewarmFailureClass.DETERMINISTIC_BUILD_CONFIG, "settings file does not exist")
     }
     if ("could not create service of type" in prefix) {
