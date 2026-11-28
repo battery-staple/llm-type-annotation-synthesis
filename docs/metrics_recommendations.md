@@ -616,7 +616,7 @@ Section 7 covers what happens between an agent's emitted text and an artifact th
 
 - **Definition.** Compare the helper API synthesized into `custom-quals.jar` against the helper calls the fixer actually makes: `helper_utilization = helpers_called / helpers_defined`, plus a per-helper call count and signature kind (`coercion`, `validator`, `other`). Captured by intersecting the S3 helper inventory with helper call sites in accepted S5 patches.
 - **Instrumentation.** S3 parses the helper source before packaging and emits `helper_defined` with `fq_name`, `param_types`, `return_type`, `kind`, `pure`; S5 emits `helper_call` with `fq_name`, `call_site`, `turn_index`. `synthesis.helpers_count` supplies the headline number, while the two events make utilization and per-helper popularity computable.
-- **Justification.** Helpers are live code, not inert annotations (D-18), so an unused or unsound helper is not free: it enlarges the trusted base and can alter runtime behavior even in `full_success` runs. Utilization also tests the Level 1 plus Level 2 policy, since a fixer that never calls coercions means the synthesized surface was largely decorative. A helper that is defined but never invoked still inflates the API surface a human reviewer must assess.
+- **Justification.** Helpers are live code, not inert annotations (D-18), so an unused or unsound helper is not free: it enlarges the trusted base and can alter runtime behavior even in `full_success` runs. Utilization also tests the effective policy: under the shipped defaults `annotation_only_sources` is enforced at every implemented ceiling, so `helpers_count` is zero and this metric is a guard against policy drift rather than a live measurement. If future thresholds permit helpers, a fixer that never calls coercions means the synthesized surface was largely decorative. A helper that is defined but never invoked still inflates the API surface a human reviewer must assess.
 - **Expected learnings.** We expect coercions to be used more than flow-refining validators, and a long tail of never-called helpers. A surprising result would be utilization near zero across runs, implying the lattice is checked but not actually used to repair. Relate per-helper purity flags to subsequent `suite_failure` outcomes.
 - **Reporting.** Utilization bar per run with a signature-kind table, reporting the helper inventory size beside it. Threat: reflective or indirect calls would be missed by AST call detection, so measured utilization is a lower bound.
 
@@ -815,7 +815,7 @@ The evaluation layer consumes artifacts produced by the earlier stages: the veri
   (proposal `§C.1`, X-2) is otherwise unfalsifiable. This decides which bugs to target and whether `triage.bugfix_threshold` should filter differently,
   and it separates "types helped" from "these bugs were easy".
 - **Expected learnings.** We expect ID-conflation bugs to succeed most and sanitization/range bugs to fail most, because the latter need value-level
-  validators that Level 1/2 helpers model unevenly. A success-by-bug-class table with per-cell counts and a coefficient plot would show this.
+  validators that the effective policy enables only when the corresponding feature is on (dependent qualifiers are off at the default `level0` ceiling). A success-by-bug-class table with per-cell counts and a coefficient plot would show this.
   Surprising: success driven purely by `application.total_checker_errors` (more errors, better outcomes), suggesting raw error volume rather than type
   semantics is doing the work.
 - **Reporting.** Success-by-stratum table with Clopper-Pearson intervals and a forest plot of odds ratios. Threat: small N per stratum forces pooling,
@@ -846,14 +846,15 @@ The evaluation layer consumes artifacts produced by the earlier stages: the veri
 
 - **Definition.** Estimate the effect of the two knobs with the clearest decision value: `guardrails.mode` (`disabled`/`lenient`/`strict`) and
   `synthesis.allowed_checkers` (`all`/`custom_only`/`builtin_only`). Three further knobs are optional follow-ups if the run budget allows:
-  `synthesis.freedom_level` (`level0`/`level1`/`level2`), `prompt.tell_non_triviality_error`, and `repair.local_variable_annotations` (`frozen`/`allowed`).
+  the effective policy (`synthesis.freedom_level` as the `level0`/`level1`/`level2` ceiling plus per-feature `synthesis.feature_levels` overrides),
+  `prompt.tell_non_triviality_error`, and `repair.local_variable_annotations` (`frozen`/`allowed`).
   Per-stage model keys are deliberately excluded because S2 estimates them with a dedicated paired design. Effect size per knob is the change in `eval.verdict` distribution, in E1 lift, and in `fixer.remaining_type_errors` relative to the default config, with cost from C2.
 - **Instrumentation.** The planned `evaluation_runs.config_snapshot` serializes the active config; add a `config_hash` and a `run.config_applied` event
   listing every knob value, so `GROUP BY config_hash` reconstructs arms. A one-factor-at-a-time schedule is the default; full factorial is out of scope
   for a two-person project. Each arm reuses the same verified sample set and turn budgets, and the entry reports the sample size (start with 8-12 verified commits for each knob, not the full corpus).
 - **Justification.** The `§5` matrix claims to enable A/B testing (README principle 2) but nothing measures whether strict guardrails improve fix
   quality or merely block cheats (X-4, I-4). It also tests whether hinting at non-triviality biases the synthesis agent toward vacuous lattices, and
-  whether `synthesis.freedom_level` changes helper count.
+  whether the effective policy changes the generated surface (helper count, contract usage, and dependent-qualifier usage).
 - **Expected learnings.** We expect `strict` to lower cheat-reaching verdicts but cost more turns, and `builtin_only` to raise success on nullness bugs
   while lowering it elsewhere (D-22). A coefficient table per knob with the default as reference would show this. Surprising: `disabled` matching
   `strict` on success, which would argue the guardrails are not load-bearing.
@@ -1065,7 +1066,7 @@ Every one of the six stages has a documented way to fail, but the 27 registry me
   engineering effort goes: test adaptation (D-4) versus the 11 missing guardrail detectors (I-4) versus synthesis prompt work.
 - **Expected learnings.** Expect `T-TESTCOMPILE` and `R-STUCK` to dominate attrition; if `A-ASTREJECT` dominates instead, the Step 4 applier, not the fixer, is
   the bottleneck. Cross-tabbing codes against `guardrails.mode` should concentrate `R-EVAD` in `disabled` runs. A surprising prevalence of `Y-VACUOUS` or
-  `Y-NONPURE` would implicate the selected Level 1 + 2 hybrid freedom policy in `synthesis.freedom_level`.
+  `Y-NONPURE` would implicate the effective policy (ceiling plus per-feature thresholds, recorded as `policy_fingerprint`) rather than the bug class.
 - **Reporting.** Stacked bar of code frequency by stage plus a co-occurrence (UpSet-style) view; bootstrap CIs clustered by commit; report `taxonomy_coverage` and list the codes still `unassigned`. Threat: codes are
   multi-label, so counts are of labeled runs, not exclusive bins, and until implementation exists the taxonomy is exercised only on `synthetic-id-swap`.
 
@@ -1801,8 +1802,8 @@ Several metrics are deliberately adjacent, and the boundary matters:
 | Checker Framework | The Java pluggable type-checking framework used to enforce the synthesized qualifiers. |
 | Qualifier hierarchy | The set of type qualifiers and `@SubtypeOf` relations synthesized by S3. |
 | `custom_qualifier_hierarchy` | A run in which S3 synthesizes its own qualifiers (as opposed to selecting a built-in checker). |
-| `builtin_checker` | A run in which S3 selects a built-in Checker Framework checker such as Nullness, Index, Regex, or FormatString. |
-| Freedom level | The S3 policy for what may be synthesized: Level 0 annotations, Level 1 coercions, Level 2 validation guards, with Level 3 wrapper records deferred. |
+| `builtin_checker` | A run in which S3 selects a built-in Checker Framework checker such as Nullness, Index, Regex, FormatString, or Value. Dependent qualifiers stay gated by the effective feature policy. |
+| Effective freedom policy | The `synthesis.freedom_level` ceiling plus per-feature `synthesis.feature_levels` thresholds: capabilities enable when the ceiling reaches their rank, restrictions apply while the ceiling stays at or below their rank, and `disabled` is always off. Levels 0–2 are implemented; Levels 3–6 are future work. See `docs/freedom_levels.md`. |
 | `guardrails.mode` | `disabled` (prompt steering only), `lenient` (partial enforcement), or `strict` (enforcement of the implemented vector subset; a subset of vectors fully today). |
 | active defense matrix | The attack and evasion vectors enumerated in `design_plan.md` §4. |
 | SNR | Signal-to-noise ratio: new errors in the buggy method divided by all new errors (design `§7.3`). |

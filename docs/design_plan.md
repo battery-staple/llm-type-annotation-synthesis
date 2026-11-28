@@ -140,12 +140,12 @@ Rather than executing the pipeline as a rigid, monolithic script, the orchestrat
 - **Formal Inputs**:
   - Target repository source tree at clean commit $C-1$.
   - Bug context: Diff of commit $C$ (filtered to production paths; test-file hunks removed), commit message, PR title and description.
-  - Stage configuration: `synthesis.freedom_level` (MVP: `"level0"`), `synthesis.allowed_checkers`, `model.synthesis`, turn budget, prompt template (`synthesis.md`).
+  - Stage configuration: `synthesis.freedom_level` (ceiling preset, default `"level0"`), `synthesis.feature_levels` (optional per-feature threshold overrides), `synthesis.allowed_checkers`, `model.synthesis`, turn budget, prompt template (`synthesis.md`). The two policy keys resolve to one `EffectiveFreedomPolicy`; see `docs/freedom_levels.md`.
   - Stochastic sample seed: `sample_index`.
   - The regression test coordinate, test patch, and test file contents are not synthesis inputs.
 - **Formal Outputs (Artifacts & State)**:
   - `synthesis_decision.json`: Agent-authored selection with `checker_category`, `processor`, and a non-empty `rationale`; built-in selection is deliberate, never an implicit fallback.
-  - `custom-quals.jar`: Compiled JAR packaging synthesized qualifier annotations only (Level 0; zero executable helpers or contract classes).
+  - `custom-quals.jar`: Compiled JAR packaging synthesized qualifier annotations only. The `annotation_only_sources` restriction is enforced at every implemented ceiling, so the JAR contains no executable helpers or contract classes; L1 contracts and L2 dependent qualifiers come from Checker Framework annotations, not generated code.
   - `placement_guide.md`: Structured markdown specifications establishing high-level, declarative typing policies across four standardized categories (Defaulting Invariants, Source Rules / Introducers, Sink Rules / Consumers, Sanitizers & Coercions) without naming codebase-specific symbols.
   - `custom_quals_src/`: Raw Java source files for qualifiers and contracts.
   - `checker_category`: Exactly one of `custom_qualifier_hierarchy` or `builtin_checker`, recording the selected strategy for this sample.
@@ -161,12 +161,13 @@ Rather than executing the pipeline as a rigid, monolithic script, the orchestrat
   4. *Sanitizer/Coercion Invariants*: Transformation boundaries that validate or cast qualifiers.
   Prompt instructions in `prompts/synthesis.md` explicitly forbid naming concrete class names, method names, variable names, or file paths from the target repository.
 - **Checker Selection Invariant**:
-  Exactly one checker family/processor is selected per sample by the agent and recorded in `synthesis_decision.json`: either the custom qualifier hierarchy run through the built-in `SubtypingChecker`, or exactly one built-in checker (Nullness, Signedness, Index, Regex, or FormatString). A built-in selection is an explicit choice, not a fallback. `custom_only` requires the custom category and `checker.processor`; `builtin_only` requires the built-in category and `synthesis.builtin_checker`; `all` permits either explicit choice. Invalid/missing decisions and invalid qualifier hierarchies are retryable validation failures, up to `synthesis.retry_sessions` attempts, and never trigger an arm switch.
-- **Levels of Freedom for Implementer**:
-  - *Level 0 (Monomorphic Marker Lattice - Active in MVP)*: Declarative subtyping hierarchies (`@SubtypeOf`) via built-in `SubtypingChecker` for the custom-quals arm, or exactly one selected built-in checker, plus local variable defaulting via `@DefaultQualifier`. Zero executable helper code in `custom-quals.jar` (`synthesis.helpers_count == 0`).
-  - *Level 1 (Flow-Sensitive Contracts on Existing Code - Deferred to Future)*: Level 0 plus method preconditions (`@RequiresQualifier`) and conditional/unconditional postconditions (`@EnsuresQualifierIf`, `@EnsuresQualifier`). From Level 1 on, the single required `@DefaultQualifierInHierarchy` must still be unique but is no longer confined to the lattice root; the root remains the qualifier with `@SubtypeOf({})`. Zero or multiple default qualifiers remain invalid because the Checker Framework aborts on both.
-  - *Level 2 (Dependent & Value-Parameterized Qualifiers - Deferred to Future)*: Level 1 plus value/expression-dependent qualifiers (`@Range(from, to)`, `@Pattern(regex)`, `@MinLen(n)`, `@KeyFor(map)`).
-  - **Selected MVP Policy**: **Level 0 (Active Standard)**. The configuration exposes `synthesis.freedom_level: "level0"`. Zero executable helper code is synthesized (`synthesis.helpers_count == 0`), ensuring `custom-quals.jar` strictly contains type qualifier annotations. This eliminates fix leakage by ensuring the synthesizer cannot inject bug-specific repair logic into helper methods. Higher tiers (Levels 1–6) are deferred to Section 7 (Future Developments, §7.2).
+  Exactly one checker family/processor is selected per sample by the agent and recorded in `synthesis_decision.json`: either the custom qualifier hierarchy run through the built-in `SubtypingChecker`, or exactly one built-in checker (Nullness, Signedness, Index, Regex, FormatString, or Value; dependent qualifiers remain policy-gated). A built-in selection is an explicit choice, not a fallback. `custom_only` requires the custom category and `checker.processor`; `builtin_only` requires the built-in category and `synthesis.builtin_checker`; `all` permits either explicit choice. Invalid/missing decisions and invalid qualifier hierarchies are retryable validation failures, up to `synthesis.retry_sessions` attempts, and never trigger an arm switch.
+- **Levels of Freedom for Implementer**: See `docs/freedom_levels.md` for the policy model.
+  The ceiling is a preset; per-feature thresholds in `synthesis.feature_levels` can raise or lower individual features. A capability is enabled iff `ceilingRank >= featureRank`; a restriction is enforced iff `ceilingRank <= featureRank`; `disabled` is always off and required features cannot be disabled. The full catalog, YAML examples, and validation errors are in `docs/freedom_levels.md`.
+  - *Level 0 (Monomorphic Marker Lattice)*: Declarative subtyping hierarchies (`@SubtypeOf`) via built-in `SubtypingChecker` for the custom-quals arm, or exactly one selected built-in checker, plus local variable defaulting via `@DefaultQualifier`. The root-default restriction is enforced, and qualifier sources are annotation-only (`synthesis.helpers_count == 0`).
+  - *Level 1 (Flow-Sensitive Contracts on Existing Code - Implemented)*: Level 0 plus method preconditions (`@RequiresQualifier`) and conditional/unconditional postconditions (`@EnsuresQualifierIf`, `@EnsuresQualifier`), gated by a contract canary. The single required `@DefaultQualifierInHierarchy` must still be unique but is no longer confined to the lattice root; the root remains the qualifier with `@SubtypeOf({})`. Zero or multiple default qualifiers remain invalid because the Checker Framework aborts on both. Qualifier sources stay annotation-only.
+  - *Level 2 (Dependent & Value-Parameterized Qualifiers - Implemented)*: Level 1 plus value-dependent qualifiers (`@IntRange`, `@MinLen`, both from `ValueChecker`), `@Regex` (`RegexChecker`), and `@KeyFor` (`NullnessChecker`). Earlier drafts named these `@Range` and `@Pattern`; those are not the Checker Framework 3.42.0 annotation names and must not be used in prompts or allowlists. No executable helpers are generated.
+  - **Default policy**: `synthesis.freedom_level: "level0"` with no `feature_levels` overrides. Zero executable helper code is synthesized (`synthesis.helpers_count == 0`), ensuring `custom-quals.jar` strictly contains type qualifier annotations; this eliminates fix leakage by preventing bug-specific repair logic in helper methods. Higher tiers (Levels 3–6) remain deferred to Section 7 (Future Developments, §7.2).
 
 ### Stage: Semantic Type Application
 - **Execution Paradigm**: **Agentic Type Applier (OpenCode Agent)** with Deterministic AST Validation.
@@ -187,7 +188,7 @@ Rather than executing the pipeline as a rigid, monolithic script, the orchestrat
 - **Enforcing Non-Executable Changes (Deterministic JavaParser AST Gate)**:
   Although an agent writes the changes, its patch is deterministically validated before acceptance using JavaParser (`AstGuard`):
   $$\text{strip\_annotations\_and\_imports}(AST_{\text{original}}) == \text{strip\_annotations\_and\_imports}(AST_{\text{modified}})$$
-  JavaParser's `ModifierVisitor` strips type annotations and import declarations from both ASTs, normalizes whitespace/formatting, and asserts structural AST equivalence. Import-only changes are non-executable and permitted where needed for compilation; if the agent modified even a single executable statement, branch, literal, or method/class signature, the edit is rejected and feedback is provided to retry. The sole declaration-annotation exception is a permitted `package-info.java` carrying only the explicit Checker defaulting annotations above.
+  The gate strips **policy-allowed annotations** and all imports from both ASTs, normalizes whitespace/formatting, and asserts structural AST equivalence. Import-only changes are non-executable and permitted where needed for compilation; if the agent modified even a single executable statement, branch, literal, or method/class signature, the edit is rejected and feedback is provided to retry. Added annotations are resolved to fully qualified names and checked against an allowlist built from the synthesized qualifiers plus the framework annotations whose features are enabled by the effective policy; there is no blanket allowance for `org.checkerframework.*` annotations, and a caller that omits the policy gets a fail-closed `level0` allowlist. Contract declarations are accepted only on methods and constructors, and annotation arguments must be literal or class constants: method calls, object creation, field access, casts, and executable contract expressions are rejected. The sole declaration-annotation exception is a permitted `package-info.java` carrying only the explicit Checker defaulting annotations above.
 - **Filesystem/Path Audit & Test Source Policy**:
   - A path audit runs alongside the AST gate and checks the changed-file set against the allowed application scope; `annotations.patch` must be derivable from the staged diff (tracked plus untracked files), with no path escapes.
   - Files under `src/test/**` may be edited only with annotation/import-only changes required for compilation. Import-only test edits permitted by the path audit are not treated as executable edits; all statement/expression/signature changes remain rejected. Executable test logic is immutable. Suppression annotations remain banned everywhere.
@@ -215,7 +216,8 @@ Rather than executing the pipeline as a rigid, monolithic script, the orchestrat
   - `fixer_metrics.json`: Turn count, compiler invocations, repair latency, token usage.
 - **Permitted Actions & Anti-Cheat**:
   - The fixer may edit statements, expressions, and control flow inside method bodies to satisfy type invariants.
-  - Method signatures remain strictly locked.
+  - Method signatures remain strictly locked against the annotated baseline, including any policy-enabled contract declarations.
+  - Diagnostics shown to the fixer are canonicalized: worktree paths become `.`, and `@IntRange`/`@MinLen` bounds, `@Regex` patterns, and `@KeyFor` map names are replaced with `<bound redacted>` / `<contract redacted>`. Severity, file, line, and checker category are preserved; the raw log remains in artifacts and telemetry.
   - Test files (`src/test/**`) are immutable and read-only.
   - Suppressions (`@SuppressWarnings`, `@AssumeAssertion`, utility casts) are blocked by JavaParser AST guardrails.
 
@@ -273,7 +275,7 @@ Independently of `guardrails.mode`, the application stage always performs a file
 | **Unverified Purity** | Compiler Flag + AST | Signature guard blocks | Pass `-AcheckPurityAnnotations` | Deferred to Future Work (§7.13) |
 | **`@Covariant` & Initialization** | JavaParser AST | Ignored | Rejection | Deferred to Future Work (§7.13) |
 | **Scoped Defaulting & `@Bottom`** | JavaParser AST | Ignored | Rejection | Deferred to Future Work (§7.13) |
-| **Trivial Custom Checkers** | Canary Test | Ignored (L0 marker types) | Canary test required | Deferred to Future Work (§7.13) |
+| **Trivial Custom Checkers** | Canary Test | Active: harness runs the checker canary for every custom hierarchy, and a contract canary whenever contract features are enabled | Same canaries, no separate strict-mode vector | Contract canary checks `contracts.precondition`, `contracts.postcondition`, `contracts.conditional.postcondition` (§3) |
 | **Reflection / Unsafe** | JavaParser AST | Ignored | Rejection | Deferred to Future Work (§7.13) |
 
 ---
@@ -298,8 +300,9 @@ Independently of `guardrails.mode`, the application stage always performs a file
 | `repair.local_variable_annotations`| `"frozen"`, `"allowed"` (`LocalAnnotationPolicy`) | `"frozen"` | Does allowing local variable annotation modifications help or permit evasion? |
 | `repair.internet_access` | `bool` | `false` | Does internet access enable information leakage vs helping with docs? |
 | `synthesis.allowed_checkers` | `"all"`, `"custom_only"`, `"builtin_only"` (`AllowedCheckers`) | `"all"` | Constrains whether synthesis may choose the custom qualifier hierarchy or exactly one built-in checker. The pipeline runs only the selected processor, never all built-ins simultaneously. |
-| `synthesis.builtin_checker` | Supported built-in processor FQCN (Nullness, Signedness, Index, Regex, or FormatString) | `"org.checkerframework.checker.nullness.NullnessChecker"` | Processor used when the agent explicitly selects `builtin_checker`; unsupported catalog entries fail configuration loading. Included in the synthesis cache key. This is a run-level setting, not a per-benchmark one: `builtin_only` is only meaningful when the configured checker matches the sample's bug family. |
-| `synthesis.freedom_level` | `"level0"` (MVP active), `"level1"`, `"level2"` (`FreedomLevel`) | `"level0"` | Type system expressiveness level for synthesis stage (pure lattice marker hierarchy; zero helper code). |
+| `synthesis.builtin_checker` | Supported built-in processor FQCN (Nullness, Signedness, Index, Regex, FormatString, or Value) | `"org.checkerframework.checker.nullness.NullnessChecker"` | Processor used when the agent explicitly selects `builtin_checker`; unsupported catalog entries fail configuration loading. Included in the synthesis cache key. Dependent qualifiers advertised by a catalog entry (`@IntRange`, `@MinLen`, `@Regex`, `@KeyFor`) remain gated by the effective feature policy. This is a run-level setting, not a per-benchmark one: `builtin_only` is only meaningful when the configured checker matches the sample's bug family. |
+| `synthesis.freedom_level` | `"level0"`, `"level1"`, `"level2"` (`FreedomLevel`) | `"level0"` | Ceiling preset for the effective policy: a capability is enabled iff its rank is at most the ceiling, and a restriction is enforced iff its rank is at least the ceiling. Levels 0–2 are implemented; see `docs/freedom_levels.md`. |
+| `synthesis.feature_levels` | Map of the ten catalog feature ids to `level0` / `level1` / `level2` / `disabled` | `{}` (catalog defaults) | Per-feature threshold overrides layered on the ceiling. Ranks are explicit, not ordinals; required features cannot be disabled. The resolved levels form a policy fingerprint included in the synthesis, application, and repair cache keys. |
 | `checker.processor` | Fully qualified processor class (e.g. `"org.checkerframework.common.subtyping.SubtypingChecker"`) or exactly one built-in checker class | `"org.checkerframework.common.subtyping.SubtypingChecker"` | Processor for a `custom_qualifier_hierarchy` decision. Built-in decisions use `synthesis.builtin_checker` instead, and the accepted per-run processor is persisted in `synthesis_runs.processor`. |
 | `checker.category` | `"custom_qualifier_hierarchy"`, `"builtin_checker"` (`CheckerCategory`) | `"custom_qualifier_hierarchy"` | Default strategy category; the effective per-run value is derived from `SynthesizedLattice` and persisted in `synthesis_runs.checker_category`. |
 | ~~`checker.quals`~~ | Removed (ignored if present) | — | `-Aquals` values are never static config. Every Gradle invocation that injects the checker init script (compile, test, checker) takes them from `SynthesizedLattice.qualifierClassNames` (all `TYPE_USE` qualifiers); they are persisted in `checker_runs.quals`. The init script validates them only when `checkerPass` executes, because plugins such as JavaCC configure every `JavaCompile` task even in compile-only builds. |
@@ -461,7 +464,7 @@ CREATE TABLE IF NOT EXISTS synthesized_qualifiers (
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
--- Synthesized Validator/Coercion Pure Helpers (Step 3; empty at MVP Level 0, populated by future levels)
+-- Synthesized Validator/Coercion Pure Helpers (Step 3; empty under the default policy at all implemented ceilings, populated by future levels)
 CREATE TABLE IF NOT EXISTS synthesized_helpers (
     helper_id TEXT PRIMARY KEY,
     run_id TEXT NOT NULL REFERENCES evaluation_runs(run_id),
@@ -661,7 +664,7 @@ Every metric in the pipeline registry is derived through SQL aggregations over t
   FROM synthesized_qualifiers
   WHERE run_id = :run_id;
   ```
-- **`synthesis.helpers_count`**: Number of pure validator/coercion functions generated (MVP Level 0 requires `0`).
+- **`synthesis.helpers_count`**: Number of pure validator/coercion functions generated. Under the default policy this is always `0`, because the required `annotation_only_sources` restriction is enforced at every implemented ceiling; the value is computed from the effective policy rather than hardcoded to the ceiling.
   ```sql
   SELECT COUNT(*)
   FROM synthesized_helpers
@@ -1039,13 +1042,13 @@ LEFT JOIN (
   - Requires all strict anti-cheat guards enabled.
   - Creates a formal **Type Lattice Verification Game** ($\text{Synthesizer} \leftrightarrow \text{Adversarial Fixer}$).
 
-### 2. Step 3 Extended Expressiveness & Code-Gen Tiers (Levels 1–6)
-- *Concept*: Extend Step 3 beyond the MVP Level 0 pure marker specification by systematically exploring flow-sensitive contracts, dependent qualifiers, higher-order qualifier polymorphism, external library boundary specifications, constrained guard templates, general pure helpers, and nominal refactoring.
+### 2. Step 3 Extended Expressiveness & Code-Gen Tiers (Levels 3–6)
+- *Concept*: Extend Step 3 beyond the implemented Levels 0–2 (marker lattice, flow-sensitive contracts, and dependent qualifiers) by systematically exploring higher-order qualifier polymorphism, external library boundary specifications, constrained guard templates, general pure helpers, and nominal refactoring. The L1 and L2 tiers below are recorded here for historical context; their implemented behavior is described in §3 and in `docs/freedom_levels.md`.
 - *Levels Specification*:
-  - **Level 1 (Flow-Sensitive Method Contracts)**:
+  - **Level 1 (Flow-Sensitive Method Contracts — implemented)**:
     - *Mechanism*: Preconditions (`@RequiresQualifier`) and conditional/unconditional postconditions (`@EnsuresQualifierIf`, `@EnsuresQualifier`) targeting existing methods and fields.
-  - **Level 2 (Dependent & Value-Parameterized Qualifiers)**:
-    - *Mechanism*: Value/expression-dependent qualifiers (`@Range(from, to)`, `@Pattern(regex)`, `@MinLen(n)`, `@KeyFor(map)`).
+  - **Level 2 (Dependent & Value-Parameterized Qualifiers — implemented)**:
+    - *Mechanism*: Value-dependent qualifiers `@IntRange` and `@MinLen` (`ValueChecker`), `@Regex` (`RegexChecker`), and `@KeyFor` (`NullnessChecker`). Earlier drafts used `@Range` and `@Pattern`, which are not the Checker Framework 3.42.0 annotation names.
   - **Level 3 (Qualifier Polymorphism & Library Boundary Stubs)**:
     - *Mechanism*: Adds inter-procedural `@PolyQualifier` across method signatures and generic types, accompanied by external `.astub` stub files for third-party library and JDK boundaries.
   - **Level 4 (Certified Guard Templates)**:

@@ -1,11 +1,12 @@
 # `expected_fit` is a prediction recorded before any synthesis run, for later
 # comparison with outcomes. The loader ignores it (strictMode = false), it is never
 # shown to any agent, and it is not part of any cache key. Values:
-#   good          - a Level 0 SubtypingChecker marker lattice can make C-1 ill-typed,
-#                   and the natural type-error fix is the real fix
+#   good          - a default-policy level0 SubtypingChecker marker lattice can
+#                   make C-1 ill-typed, and the natural type-error fix is the real fix
 #   builtin_only  - only a built-in checker (e.g. Signedness) can flag it; the
-#                   pipeline's built-in path is currently NullnessChecker-only
-#   poor          - no Level 0 lattice flags it, or the fix it points to is wrong or
+#                   built-in catalog includes ValueChecker, but dependent
+#                   qualifiers remain gated by the feature-level policy
+#   poor          - no level0 lattice flags it, or the fix it points to is wrong or
 #                   blocked by the repair guards (negative control)
 # Rationale per entry: docs/candidate_commits.md, "Expected fit".
 benchmarks:

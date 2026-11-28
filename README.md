@@ -42,7 +42,8 @@ Any contributor or autonomous agent working in this repository should adhere to 
           │
           ▼
    [Step 3: Synthesis]  ─── OpenCode agent generates custom-quals.jar + placement_guide.md
-                            (Level 0 pure marker qualifiers; zero executable helper code)
+                            (freedom_level ceiling + feature_levels thresholds gate contracts/dependent
+                             qualifiers; qualifier sources stay annotation-only; zero generated helpers)
           │
           ▼
    [Step 4: Placement]  ─── OpenCode agent applies annotations from placement_guide.md;
@@ -62,13 +63,14 @@ Any contributor or autonomous agent working in this repository should adhere to 
 ## 4. Repository & Documentation Guide
 
 - **`docs/design_plan.md`**: The conceptual pipeline design document. Covers the high-level stages, implementer freedom levels, active defense matrix and anti-cheat guards, experimentation matrix, metrics registry, and detailed sketches of future developments.
+- **`docs/freedom_levels.md`**: User-facing reference for the feature-level policy: the `synthesis.freedom_level` ceiling, per-feature `synthesis.feature_levels` thresholds, the feature catalog, validation rules, and the downstream effects on prompts, validators, and cache keys.
 - **`docs/implementation_plan.md`**: The concrete engineering specification. Covers programming language selection (Kotlin 2.0 with JavaParser, plus decoupled Python analytics), SQLite DDL schema, OpenCode CLI watchdog harness, Gradle init script, directory layout, and CLI commands.
 - **`docs/critique_report.md`**: Independent review of an earlier design draft. Historical context; it does not describe the current plans.
 - **`docs/metrics_recommendations.md`**: Sixty proposed measurement and instrumentation additions.
 - **`docs/additional_future_improvements.md`**: A ranked research agenda of twenty-six additional experiments.
 - **`deviations.md`**: Places where the implementation intentionally differs from the engineering plan, including environment constraints and bug fixes.
 - **`proposal/Project Proposal.md`**: The original CS 6158 course project proposal document.
-- **`project_config.yaml`**: Global, machine-independent pipeline policy, including paths, environment defaults, guardrails, models, and stage settings.
+- **`project_config.yaml`**: Global, machine-independent pipeline policy, including paths, environment defaults, guardrails, models, stage settings, and the synthesis freedom policy (`synthesis.freedom_level` ceiling plus `synthesis.feature_levels` thresholds).
 - **`benchmarks.yaml`**: Per-benchmark manifest containing repository identity, commit selection, build configuration, and Java compatibility settings.
 - **`analysis/evaluate_metrics.py`**: Offline telemetry report over `data/pipeline.db`.
 - **`analysis/inspect_cache.py`**: Read-only inventory of cached stage bundles, seeds, artifacts, and run associations.
@@ -108,7 +110,7 @@ python3 analysis/evaluate_metrics.py --db data/pipeline.db
 python3 analysis/inspect_cache.py
 ```
 
-**Configuration**: `project_config.yaml` is machine-independent, and its relative paths resolve against the config file. Per-benchmark build and Java compatibility settings live in `benchmarks.yaml`. Set `JAVA_HOME`, `GRADLE_USER_HOME`, and `CHECKERFRAMEWORK` for machine-specific overrides; `--model` overrides the configured model.
+**Configuration**: `project_config.yaml` is machine-independent, and its relative paths resolve against the config file. Synthesis expressiveness is controlled by `synthesis.freedom_level` (`level0`, `level1`, or `level2`) together with optional per-feature `synthesis.feature_levels` thresholds; the resolved policy is rendered into prompts, gates validators and the AST allowlist, and participates in the synthesis, application, and repair cache keys. See `docs/freedom_levels.md`. Per-benchmark build and Java compatibility settings live in `benchmarks.yaml`. Set `JAVA_HOME`, `GRADLE_USER_HOME`, and `CHECKERFRAMEWORK` for machine-specific overrides; `--model` overrides the configured model.
 
 **Stopping early**: `--stop-after <stage>` ends the run as soon as that stage succeeds and skips every later stage:
 
@@ -147,7 +149,13 @@ Retry limits are configured in `project_config.yaml` (no CLI flags):
   `agent.max_checker_invocations`.
 
 Retry limits participate in stage cache keys, so changing one invalidates the
-affected cached artifacts on the next run.
+affected cached artifacts on the next run. The same applies to the synthesis
+freedom policy: `synthesis.freedom_level` and the resolved
+`synthesis.feature_levels` produce a policy fingerprint that is part of the
+synthesis cache key (`policy_fingerprint`) and the application and repair keys
+(`freedom_policy`, plus the enabled dependent qualifiers). Changing a single
+feature threshold invalidates those cached bundles even when the ceiling is
+unchanged.
 
 `jobs` still bounds whole per-commit pipelines. Agent and build semaphores are
 nested within those pipelines and independently cap those resource types; they

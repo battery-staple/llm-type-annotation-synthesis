@@ -97,18 +97,23 @@ the crawler) are not listed unless the code had to interpret the plan.
 
 ## Synthesis / repair specifics
 
-18. **Synthesis requires exactly one bottom qualifier.** The Checker Framework
-    aborts with "Multiple bottoms found" when two or more sibling qualifiers have
-    no unique bottom. The plan's Level-0 sketch mentions an `@IdBottom` in the
-    design document, but the implementation plan's prompt did not require it; the
-    synthesis prompt now requires a dedicated bottom marker for multi-child
-    hierarchies.
+18. **Synthesis requires exactly one root, one default, and one bottom qualifier.**
+    The Checker Framework aborts with "Multiple bottoms found" when two or more
+    sibling qualifiers have no unique bottom, and crashes on zero or multiple
+    defaults. `QualifierValidator.validateTypeUseLattice` enforces all three
+    counts under the effective policy, and the synthesis prompt requires a
+    dedicated bottom marker for multi-child hierarchies. The earlier design
+    sketch's `@IdBottom` was illustrative, not a required name.
 19. **Repair checker-budget accounting.** The stage itself enforces
     `agent.max_checker_invocations` on harness-run checker passes. The
     agent-facing `run-checker.sh` also maintains a counter, but an agent could
     bypass it; the stage's own counter is authoritative.
 20. **Strict mode is exactly lenient plus the four compiler flags**, as specified;
-    no extended AST vectors or dynamic canary compilation are enabled in the MVP.
+    no extended AST vectors are enabled. Synthesis-side canaries are separate
+    from `guardrails.mode`: every custom hierarchy runs the checker canary, and
+    a contract canary runs whenever a `contract` feature is enabled, asserting
+    `contracts.precondition`, `contracts.postcondition`, and
+    `contracts.conditional.postcondition`.
 
 ## Runtime configuration
 
@@ -371,7 +376,58 @@ the crawler) are not listed unless the code had to interpret the plan.
     decisions or qualifier hierarchies are retried up to
     `synthesis.retry_sessions` attempts before the stage fails.
     `synthesis.builtin_checker` configures the selected built-in
-    processor and is included in the synthesis cache key. Synthesis metadata
-    records the accepted decision and confirms `fallback_occurred: false`.
-    `synthesis_runs` adds nullable `decision_source`, `decision_rationale`, and
-    `fallback_occurred` telemetry columns, with a migration for legacy databases.
+    processor and is included in the synthesis cache key, alongside the
+    effective policy fingerprint. The built-in catalog also includes
+    `ValueChecker`; its `@IntRange`/`@MinLen` qualifiers (like `@Regex` and
+    `@KeyFor`) remain visible only when the corresponding feature is enabled.
+    Synthesis metadata records the accepted decision, the `policy_fingerprint`,
+    and `fallback_occurred: false`. `synthesis_runs` adds nullable
+    `decision_source`, `decision_rationale`, and `fallback_occurred` telemetry
+    columns, with a migration for legacy databases.
+
+## Freedom policy (Levels 0–2)
+
+58. **`synthesis.feature_levels` is validated structurally and semantically.**
+    The plan exposes a single `synthesis.freedom_level`; the implementation adds
+    a per-feature threshold map layered on that ceiling. `ProjectConfig.load`
+    inspects kaml's node tree before decoding, so a non-map block, a non-scalar
+    value, or a duplicate YAML key is rejected with a targeted
+    `synthesis.feature_levels ...` message. After decoding, unknown ids get an
+    edit-distance "did you mean" suggestion, invalid level strings are rejected
+    with the four valid wire values (`level0`, `level1`, `level2`, `disabled`),
+    and `disabled` is refused for required features. `EffectiveFreedomPolicy`
+    rechecks the required-feature rule. Ceiling ranks live in an explicit map,
+    and `FeatureLevel.rank` values are explicit, so no behavior depends on enum
+    ordinals. `disabled` is also the only per-feature value not available as a
+    ceiling.
+59. **Levels 1 and 2 are implemented, and AST allowlists are policy-derived.**
+    The plan deferred flow-sensitive contracts and dependent qualifiers; the
+    implementation enables them as capabilities whose rank must be at most the
+    ceiling, while restrictions apply while the ceiling is at or below their
+    rank. `@RequiresQualifier`, `@EnsuresQualifier`, and `@EnsuresQualifierIf`
+    are contract features; `@IntRange`/`@MinLen` (`ValueChecker`), `@Regex`
+    (`RegexChecker`), and `@KeyFor` (`NullnessChecker`) are dependent features.
+    Earlier drafts named the first two dependent annotations `@Range` and
+    `@Pattern`; those names are not used in the implementation. `AstGuard`
+    builds its framework-annotation allowlist from enabled features' `nameHints`
+    and resolves added annotations to fully qualified names before accepting
+    them — there is no blanket `org.checkerframework.*` allowance for added
+    annotations, and callers that omit the policy get a fail-closed `level0`
+    allowlist. Contract declarations are restricted to methods and constructors;
+    annotation arguments must be literal or class constants, and executable
+    expressions are rejected. `BuiltinCheckerCatalog.visibleQualifierNames`
+    keeps prompts, guards, and cache keys in agreement. The resolved levels form
+    a fingerprint used as `policy_fingerprint` in synthesis and `freedom_policy`
+    in application/repair keys. The full catalog, examples, and validation
+    errors are documented in `docs/freedom_levels.md`.
+60. **Repair diagnostics withhold contract and bound literals.** The blind fixer
+    receives checker output in which worktree paths are replaced with `.` and
+    `@IntRange`/`@MinLen` bounds, `@Regex` patterns, and `@KeyFor` map names are
+    replaced with `<bound redacted>` or `<contract redacted>`. Severity, file,
+    line, and checker category are preserved; the raw log remains in artifacts
+    and telemetry. This is a deliberate departure from handing the fixer the
+    full compiler diagnostic.
+
+The historical `docs/critique_report.md` and
+`docs/additional_future_improvements.md` are not updated to reflect these
+features; they describe an earlier draft and remain historical context.
