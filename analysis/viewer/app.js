@@ -1956,31 +1956,36 @@
         `;
       }
       const dotCls = stageState(state.runDetail, latest);
-      const dur = durationHtml(latest.started_at, latest.completed_at, isStepRunning(latest));
       const computedTurns = totalTurns(latest);
       const turns = computedTurns ?? latest.turns_taken;
-      const turnsLabel = turns ? `<span title="${computedTurns !== null ? "Summed over all agent sessions; the DB view only takes a per-session max" : "Turns"}">${esc(turns)}t</span>` : "";
       const sess = sessionStats(latest);
-      const stageRetryBadge = attempts.length > 1
-        ? `<span class="badge badge-muted" title="${attempts.length - 1} orchestrator ${attempts.length - 1 === 1 ? "retry" : "retries"} of this whole stage (stage attempt count — not agent sessions)">${attempts.length} stage att</span>`
-        : "";
-      const sessionRetryBadge = sess && sess.retries
-        ? `<span class="badge badge-yellow" title="${sess.retries} agent feedback ${sess.retries === 1 ? "retry" : "retries"} inside this stage attempt (not stage retries)">${sess.retries} sess ${sess.retries === 1 ? "retry" : "retries"}</span>`
-        : "";
+      const stageRetries = attempts.length - 1;
       const stateLabel = dotCls === "skip" ? "skipped" : (dotCls === "running" ? "running" : (dotCls === "warn" ? "incomplete" : (latest.cache_hit ? "cached" : (latest.success ? "completed" : "failed"))));
-      // Keep turns and duration reachable in the tooltip when compact mode hides
-      // the card's secondary metadata row.
+      // Small cards cannot fit badges, turns and duration on one row without
+      // clipping, so show only a short retry summary and keep the rest in the
+      // tooltip (which is also what compact mode exposes).
       const durText = isStepRunning(latest) ? fmtElapsed(latest.started_at) : fmtDuration(latest.started_at, latest.completed_at);
-      const compactDetails = `${turns ? ` · ${turns} turns` : ""}${durText !== "-" ? ` · ${durText}` : ""}`;
+      const durSuffix = durText !== "-"
+        ? `<span class="step-card-dur"> · ${durationHtml(latest.started_at, latest.completed_at, isStepRunning(latest))}</span>`
+        : "";
+      const retryLines = [
+        stageRetries > 0
+          ? `<span class="step-retry" title="${stageRetries} orchestrator ${stageRetries === 1 ? "retry" : "retries"} of the whole stage (${attempts.length} attempts total); not agent sessions">${stageRetries}/${attempts.length} retries</span>`
+          : "",
+        sess && sess.retries
+          ? `<span class="step-retry step-retry-session" title="${sess.retries} agent feedback ${sess.retries === 1 ? "retry" : "retries"} inside this stage attempt (not stage retries)">${sess.retries} sess ${sess.retries === 1 ? "retry" : "retries"}</span>`
+          : "",
+      ].filter(Boolean).join("");
+      const tooltip = `${esc(name)}: ${stateLabel}${turns ? ` · ${turns} turns${computedTurns !== null ? " (summed over all agent sessions)" : ""}` : ""}${durText !== "-" ? ` · ${durText}` : ""}${stageRetries > 0 ? ` · ${stageRetries} stage ${stageRetries === 1 ? "retry" : "retries"} (${attempts.length} attempts)` : ""}${sess ? ` · ${sess.sessions} agent ${sess.sessions === 1 ? "session" : "sessions"}${sess.retries ? ` · ${sess.retries} session ${sess.retries === 1 ? "retry" : "retries"}` : ""}` : ""}`;
       return `
-        <button class="step-card ${active}" data-step-name="${esc(name)}" tabindex="-1" title="${esc(name)}: ${stateLabel}${compactDetails}${attempts.length > 1 ? ` · ${attempts.length} stage attempts` : ""}${sess ? ` · ${sess.sessions} agent ${sess.sessions === 1 ? "session" : "sessions"}` : ""}">
+        <button class="step-card ${active}" data-step-name="${esc(name)}" tabindex="-1" title="${tooltip}">
           <div class="step-card-top">
             <span class="step-name">${esc(name)}</span>
             <span class="stage-dot ${dotCls}"></span>
           </div>
           <div class="step-card-sub">
-            <span>${stateLabel}</span>
-            <span>${stageRetryBadge}${sessionRetryBadge}${turnsLabel} ${dur}</span>
+            <span class="step-card-state">${stateLabel}${durSuffix}</span>
+            ${retryLines ? `<span class="step-retries">${retryLines}</span>` : ""}
           </div>
         </button>
       `;
