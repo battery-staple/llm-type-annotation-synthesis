@@ -239,6 +239,66 @@ class ProjectConfigTest {
     }
 
     @Test
+    fun `rejects duplicate keys with quoted feature levels key`() = withTempConfig(
+        """
+        synthesis:
+          "feature_levels":
+            "ensures_qualifier": "level1"
+            "ensures_qualifier": "level2"
+        """
+    ) { file ->
+        val error = assertFailsWith<IllegalArgumentException> { ProjectConfig.load(file) }
+
+        assertTrue(error.message.orEmpty().contains("duplicate key 'ensures_qualifier'"), error.message)
+    }
+
+    @Test
+    fun `rejects duplicate keys in a multi-line flow map`() = withTempConfig(
+        """
+        synthesis:
+          feature_levels: {
+            ensures_qualifier: "level1",
+            value_range_qualifiers: "disabled",
+            ensures_qualifier: "level2"
+          }
+        """
+    ) { file ->
+        val error = assertFailsWith<IllegalArgumentException> { ProjectConfig.load(file) }
+
+        assertTrue(error.message.orEmpty().contains("duplicate key 'ensures_qualifier'"), error.message)
+    }
+
+    @Test
+    fun `rejects repeated feature levels blocks`() = withTempConfig(
+        """
+        synthesis:
+          feature_levels:
+            ensures_qualifier: "level1"
+          feature_levels:
+            regex_qualifiers: "level2"
+        """
+    ) { file ->
+        val error = assertFailsWith<IllegalArgumentException> { ProjectConfig.load(file) }
+
+        assertTrue(error.message.orEmpty().contains("duplicate key 'feature_levels'"), error.message)
+    }
+
+    @Test
+    fun `rejects nested mapping values without false duplicate reports`() = withTempConfig(
+        """
+        synthesis:
+          feature_levels:
+            ensures_qualifier:
+              ensures_qualifier: "level2"
+        """
+    ) { file ->
+        val error = assertFailsWith<IllegalArgumentException> { ProjectConfig.load(file) }
+
+        assertTrue(error.message.orEmpty().contains("must be a level string"), error.message)
+        assertFalse(error.message.orEmpty().contains("duplicate key"), error.message)
+    }
+
+    @Test
     fun `rejects disabling a required feature`() = withTempConfig(
         """
         synthesis:
@@ -262,6 +322,62 @@ class ProjectConfigTest {
         val error = assertFailsWith<IllegalArgumentException> { ProjectConfig.load(file) }
 
         assertTrue(error.message.orEmpty().contains("synthesis.feature_levels must be a map"), error.message)
+    }
+
+    @Test
+    fun `rejects null feature levels clearly`() = withTempConfig(
+        """
+        synthesis:
+          feature_levels:
+        """
+    ) { file ->
+        val error = assertFailsWith<IllegalArgumentException> { ProjectConfig.load(file) }
+
+        assertTrue(error.message.orEmpty().contains("synthesis.feature_levels must be a map"), error.message)
+        assertTrue(error.message.orEmpty().contains("null"), error.message)
+    }
+
+    @Test
+    fun `rejects block scalar feature levels clearly`() = withTempConfig(
+        """
+        synthesis:
+          feature_levels: |
+            level1
+        """
+    ) { file ->
+        val error = assertFailsWith<IllegalArgumentException> { ProjectConfig.load(file) }
+
+        assertTrue(error.message.orEmpty().contains("synthesis.feature_levels must be a map"), error.message)
+        assertTrue(error.message.orEmpty().contains("scalar"), error.message)
+    }
+
+    @Test
+    fun `rejects list feature levels clearly`() = withTempConfig(
+        """
+        synthesis:
+          feature_levels: ["level1", "level2"]
+        """
+    ) { file ->
+        val error = assertFailsWith<IllegalArgumentException> { ProjectConfig.load(file) }
+
+        assertTrue(error.message.orEmpty().contains("synthesis.feature_levels must be a map"), error.message)
+        assertTrue(error.message.orEmpty().contains("list"), error.message)
+    }
+
+    @Test
+    fun `decodes disabling a restriction`() = withTempConfig(
+        """
+        synthesis:
+          freedom_level: "level0"
+          feature_levels:
+            default_qualifier_must_be_root: "disabled"
+        """
+    ) { file ->
+        val config = ProjectConfig.load(file)
+        val policy = config.effectiveFreedomPolicy()
+
+        assertFalse(policy.enabled("default_qualifier_must_be_root"))
+        assertTrue(policy.enabled("annotation_only_sources"))
     }
 
     @Test

@@ -84,6 +84,29 @@ class FreedomPolicyTest {
     }
 
     @Test
+    fun `restriction can be disabled at policy level`() {
+        val policy = EffectiveFreedomPolicy(
+            FreedomLevel.LEVEL_0,
+            mapOf("default_qualifier_must_be_root" to FeatureLevel.DISABLED)
+        )
+
+        assertFalse(policy.enabled("default_qualifier_must_be_root"))
+        assertTrue(policy.enabled("marker_lattice"))
+        val variables = policy.promptVariables()
+        assertFalse(variables.getValue("lattice_rules").contains("must also be the lattice root"))
+        assertTrue(variables.getValue("prohibited_features").contains("default_qualifier_must_be_root"))
+    }
+
+    @Test
+    fun `ranks are explicit rather than tied to enum ordinals`() {
+        assertEquals(0, FeatureLevel.LEVEL_0.rank)
+        assertEquals(1, FeatureLevel.LEVEL_1.rank)
+        assertEquals(2, FeatureLevel.LEVEL_2.rank)
+        assertTrue(FeatureLevel.LEVEL_0.rank < FeatureLevel.LEVEL_1.rank)
+        assertTrue(FeatureLevel.LEVEL_1.rank < FeatureLevel.LEVEL_2.rank)
+    }
+
+    @Test
     fun `required features cannot be disabled`() {
         val marker = assertFailsWith<IllegalArgumentException> {
             EffectiveFreedomPolicy(FreedomLevel.LEVEL_0, mapOf("marker_lattice" to FeatureLevel.DISABLED))
@@ -165,6 +188,15 @@ class FreedomPolicyTest {
         assertTrue(policy.enabled("ensures_qualifier"))
         assertFalse(policy.enabled("regex_qualifiers"))
         assertTrue(policy.enabled("key_for_qualifiers"))
-        assertEquals(policy.fingerprint(), FreedomPolicy.from(section).fingerprint())
+        assertEquals(
+            EffectiveFreedomPolicy(
+                FreedomLevel.LEVEL_2,
+                mapOf(
+                    "ensures_qualifier" to FeatureLevel.LEVEL_2,
+                    "regex_qualifiers" to FeatureLevel.DISABLED
+                )
+            ).fingerprint(),
+            policy.fingerprint()
+        )
     }
 }

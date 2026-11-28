@@ -79,13 +79,15 @@ synthesis:
   #   requires_qualifier=level1, ensures_qualifier=level1,
   #   ensures_qualifier_if=level1, value_range_qualifiers=level2,
   #   regex_qualifiers=level2, key_for_qualifiers=level2.
-  # Example moves: promote ensures_qualifier to level2, disable
-  # value_range_qualifiers, or widen the default-must-be-root restriction to
-  # level1. Required features cannot be disabled.
+  # Overrides only change outcomes the ceiling allows: at level0 capabilities
+  # above the ceiling stay off, and widening a restriction that already applies
+  # changes nothing. To change level0 itself, disable the non-required
+  # default-must-be-root restriction. The other examples matter at level2 (and
+  # level1 for the disable). Required features cannot be disabled.
   # feature_levels:
-  #   ensures_qualifier: "level2"
-  #   value_range_qualifiers: "disabled"
-  #   default_qualifier_must_be_root: "level1"
+  #   default_qualifier_must_be_root: "disabled"  # effective at level0
+  #   ensures_qualifier: "level2"                 # effective at level2
+  #   value_range_qualifiers: "disabled"          # effective at level1/level2
   allowed_checkers: "all"
   # The single built-in processor an agent may choose when allowed_checkers is
   # "all" or "builtin_only". Never used as a silent fallback.

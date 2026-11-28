@@ -5,11 +5,11 @@ import kotlinx.serialization.Serializable
 import pipeline.stages.FreedomLevel
 
 @Serializable
-enum class FeatureLevel(val wireName: String) {
-    @SerialName("level0") LEVEL_0("level0"),
-    @SerialName("level1") LEVEL_1("level1"),
-    @SerialName("level2") LEVEL_2("level2"),
-    @SerialName("disabled") DISABLED("disabled")
+enum class FeatureLevel(val wireName: String, val rank: Int) {
+    @SerialName("level0") LEVEL_0("level0", 0),
+    @SerialName("level1") LEVEL_1("level1", 1),
+    @SerialName("level2") LEVEL_2("level2", 2),
+    @SerialName("disabled") DISABLED("disabled", Int.MAX_VALUE)
 }
 
 enum class FeatureKind { CAPABILITY, RESTRICTION }
@@ -184,6 +184,17 @@ object FreedomPolicy {
     )
 }
 
+/**
+ * Explicit ordering for ceiling presets. Kept local (rather than relying on
+ * FreedomLevel.ordinal) so reordering either enum cannot silently change which
+ * features are enabled; adding a new ceiling without a rank fails fast.
+ */
+private val ceilingRanks: Map<FreedomLevel, Int> = mapOf(
+    FreedomLevel.LEVEL_0 to 0,
+    FreedomLevel.LEVEL_1 to 1,
+    FreedomLevel.LEVEL_2 to 2
+)
+
 data class EffectiveFreedomPolicy(
     val ceiling: FreedomLevel,
     val levels: Map<String, FeatureLevel>,
@@ -206,9 +217,10 @@ data class EffectiveFreedomPolicy(
         val spec = FeatureCatalog.find(id) ?: return false
         val level = resolvedLevels.getValue(id)
         if (level == FeatureLevel.DISABLED) return false
+        val ceilingRank = ceilingRanks.getValue(ceiling)
         return when (spec.kind) {
-            FeatureKind.CAPABILITY -> ceiling.ordinal >= level.ordinal
-            FeatureKind.RESTRICTION -> ceiling.ordinal <= level.ordinal
+            FeatureKind.CAPABILITY -> ceilingRank >= level.rank
+            FeatureKind.RESTRICTION -> ceilingRank <= level.rank
         }
     }
 

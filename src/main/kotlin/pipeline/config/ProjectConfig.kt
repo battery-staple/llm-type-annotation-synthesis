@@ -1,7 +1,14 @@
 package pipeline.config
 
+import com.charleskorn.kaml.DuplicateKeyException
 import com.charleskorn.kaml.Yaml
 import com.charleskorn.kaml.YamlConfiguration
+import com.charleskorn.kaml.YamlList
+import com.charleskorn.kaml.YamlMap
+import com.charleskorn.kaml.YamlNode
+import com.charleskorn.kaml.YamlNull
+import com.charleskorn.kaml.YamlPathSegment
+import com.charleskorn.kaml.YamlScalar
 import java.io.File
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -15,6 +22,8 @@ import pipeline.stages.LocalAnnotationPolicy
 import pipeline.stages.TriageMode
 import pipeline.stages.VerificationScope
 import pipeline.util.Env
+
+private val yaml = Yaml(configuration = YamlConfiguration(strictMode = false))
 
 @Serializable
 data class TriageSection(
@@ -210,13 +219,11 @@ data class ProjectConfig(
     fun effectiveFreedomPolicy(): EffectiveFreedomPolicy = FreedomPolicy.from(synthesis)
 
     companion object {
-        private val yaml = Yaml(configuration = YamlConfiguration(strictMode = false))
-
         fun load(file: File): ProjectConfig {
             val absolute = file.absoluteFile
             require(absolute.isFile) { "Configuration file not found: ${absolute.absolutePath}" }
             val raw = absolute.readText()
-            validateFeatureLevelKeys(raw)
+            validateFeatureLevelNode(raw)
             val decoded = yaml.decodeFromString(ProjectConfig.serializer(), raw)
             validateFeatureLevels(decoded.synthesis.featureLevels)
             val base = absolute.parentFile ?: File(".")
@@ -256,42 +263,49 @@ data class ProjectConfig(
     }
 }
 
-private fun validateFeatureLevelKeys(raw: String) {
-    val lines = raw.lines()
-    lines.forEachIndexed { index, line ->
-        val trimmed = line.trimStart()
-        if (!trimmed.startsWith("feature_levels:")) return@forEachIndexed
-        val inline = trimmed.substringAfter(":", "").trim()
-        if (inline.isNotEmpty() && !inline.startsWith("{")) {
-            throw IllegalArgumentException(
-                "synthesis.feature_levels must be a map of feature id to level; got '$inline'"
-            )
+private fun YamlMap.child(key: String): YamlNode? =
+    entries.entries.firstOrNull { it.key.content == key }?.value
+
+/**
+ * Structural pre-validation of the feature-level block. Inspecting kaml's
+ * parsed node tree (instead of scanning raw text) handles quoted keys, flow
+ * maps, repeated blocks and nested mappings, and distinguishes null, scalars
+ * and lists from a real mapping before decoding turns them into a raw
+ * SerializationException.
+ */
+private fun validateFeatureLevelNode(raw: String) {
+    val root = try {
+        yaml.parseToYamlNode(raw)
+    } catch (e: DuplicateKeyException) {
+        val keys = e.duplicatePath.segments
+            .filterIsInstance<YamlPathSegment.MapElementKey>()
+            .map { it.key }
+        val scope = if ("synthesis" in keys && "feature_levels" in keys) {
+            "synthesis.feature_levels "
+        } else {
+            "Configuration "
         }
-        if (inline.startsWith("{")) {
-            val body = inline.removePrefix("{").substringBeforeLast("}")
-            val seen = mutableSetOf<String>()
-            body.split(",").forEach { entry ->
-                if (entry.isNotBlank()) {
-                    addFeatureKey(seen, entry.substringBefore(":").trim().trim('"', '\''))
-                }
-            }
-            return@forEachIndexed
-        }
-        val indent = line.length - trimmed.length
-        val seen = mutableSetOf<String>()
-        for (child in lines.drop(index + 1)) {
-            if (child.isBlank() || child.trimStart().startsWith("#")) continue
-            val childTrimmed = child.trimStart()
-            if (child.length - childTrimmed.length <= indent) break
-            if (childTrimmed.contains(":")) {
-                addFeatureKey(seen, childTrimmed.substringBefore(":").trim().trim('"', '\''))
-            }
+        val key = e.key.trim('\'', '"')
+        throw IllegalArgumentException("${scope}contains duplicate key '$key': ${e.message}", e)
+    }
+    val synthesis = (root as? YamlMap)?.child("synthesis") ?: return
+    val node = (synthesis as? YamlMap)?.child("feature_levels") ?: return
+    require(node is YamlMap) {
+        "synthesis.feature_levels must be a map of feature id to level; got ${describeNode(node)}"
+    }
+    node.entries.forEach { (key, value) ->
+        require(value is YamlScalar) {
+            "synthesis.feature_levels['${key.content}'] must be a level string; got ${describeNode(value)}"
         }
     }
 }
 
-private fun addFeatureKey(seen: MutableSet<String>, key: String) {
-    require(seen.add(key)) { "synthesis.feature_levels contains duplicate key '$key'" }
+private fun describeNode(node: YamlNode): String = when (node) {
+    is YamlNull -> "null"
+    is YamlScalar -> "scalar '${node.content.trim()}'"
+    is YamlList -> "list of ${node.items.size} items"
+    is YamlMap -> "a map"
+    else -> node.javaClass.simpleName
 }
 
 private fun validateFeatureLevels(levels: Map<String, String>) {
