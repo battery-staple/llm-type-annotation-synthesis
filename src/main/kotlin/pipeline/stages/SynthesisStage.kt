@@ -20,6 +20,7 @@ import pipeline.cas.CacheKeys
 import pipeline.cas.CasEngine
 import pipeline.cas.StageArtifactWriter
 import pipeline.cas.createJarFromDirectory
+import pipeline.config.EffectiveFreedomPolicy
 import pipeline.db.CompilationEventRecord
 import pipeline.db.DiscardCheck
 import pipeline.db.QualifierRecord
@@ -197,9 +198,11 @@ class SynthesisStage(
         val builtinChecker = BuiltinCheckerCatalog.require(ctx.config.synthesis.builtinChecker)
         val policy = ctx.config.effectiveFreedomPolicy()
         val policyVars = policy.promptVariables()
+        val builtinQualifierWarning = noEnabledBuiltinQualifierWarning(builtinChecker.qualifierNames, policy)
         val basePrompt = PromptTemplates.render(
             template,
             mapOf(
+                "builtin_checker_policy_warning" to builtinQualifierWarning,
                 "benchmark_id" to bug.benchmarkId.canonical,
                 "commit_hash" to bug.commitHash.toString(),
                 "parent_hash" to bug.parentHash.toString(),
@@ -764,6 +767,27 @@ internal fun allowedCheckersName(allowed: AllowedCheckers): String = when (allow
 internal fun checkerCategoryName(category: CheckerCategory): String = when (category) {
     CheckerCategory.CUSTOM_QUALIFIER_HIERARCHY -> "custom_qualifier_hierarchy"
     CheckerCategory.BUILTIN_CHECKER -> "builtin_checker"
+}
+
+/**
+ * Warns when selecting the configured built-in checker would leave the agent with
+ * no legal annotations, e.g. the Value Checker under a policy that lifts its
+ * dependent-qualifier feature. The application stage reports the empty set later;
+ * synthesis should not advertise a choice that cannot work.
+ */
+internal fun noEnabledBuiltinQualifierWarning(
+    catalogNames: Collection<String>,
+    policy: EffectiveFreedomPolicy,
+): String {
+    if (catalogNames.isEmpty()) return ""
+    val visible = BuiltinCheckerCatalog.visibleQualifierNames(catalogNames, policy)
+    return if (visible.isEmpty()) {
+        "\nWARNING: the configured built-in checker's annotations are all disabled by the " +
+            "freedom policy. Selecting `builtin_checker` would leave no legal annotations " +
+            "for the placement guide; prefer `custom_qualifier_hierarchy`.\n"
+    } else {
+        ""
+    }
 }
 
 internal fun tokenSums(transcript: List<AgentTranscriptEvent>): Triple<Int, Int, Int> {

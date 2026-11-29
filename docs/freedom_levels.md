@@ -188,16 +188,24 @@ is rejected as an invalid ceiling.
 
 ### Prompts
 
-`EffectiveFreedomPolicy.promptVariables()` renders seven variables into
-`synthesis.md` and `application.md`: `freedom_level`, `enabled_features`,
-`prohibited_features`, `lattice_rules`, `contract_rules`,
-`dependent_qualifier_rules`, and `source_shape_rule`. Each `*_rules` variable is
-the `ruleText` of the enabled features in that group, so disabled features are
-not merely marked off — their instructions are absent. The application prompt
+`EffectiveFreedomPolicy.promptVariables()` renders nine variables into
+`synthesis.md` and `application.md`: `freedom_level`, `capabilities_enabled`,
+`capabilities_disabled`, `restrictions_enforced`, `restrictions_lifted`,
+`lattice_rules`, `contract_rules`, `dependent_qualifier_rules`, and
+`source_shape_rule`. The bare level name is retained as a cache-key/telemetry
+value but is no longer shown to the agent: per-feature overrides can make the
+ceiling label a misleading summary of the effective policy. Capabilities and
+restrictions are listed separately because "not enabled" means opposite things
+for them — a lifted restriction is explicitly listed as lifted, not as
+"prohibited". Each `*_rules` variable is the `ruleText` of an enforced feature in
+that group, or its `relaxedRuleText` when a restriction is lifted, so a reduced
+constraint is stated positively rather than by omission. The application prompt
 adds `enabled_contract_names`, `enabled_dependent_qualifier_names`, and
-`forbidden_annotation_names`, and warns instead of suggesting annotations when
-the policy enables none. The repair prompt receives only qualifiers already
-filtered through `BuiltinCheckerCatalog.visibleQualifierNames(...)`.
+`forbidden_annotation_names` (only annotations whose feature is disabled), and
+warns instead of suggesting annotations when the policy enables none. The
+synthesis prompt warns when the configured built-in checker has no policy-visible
+annotations. The repair prompt receives only qualifiers already filtered through
+`BuiltinCheckerCatalog.visibleQualifierNames(...)`.
 
 ### Validators
 

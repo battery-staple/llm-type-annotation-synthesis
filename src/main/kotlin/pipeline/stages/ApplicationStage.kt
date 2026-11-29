@@ -169,9 +169,10 @@ class ApplicationStage(
                 "production_globs" to pipeline.validators.SourceRoots.displayGlobs(ctx.productionRoots),
                 "test_roots" to pipeline.validators.SourceRoots.display(ctx.testRoots),
                 "test_globs" to pipeline.validators.SourceRoots.displayGlobs(ctx.testRoots),
-                "freedom_level" to freedomVars.getValue("freedom_level"),
-                "enabled_features" to freedomVars.getValue("enabled_features"),
-                "prohibited_features" to freedomVars.getValue("prohibited_features"),
+                "capabilities_enabled" to freedomVars.getValue("capabilities_enabled"),
+                "capabilities_disabled" to freedomVars.getValue("capabilities_disabled"),
+                "restrictions_enforced" to freedomVars.getValue("restrictions_enforced"),
+                "restrictions_lifted" to freedomVars.getValue("restrictions_lifted"),
                 "lattice_rules" to freedomVars.getValue("lattice_rules"),
                 "contract_rules" to freedomVars.getValue("contract_rules"),
                 "dependent_qualifier_rules" to freedomVars.getValue("dependent_qualifier_rules"),
@@ -547,15 +548,15 @@ internal fun simpleAnnotationNames(names: Collection<String>): String =
     names.map { "@" + it.substringAfterLast('.') }.sorted().joinToString(", ")
 
 /**
- * Framework annotations that must not be added at the current policy level.
- * Derived from the same policy as the enabled lists, so a disabled contract or
- * dependent qualifier is never advertised as permitted by omission.
+ * Framework annotations whose feature is not enabled at the current policy level.
+ * Enabled lattice hints stay off this list so the prompt does not contradict the
+ * `package-info.java` defaulting annotations it explicitly permits.
  */
 internal fun forbiddenAnnotationNames(policy: EffectiveFreedomPolicy): Set<String> {
-    val enabled = BuiltinCheckerCatalog.enabledContractAnnotationNames(policy) +
-        BuiltinCheckerCatalog.enabledDependentQualifierNames(policy)
-    return FeatureCatalog.features.filter { it.nameHints.isNotEmpty() }
-        .flatMap { it.nameHints }.toSet() - enabled
+    val all = FeatureCatalog.features.flatMap { it.nameHints }.toSet()
+    val allowed = FeatureCatalog.features.filter { policy.enabled(it.id) }
+        .flatMap { it.nameHints }.toSet()
+    return all - allowed
 }
 
 /**

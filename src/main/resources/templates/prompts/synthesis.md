@@ -9,10 +9,12 @@ freedom policy for this run.
 - Benchmark: {{benchmark_id}}
 - Fixed commit: {{commit_hash}} (you only see its parent {{parent_hash}} plus the diff below)
 - Description: {{description}}
-- Freedom level: {{freedom_level}}
-- Enabled features: {{enabled_features}}
-- Prohibited features: {{prohibited_features}}
+- Capabilities enabled: {{capabilities_enabled}}
+- Capabilities disabled: {{capabilities_disabled}}
+- Restrictions enforced: {{restrictions_enforced}}
+- Restrictions lifted: {{restrictions_lifted}}
 - Allowed checkers: {{allowed_checkers}}
+{{builtin_checker_policy_warning}}
 
 ## Production diff (parent vs fixed commit, production paths only)
 
@@ -65,7 +67,6 @@ For this choice, write `placement_guide.md` FIRST, then the qualifier sources. T
 harness validates the guide even when the Java sources are already present.
 
 1. **Qualifier sources** under `./custom_quals_src/<package path>/*.java`.
-   Each file declares exactly one qualifier annotation:
    - `@Target({ElementType.TYPE_USE, ElementType.TYPE_PARAMETER})`
    - `@Retention(RetentionPolicy.RUNTIME)`
    {{lattice_rules}}

@@ -418,8 +418,13 @@ the crawler) are not listed unless the code had to interpret the plan.
     expressions are rejected. `BuiltinCheckerCatalog.visibleQualifierNames`
     keeps prompts, guards, and cache keys in agreement. The resolved levels form
     a fingerprint used as `policy_fingerprint` in synthesis and `freedom_policy`
-    in application/repair keys. The full catalog, examples, and validation
-    errors are documented in `docs/freedom_levels.md`.
+    in application/repair keys. Prompts no longer print the bare freedom-level
+    name: per-feature overrides can make it a misleading summary, so capabilities
+    and restrictions are listed separately and lifted restrictions are stated
+    positively with `relaxedRuleText`. Validator feedback no longer claims a
+    "Level 0" requirement while a restriction is enforced at another ceiling.
+    The full catalog, examples, and validation errors are documented in
+    `docs/freedom_levels.md`.
 60. **Repair diagnostics withhold contract and bound literals.** The blind fixer
     receives checker output in which worktree paths are replaced with `.` and
     `@IntRange`/`@MinLen` bounds, `@Regex` patterns, and `@KeyFor` map names are

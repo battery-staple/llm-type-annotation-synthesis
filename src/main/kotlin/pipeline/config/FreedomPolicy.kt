@@ -23,6 +23,8 @@ data class FeatureSpec(
     val label: String,
     val group: String,
     val ruleText: String,
+    /** Rule rendered when a restriction is lifted instead of enforced. */
+    val relaxedRuleText: String? = null,
     val validatorRuleId: String? = null,
     /** Annotation names used for matching, not for decoding config; all exist in vendored CF 3.42.0. */
     val nameHints: List<String> = emptyList(),
@@ -61,7 +63,7 @@ object FeatureCatalog {
             required = true,
             label = "Default qualifier",
             group = LATTICE_GROUP,
-            ruleText = "- Exactly one qualifier carries @DefaultQualifierInHierarchy. Unless the root-default restriction is enabled, that default may be any qualifier in the lattice (root or child), not necessarily the root.",
+            ruleText = "- Exactly one qualifier carries @DefaultQualifierInHierarchy.",
             validatorRuleId = "lattice.default",
             nameHints = listOf("org.checkerframework.framework.qual.DefaultQualifierInHierarchy")
         ),
@@ -72,6 +74,8 @@ object FeatureCatalog {
             label = "Default qualifier must be the lattice root",
             group = LATTICE_GROUP,
             ruleText = "- The qualifier marked @DefaultQualifierInHierarchy must also be the lattice root (the one declared @SubtypeOf({})).",
+            relaxedRuleText = "- The @DefaultQualifierInHierarchy qualifier may be any qualifier in the lattice (root or child), " +
+                "not necessarily the root. The root is the qualifier declared @SubtypeOf({}).",
             validatorRuleId = "lattice.default_must_be_root"
         ),
         FeatureSpec(
@@ -83,6 +87,8 @@ object FeatureCatalog {
             group = SOURCE_SHAPE_GROUP,
             ruleText = "- Custom qualifier sources contain only annotation declarations: no classes, interfaces, " +
                 "enums, records, methods, fields, or helpers. Annotation declarations with no members only.",
+            relaxedRuleText = "- Helper classes, interfaces, enums, records, methods, fields, and other declarations " +
+                "are permitted in custom qualifier sources; annotation-only sources are not required by this run's policy.",
             validatorRuleId = "source.annotation_only"
         ),
         FeatureSpec(
@@ -235,15 +241,26 @@ data class EffectiveFreedomPolicy(
         }
 
     fun promptVariables(): Map<String, String> {
+        // A lifted restriction must be stated positively: omission alone would
+        // leave the agent assuming the restriction still applies.
         fun rules(group: String): String = FeatureCatalog.inGroup(group)
-            .filter { enabled(it.id) }
-            .joinToString("\n") { it.ruleText }
-        val enabledFeatures = FeatureCatalog.features.filter { enabled(it.id) }.joinToString(", ") { it.id }
-        val prohibitedFeatures = FeatureCatalog.features.filterNot { enabled(it.id) }.joinToString(", ") { it.id }
+            .mapNotNull { spec ->
+                when {
+                    enabled(spec.id) -> spec.ruleText
+                    else -> spec.relaxedRuleText
+                }
+            }
+            .joinToString("\n")
+        fun names(kind: FeatureKind, active: Boolean): String = FeatureCatalog.features
+            .filter { it.kind == kind && enabled(it.id) == active }
+            .joinToString(", ") { it.id }
         return mapOf(
+            // Kept for cache keys and telemetry; not rendered into prompts.
             "freedom_level" to FeatureCatalog.levelName(ceiling),
-            "enabled_features" to enabledFeatures,
-            "prohibited_features" to prohibitedFeatures,
+            "capabilities_enabled" to names(FeatureKind.CAPABILITY, true),
+            "capabilities_disabled" to names(FeatureKind.CAPABILITY, false),
+            "restrictions_enforced" to names(FeatureKind.RESTRICTION, true),
+            "restrictions_lifted" to names(FeatureKind.RESTRICTION, false),
             "lattice_rules" to rules(FeatureCatalog.LATTICE_GROUP),
             "contract_rules" to rules(FeatureCatalog.CONTRACT_GROUP),
             "dependent_qualifier_rules" to rules(FeatureCatalog.DEPENDENT_GROUP),

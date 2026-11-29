@@ -241,9 +241,9 @@ object QualifierDiscovery {
 
 object QualifierValidator {
     /**
-     * Level 0 invariant: every top-level type must be an annotation declaration
-     * with no elements. Any class, interface, record, enum, or utility method is
-     * rejected.
+     * While the `annotation_only_sources` restriction is enforced, every top-level
+     * type must be an annotation declaration with no elements. Any class, interface,
+     * record, enum, or utility method is rejected.
      */
     /** Legacy entry point: identical to passing the level-0 policy. */
     fun validatePureMarkerSources(sourceDir: File): List<String> =
@@ -267,7 +267,8 @@ object QualifierValidator {
                     problems += "${file.name}: top-level ${type.javaClass.simpleName} '${type.nameAsString}' is not an annotation declaration"
                 } else {
                     if (type.members.isNotEmpty()) {
-                        problems += "${file.name}: annotation '${type.nameAsString}' declares members; Level 0 requires pure markers"
+                        problems += "${file.name}: annotation '${type.nameAsString}' declares members; " +
+                            "the 'annotation_only_sources' restriction requires pure markers"
                     }
                 }
             }
@@ -307,10 +308,11 @@ object QualifierValidator {
      * directSuperMap and crashes before reporting any source diagnostics.
      *
      * The lattice root is a structural notion (empty `@SubtypeOf`), distinct from
-     * the default qualifier marked `@DefaultQualifierInHierarchy`. Level 0 requires
-     * those to be the same qualifier. From Level 1 on, the default may sit anywhere
-     * in the lattice: the Checker Framework only requires exactly one default per
-     * hierarchy, and a non-root default is legal (it may merely produce an
+     * the default qualifier marked `@DefaultQualifierInHierarchy`. The
+     * `default_qualifier_must_be_root` restriction, when enforced, requires those to
+     * be the same qualifier; otherwise the default may sit anywhere in the lattice.
+     * The Checker Framework only requires exactly one default per hierarchy, and a
+     * non-root default is legal (it may merely produce an
      * `inconsistent.constructor.type` warning).
      */
     /** Legacy entry point: identical to passing a policy with the given ceiling. */
@@ -379,7 +381,8 @@ object QualifierValidator {
         // must specify a default qualifier") and when two qualifiers in the same
         // hierarchy carry the marker ("Only one qualifier from a hierarchy can be
         // the default"). Exactly one default is therefore the weakest legal rule
-        // at every freedom level; only its placement is relaxed at Level 1+.
+        // at every policy; only its placement can be relaxed by lifting the
+        // root-default restriction.
         val defaults = unique.filter { it.isDefaultQualifier }
         when {
             defaults.isEmpty() -> problems += "no default qualifier; exactly one qualifier must be " +
@@ -391,7 +394,8 @@ object QualifierValidator {
             roots.single().simpleName != defaults.single().simpleName
         ) {
             problems += "root qualifier @${roots.single().simpleName} must also carry " +
-                "@DefaultQualifierInHierarchy; Level 0 requires the default to be the lattice root"
+                "@DefaultQualifierInHierarchy; the 'default_qualifier_must_be_root' restriction " +
+                "requires the default to be the lattice root"
         }
 
         val parentNames = qualifiers.flatMap { it.subtypesOf }.toSet()

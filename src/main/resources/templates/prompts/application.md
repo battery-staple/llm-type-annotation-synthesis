@@ -16,10 +16,15 @@ Import prefixes: {{qualifier_import_prefixes}}
 Qualifier jar: {{custom_quals_jar_path}}
 Checker qual jar: .agent-libs/checker-qual.jar
 
-## Freedom policy (freedom level {{freedom_level}})
+## Freedom policy
 
-Enabled features: {{enabled_features}}
-Prohibited features: {{prohibited_features}}
+Capabilities enabled: {{capabilities_enabled}}
+Capabilities disabled: {{capabilities_disabled}}
+Restrictions enforced: {{restrictions_enforced}}
+Restrictions lifted: {{restrictions_lifted}}
+
+A restriction applies only while it appears under "Restrictions enforced"; a lifted
+restriction is not enforced in this run.
 
 Lattice rules:
 {{lattice_rules}}
@@ -33,7 +38,8 @@ Dependent qualifier rules (only when enabled):
 Source-shape rule:
 {{source_shape_rule}}
 
-The only declaration-position annotations you may add are: {{enabled_contract_names}}.
+Outside the `package-info.java` defaulting annotations allowed below, the only
+declaration-position annotations you may add are: {{enabled_contract_names}}.
 Each contract argument must be a literal constant or a class literal; never put a
 method call, object creation, cast, or other executable expression inside an
 annotation argument.
