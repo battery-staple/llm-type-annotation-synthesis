@@ -215,7 +215,7 @@ class SynthesisStage(
                 "builtin_checker_name" to builtinChecker.displayName,
                 "polymorphic_rules" to policyVars.getValue("polymorphic_rules"),
             ) + policyVars,
-        ) + polymorphicRulesSection(policy) + guardTemplateRulesSection(policy)
+        ) + polymorphicRulesSection(policy) + guardTemplateRulesSection(policy) + boundaryRulesSection(policy)
 
         val fullTranscript = state.fullTranscript
         val compilationEvents = state.compilationEvents

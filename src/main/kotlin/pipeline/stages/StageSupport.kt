@@ -128,6 +128,16 @@ internal fun guardTemplateRulesSection(policy: EffectiveFreedomPolicy): String =
             policy.promptVariables().getValue("guard_template_rules") + "\n"
     }
 
+/**
+ * Level 3 external-boundary-stub rules, appended after rendering. Empty whenever
+ * the feature is disabled, so lower-level (or explicitly downgraded) prompts stay
+ * byte-identical to their pre-Feature form. The rules tell the agent that stubs are
+ * harness-owned and that it must not create or edit `.astub` files.
+ */
+internal fun boundaryRulesSection(policy: EffectiveFreedomPolicy): String =
+    if (!policy.enabled("external_boundary_astubs")) "" else
+        "\n\n## External boundary stubs\n\n" + policy.promptVariables().getValue("boundary_rules") + "\n"
+
 object TelemetryIds {
     fun id(): String = UUID.randomUUID().toString()
 }
