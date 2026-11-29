@@ -1,0 +1,46 @@
+diff --git a/test/cms/auth/PrincipalAdminCheckTest.java b/test/cms/auth/PrincipalAdminCheckTest.java
+new file mode 100644
+index 000000000..4681c139d
+--- /dev/null
++++ b/test/cms/auth/PrincipalAdminCheckTest.java
+@@ -0,0 +1,40 @@
++package cms.auth;
++
++import cms.model.User;
++import cms.util.TestDatabaseExtension;
++import cms.util.TestTxnRunner;
++import cms.util.TestUserFactory;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.extension.ExtendWith;
++
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++/**
++ * A CMSX administrator who is viewing the site as a student must keep the
++ * administrator privileges that belong to the authenticated account.
++ */
++@ExtendWith(TestDatabaseExtension.class)
++public class PrincipalAdminCheckTest {
++
++    @Test
++    public void adminChecksUseAuthenticatedUserWhileViewingAsStudent() {
++        TestTxnRunner runner = new TestTxnRunner();
++        TestUserFactory factory = TestUserFactory.create(runner);
++
++        User admin = runner.run(em -> factory.builder()
++                .withNetid("adm123")
++                .withFirstName("Ada")
++                .withLastName("Admin")
++                .withIsAdmin(true)
++                .build(em));
++        User student = factory.createTestUser("stu123", "Sam", "Student");
++
++        Principal principal = new Principal("192.0.0.1", admin.getNetID());
++        principal.setAuthorized(student);
++
++        runner.runVoid(em -> {
++            assertTrue(principal.isCMSXAdmin(em));
++            assertTrue(principal.isSubAdmin(em));
++        });
++    }
++}

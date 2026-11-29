@@ -214,6 +214,20 @@ internal object TriageVerifier {
                     c1BuildStatus = "ok", c1TestStatus = "failed_as_expected"
                 )
             }
+            // A manifest-supplied test patch may add a regression test that the
+            // upstream commit does not contain. The derived patch is already in
+            // C, but an explicit one must be materialized here as well, or the
+            // fixed-commit run would never find the test.
+            if (req.testPatchFile != null) {
+                val fixedPatchFailure = applyTestPatchToFixedCommit(cSandbox, patchText, patchBytes)
+                if (fixedPatchFailure != null) {
+                    return discardFromVerification(
+                        ctx, req, patchBytes, supportPatch, DiscardReason.INVALID_TEST_PATCH,
+                        "Test patch does not apply to C: ${fixedPatchFailure.take(2000)}",
+                        c1BuildStatus = "ok", c1TestStatus = "failed_as_expected", cTestStatus = "patch_apply_failed"
+                    )
+                }
+            }
             val cResult = metrics.tests("C regression test", cSandbox, testFilter = req.regressionTest)
             recordTriageTestTelemetry(ctx, req, cResult, suiteKind = "regression_test", xmlPath = null)
             if (cResult.timedOut) return StageResult.TransientFailure(
@@ -423,6 +437,33 @@ internal object TriageVerifier {
         val result = Git.applyPatch(dir, file)
         file.delete()
         return if (result.exitCode == 0) null else result.output
+    }
+
+    /**
+     * Materializes an explicit test patch in the fixed-commit sandbox. The
+     * derived test patch is already part of C, but a manifest-supplied patch
+     * may add a regression test that the upstream commit never had. A patch
+     * that is already present is a no-op, so an explicit patch may also
+     * restate a test change the commit itself contains.
+     */
+    private fun applyTestPatchToFixedCommit(dir: File, text: String, bytes: ByteArray): String? {
+        if (text.isBlank() || !TestPatchSupport.hasChanges(text)) return null
+        val file = dir.resolve("triage_fixed_test.patch").also { it.writeBytes(bytes) }
+        return try {
+            val forward = Git.checkPatch(dir, file)
+            if (forward.exitCode == 0) {
+                val applied = Git.applyPatch(dir, file)
+                if (applied.exitCode == 0) null else applied.output
+            } else {
+                val reverse = Git.run(
+                    dir, "apply", "--reverse", "--check", "--whitespace=nowarn",
+                    file.absolutePath, timeoutSeconds = 120
+                )
+                if (reverse.exitCode == 0) null else forward.output
+            }
+        } finally {
+            file.delete()
+        }
     }
 
     /** Short, human-readable reason for a linkage/initialization discard. */

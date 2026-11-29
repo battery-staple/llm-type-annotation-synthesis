@@ -14,10 +14,13 @@
 # (Dockerization plan, section 7.4) at the entry's parent commit: "pass" or the
 # expected reason code. Like `expected_fit`, it is recorded before preflight
 # first runs and never shown to an agent. `expected_preflight_basis` says how
-# blind the prediction is; see repos.yaml for the values. For every entry here
-# it is "phase0_probes": Phase 0's scripted probes already ran checks P3-P5 at
+# blind the prediction is; see repos.yaml for the values. The original entries
+# use "phase0_probes": Phase 0's scripted probes already ran checks P3-P5 at
 # these parent commits (one per repository), so only P1, P2, P6 and the suite
-# check are genuine predictions.
+# check are genuine predictions. The two `cmsx-authorized-user-admin-check` and
+# `cmsx-cli-token-authenticated-user` entries were added later and use "blind":
+# they reuse the passing CMSX probes, but their parents, suite checks, and P8
+# regression screens were not pre-run.
 benchmarks:
   - id: "synthetic-id-swap"
     expected_preflight: "pass"
@@ -47,6 +50,49 @@ benchmarks:
     regression_test_class: "cms.controller.persistence.AssignmentControllerImplTest"
     regression_test_method: "getSubmissionStatus_assignmentGraded_pastDue_hasExtension_accept"
     description: "Submissions with a valid extension must be ACCEPTed even after the due date when the assignment is graded; previously any graded assignment REJECTed outright."
+    default_branch: "master"
+    source_compatibility: "21"
+    target_compatibility: "21"
+    production_roots: ["src"]
+    test_roots: ["test", "regression/src"]
+    build:
+      tool: "gradle"
+      wrapper_executable: "./gradlew"
+      subproject: ""
+      compile_task: "compileJava"
+      test_task: "test"
+      checker_task: "checkerPass"
+  - id: "cmsx-authorized-user-admin-check"
+    expected_preflight: "pass"
+    expected_preflight_basis: "blind"
+    repo_url: "eval-repos/cmsx"
+    commit_hash: "41c074e64c2051b6e915f91d83df60eb98bb2943"
+    parent_hash: "3ac20f9c13b7e138a33d4dd0dfbb98830ee2cf0f"
+    regression_test_class: "cms.auth.PrincipalAdminCheckTest"
+    regression_test_method: "adminChecksUseAuthenticatedUserWhileViewingAsStudent"
+    test_patch: "benchmarks/cmsx-authorized-user-admin-check.diff"
+    description: "Principal.isCMSXAdmin and isSubAdmin read the authorized (View As) user instead of the authenticated account, so an administrator masquerading as a student was denied CMSX-wide admin rights."
+    default_branch: "master"
+    source_compatibility: "21"
+    target_compatibility: "21"
+    production_roots: ["src"]
+    test_roots: ["test", "regression/src"]
+    build:
+      tool: "gradle"
+      wrapper_executable: "./gradlew"
+      subproject: ""
+      compile_task: "compileJava"
+      test_task: "test"
+      checker_task: "checkerPass"
+  - id: "cmsx-cli-token-authenticated-user"
+    expected_preflight: "pass"
+    expected_preflight_basis: "blind"
+    repo_url: "eval-repos/cmsx"
+    commit_hash: "3098c5d3d977c8bc7ec1fb28e8ad24d313e35a7d"
+    parent_hash: "909f9dc36c0523fd15c956a11977c9cba5f2eae6"
+    regression_test_class: "cms.www.action.actions.api.GenerateTokenForCLITest"
+    regression_test_method: "executeWithAuthenticatedUser_redirectsToLocalhostWithCorrectToken"
+    description: "GenerateTokenForCLI minted the CLI Bearer token for the authorized (View As) user instead of the authenticated account, so an administrator masquerading as a student could obtain a CLI token for the student."
     default_branch: "master"
     source_compatibility: "21"
     target_compatibility: "21"

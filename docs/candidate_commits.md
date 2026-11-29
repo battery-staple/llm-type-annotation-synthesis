@@ -122,6 +122,10 @@ Two more constraints matter:
 
 `synthetic-id-swap`, `cmsx-assignment-extension` and `jsqlparser-index-kind` predate this review and are unlabelled.
 
+Added by hand after the review: `cmsx-authorized-user-admin-check` (`41c074e6`, parent `3ac20f9c`, 2025-04-15, "Fix Principal"). The commit changed `Principal.isCMSXAdmin`/`isSubAdmin` from `authorizedUser(em)` to `authenticatedUser(em)` and shipped no test, so the benchmark supplies a new `cms.auth.PrincipalAdminCheckTest` through `test_patch`. No `expected_fit` label is recorded: this is a behavioural security regression, and whether a synthesized lattice can express the authenticated-vs-authorized distinction depends on the synthesis run. The regression test is behavioural (admin viewing as a student keeps CMSX admin rights), not checker-driven.
+
+Also added by hand: `cmsx-cli-token-authenticated-user` (`3098c5d3`, parent `909f9dc3`, 2026-05-11, "Address privilege escalation issue."). This is the same authenticated-vs-authorized confusion in the CLI bootstrap path: `GenerateTokenForCLI` minted a Bearer token for `authorizedUser(em)` instead of `authenticatedUser(em)`, letting an administrator who was viewing as a student obtain a CLI token for that student. The commit updates `GenerateTokenForCLITest` itself, so the manifest derives the test patch from the commit and needs no hand-written `test_patch`.
+
 Rejected promotion: caffeine `5993fc2e` (equals-receiver reversal). Flagging `cachedValue.equals(value)` needs a receiver qualifier on the JDK's `Object.equals`, which requires `.astub` overlays (not in MVP).
 
 ## Disabled for now: caffeine (2026-11-23)

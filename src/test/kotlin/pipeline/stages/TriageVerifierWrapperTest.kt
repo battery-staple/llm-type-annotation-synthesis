@@ -84,6 +84,54 @@ class TriageVerifierWrapperTest {
         return parent to Git.revParse(dir, "HEAD")
     }
 
+    /** Parent and fix commits with no test change, optionally adding one at the fix commit. */
+    private fun initRepoWithoutTest(
+        dir: File,
+        wrapperName: String,
+        testAtFix: String? = null
+    ): Pair<String, String> {
+        fun git(vararg args: String) {
+            val res = Git.run(dir, *args)
+            require(res.exitCode == 0) { "git ${args.joinToString(" ")} failed: ${res.output}" }
+        }
+        dir.mkdirs()
+        git("init", "-q")
+        git("config", "user.email", "test@example.com")
+        git("config", "user.name", "Test User")
+        File(dir, wrapperName).writeText("#!/usr/bin/env bash\nexit 0\n")
+        File(dir, "src/main/java/com/example").mkdirs()
+        File(dir, "src/main/java/com/example/App.java").writeText(
+            "package com.example;\nclass App { int f() { return 1; } }\n"
+        )
+        git("add", ".")
+        git("commit", "-q", "--no-gpg-sign", "-m", "initial")
+        val parent = Git.revParse(dir, "HEAD")
+
+        File(dir, "src/main/java/com/example/App.java").writeText(
+            "package com.example;\nclass App { int f() { return 2; } }\n"
+        )
+        testAtFix?.let { path ->
+            File(dir, path).apply { parentFile.mkdirs() }
+                .writeText("package com.example;\nclass AddedTest { void testFix() {} }\n")
+        }
+        git("add", ".")
+        git("commit", "-q", "--no-gpg-sign", "-m", "fix")
+        return parent to Git.revParse(dir, "HEAD")
+    }
+
+    /** A new-file diff for a test the benchmark supplies through `test_patch`. */
+    private fun newTestPatch(path: String, content: String): String {
+        val lines = content.trimEnd('\n').lines()
+        return buildString {
+            appendLine("diff --git a/$path b/$path")
+            appendLine("new file mode 100644")
+            appendLine("--- /dev/null")
+            appendLine("+++ b/$path")
+            appendLine("@@ -0,0 +1,${lines.size} @@")
+            lines.forEach { appendLine("+$it") }
+        }
+    }
+
     private fun makeContext(
         tmpRoot: File,
         repoDir: File,
@@ -105,11 +153,18 @@ class TriageVerifierWrapperTest {
         database = RecordingDatabase()
     )
 
-    private fun request(repoDir: File, parent: String, commit: String): TriageVerifier.VerificationRequest =
+    private fun request(
+        repoDir: File,
+        parent: String,
+        commit: String,
+        testPatchFile: File? = null,
+        regressionTest: TestCoordinate = TestCoordinate(Fqcn("com.example.AppTest"), "testFix")
+    ): TriageVerifier.VerificationRequest =
         TriageVerifier.VerificationRequest(
             benchmarkId = BenchmarkId.of("demo", CommitHash(commit)),
             worktree = IngestionWorktree(CommitHash(commit), CommitHash(parent), repoDir.resolve("wt"), repoDir),
-            regressionTest = TestCoordinate(Fqcn("com.example.AppTest"), "testFix"),
+            regressionTest = regressionTest,
+            testPatchFile = testPatchFile,
             // Supplied so fullCommitDiff never touches git during the cleanup test.
             commitDiff = "diff --git a/src/test/java/com/example/AppTest.java b/src/test/java/com/example/AppTest.java\n",
             cacheKey = CasKey.fromHex("a".repeat(64)),
@@ -140,6 +195,62 @@ class TriageVerifierWrapperTest {
                 outcomes = listOf(
                     TestOutcome(
                         Fqcn("com.example.AppTest"),
+                        "testFix",
+                        if (isC1) TestStatus.FAILED else TestStatus.PASSED,
+                        5L
+                    )
+                ),
+                xmlPaths = emptyList(),
+                compileFailed = false,
+                testsFound = 1,
+                output = ""
+            )
+        }
+
+        override suspend fun runChecker(
+            worktreeDir: File,
+            checkerHome: File,
+            customQualsJar: File,
+            processor: String,
+            quals: List<Fqcn>,
+            checkerCategory: CheckerCategory,
+            guardrailsMode: GuardrailsMode
+        ): CheckerResult = error("unused")
+    }
+
+    /** C-1 fails and C passes only when the supplied test file is present. */
+    private fun explicitPatchRunner(testPath: String, onTests: (File) -> Unit): BuildRunner = object : BuildRunner {
+        override suspend fun compile(
+            worktreeDir: File,
+            checker: CheckerConfig?,
+            extraClasspath: List<File>
+        ): BuildResult = BuildResult(true, 0, "ok")
+
+        override suspend fun runTests(
+            worktreeDir: File,
+            testFilter: TestCoordinate?,
+            checker: CheckerConfig?,
+            extraClasspath: List<File>
+        ): TestRunResult {
+            onTests(worktreeDir)
+            val isC1 = worktreeDir.name == "c1"
+            if (worktreeDir.name == "c" && !File(worktreeDir, testPath).isFile) {
+                return TestRunResult(
+                    success = false,
+                    exitCode = 1,
+                    outcomes = emptyList(),
+                    xmlPaths = emptyList(),
+                    compileFailed = false,
+                    testsFound = 0,
+                    output = "test not materialized"
+                )
+            }
+            return TestRunResult(
+                success = !isC1,
+                exitCode = if (isC1) 1 else 0,
+                outcomes = listOf(
+                    TestOutcome(
+                        Fqcn("com.example.AddedTest"),
                         "testFix",
                         if (isC1) TestStatus.FAILED else TestStatus.PASSED,
                         5L
@@ -200,6 +311,62 @@ class TriageVerifierWrapperTest {
             assertTrue(result is StageResult.Success, "verify should succeed: $result")
             assertEquals(false, observed["c1"], "default wrapper must not match custom-gradlew on C-1")
             assertEquals(false, observed["c"], "default wrapper must not match custom-gradlew on C")
+        } finally {
+            tmp.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `explicit test patch is materialized in the fixed-commit sandbox`() = runBlocking {
+        val tmp = Files.createTempDirectory("triage-explicit-patch-").toFile()
+        try {
+            val repo = tmp.resolve("repo")
+            val (parent, commit) = initRepoWithoutTest(repo, "gradlew")
+            val testPath = "src/test/java/com/example/AddedTest.java"
+            val patch = tmp.resolve("added-test.patch").apply {
+                writeText(newTestPatch(testPath, "package com.example;\nclass AddedTest { void testFix() {} }\n"))
+            }
+            val observed = mutableMapOf<String, Boolean>()
+            val runner = explicitPatchRunner(testPath) { dir -> observed[dir.name] = File(dir, testPath).isFile }
+            val result = TriageVerifier.verify(
+                makeContext(tmp, repo, "./gradlew"),
+                runner,
+                request(
+                    repo, parent, commit,
+                    testPatchFile = patch,
+                    regressionTest = TestCoordinate(Fqcn("com.example.AddedTest"), "testFix")
+                )
+            )
+
+            assertTrue(result is StageResult.Success, "explicit test patch should verify: $result")
+            assertEquals(true, observed["c1"], "C-1 must receive the benchmark test patch")
+            assertEquals(true, observed["c"], "C must receive the benchmark test patch")
+        } finally {
+            tmp.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `explicit test patch already present at C is a no-op`() = runBlocking {
+        val tmp = Files.createTempDirectory("triage-explicit-patch-applied-").toFile()
+        try {
+            val repo = tmp.resolve("repo")
+            val testPath = "src/test/java/com/example/AddedTest.java"
+            val (parent, commit) = initRepoWithoutTest(repo, "gradlew", testAtFix = testPath)
+            val patch = tmp.resolve("added-test.patch").apply {
+                writeText(newTestPatch(testPath, "package com.example;\nclass AddedTest { void testFix() {} }\n"))
+            }
+            val result = TriageVerifier.verify(
+                makeContext(tmp, repo, "./gradlew"),
+                explicitPatchRunner(testPath) {},
+                request(
+                    repo, parent, commit,
+                    testPatchFile = patch,
+                    regressionTest = TestCoordinate(Fqcn("com.example.AddedTest"), "testFix")
+                )
+            )
+
+            assertTrue(result is StageResult.Success, "already-applied patch should verify: $result")
         } finally {
             tmp.deleteRecursively()
         }

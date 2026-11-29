@@ -78,12 +78,17 @@ Any contributor or autonomous agent working in this repository should adhere to 
 - **`analysis/inspect_cache.py`**: Read-only inventory of cached stage bundles, seeds, artifacts, and run associations.
 - **`eval-repos/`**: Directory housing target evaluation repositories:
   - `eval-repos/synthetic-id-swap/`: A minimal synthetic Java project with a known ID-conflation bug for rapid local debugging.
-  - `eval-repos/cmsx/`: Cornell CMSX codebase (submodule). Curated benchmark
-    `cmsx-assignment-extension` pins the extension-acceptance fix
-    (`be6f19da`, parent `7ee122ff`) with regression test
-    `cms.controller.persistence.AssignmentControllerImplTest#getSubmissionStatus_assignmentGraded_pastDue_hasExtension_accept`.
-    CMSX uses a flat layout, so the entry declares `production_roots: ["src"]`
-    and `test_roots: ["test", "regression/src"]` (see "CMSX benchmark" below).
+  - `eval-repos/cmsx/`: Cornell CMSX codebase (submodule). Curated benchmarks
+    include `cmsx-assignment-extension`, which pins the extension-acceptance
+    fix (`be6f19da`, parent `7ee122ff`) with regression test
+    `cms.controller.persistence.AssignmentControllerImplTest#getSubmissionStatus_assignmentGraded_pastDue_hasExtension_accept`,
+    `cmsx-authorized-user-admin-check`, which pins `41c074e6` (parent
+    `3ac20f9c`) and supplies its missing regression test through `test_patch`,
+    and `cmsx-cli-token-authenticated-user`, which pins `3098c5d3` (parent
+    `909f9dc3`) and keeps the commit's own `GenerateTokenForCLITest` update.
+    CMSX uses a flat layout, so all CMSX entries declare
+    `production_roots: ["src"]` and `test_roots: ["test", "regression/src"]`
+    (see "CMSX benchmark" below).
 
 ---
 
@@ -411,6 +416,17 @@ Run it (from the repository root, after `./gradlew installDist`):
   regression test **fails on C-1** (`expected ACCEPT but was REJECT`) and
   **passes on C**. A full end-to-end LLM run has not been attempted (no LLM
   run is claimed).
+- `cmsx-authorized-user-admin-check` turns `41c074e6` ("Fix Principal") into a
+  curated benchmark. The upstream commit changed `Principal.isCMSXAdmin` and
+  `isSubAdmin` to read the authenticated account instead of the authorized
+  (View As) user but shipped no test, so the entry supplies
+  `PrincipalAdminCheckTest` through a `test_patch`. Triage verified that the
+  test fails on parent `3ac20f9c` and passes on `41c074e6`.
+- `cmsx-cli-token-authenticated-user` adds the related CLI bug: `3098c5d3`
+  ("Address privilege escalation issue.") changed `GenerateTokenForCLI` from
+  the authorized (View As) user to the authenticated account. The commit
+  already updates `GenerateTokenForCLITest`, so triage derives the test patch
+  from the commit.
 - Crawler mode has a parallel per-commit scheduler, a hard downstream gate,
   finite child-process timeouts, and lifecycle-aware cleanup. `--depth` must
   be raised explicitly for large crawls; `--limit` gates downstream work, not
