@@ -66,8 +66,7 @@ signature edit and will be rejected even if the checker qual jar contains it.
 
 ## What you may change
 
-- ONLY type-use qualifier annotations on declarations/types (fields, parameters,
-  return types, type arguments, local types governed by the same lattice).
+- {{allowed_annotation_positions}}
 - ONLY declaration-position contract annotations and parameterized dependent
   qualifiers named above as enabled by the freedom policy, with literal
   constant arguments only.
@@ -80,8 +79,7 @@ signature edit and will be rejected even if the checker qual jar contains it.
 
 ## What you must never do
 
-- Never change executable statements, expressions, method bodies, signatures,
-  declarations, initializers, or control flow.
+- {{immutable_code_rule}}
 - Never add `@SuppressWarnings`, `@AssumeAssertion`, casts to silence the
   checker, or utility bypasses.
 - Never modify build scripts, `.astub` files, or files outside {{production_globs}}

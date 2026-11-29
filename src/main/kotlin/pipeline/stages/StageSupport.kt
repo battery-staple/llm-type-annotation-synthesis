@@ -138,6 +138,60 @@ internal fun boundaryRulesSection(policy: EffectiveFreedomPolicy): String =
     if (!policy.enabled("external_boundary_astubs")) "" else
         "\n\n## External boundary stubs\n\n" + policy.promptVariables().getValue("boundary_rules") + "\n"
 
+/**
+ * Mutation rules rendered into the two `application.md` bullets that used to be
+ * absolute. With neither polymorphic qualifiers nor certified guards enabled the
+ * exact legacy strings are returned, so L0-L2 prompts stay byte-identical.
+ * Exceptions are gated on `policy.enabled(...)` rather than on the ceiling name:
+ * an explicit feature override can enable (or disable) them at any level.
+ * Note that the application AST gate still forbids executable edits, including
+ * helper calls in application code; guard helpers live in `custom_quals_src/`.
+ */
+internal fun applicationMutationRules(policy: EffectiveFreedomPolicy): Map<String, String> {
+    val legacyAllowed =
+        "- ONLY type-use qualifier annotations on declarations/types (fields, parameters,\n" +
+            "  return types, type arguments, local types governed by the same lattice)."
+    val legacyImmutable =
+        "- Never change executable statements, expressions, method bodies, signatures,\n" +
+            "  declarations, initializers, or control flow."
+
+    val poly = policy.enabled("polymorphic_qualifiers")
+    val guards = policy.enabled("certified_guard_templates")
+    if (!poly && !guards) {
+        return mapOf(
+            "allowed_annotation_positions" to legacyAllowed,
+            "immutable_code_rule" to legacyImmutable,
+        )
+    }
+
+    val allowed = if (poly) {
+        legacyAllowed + " Polymorphic qualifier annotations are also permitted in method " +
+            "signatures, bodies, and generic type arguments as described in the " +
+            "Polymorphic qualifiers section."
+    } else {
+        legacyAllowed
+    }
+
+    val immutable = buildString {
+        if (poly) {
+            append("- Never change executable statements, expressions, method bodies,\n")
+            append("  initializers, or control flow; signatures may change only for\n")
+            append("  policy-authorized annotation placements, including polymorphic qualifiers.\n")
+            append("  Declarations may change only through those annotations and their imports.")
+        } else {
+            append(legacyImmutable)
+        }
+        if (guards) {
+            append(" CertifiedGuards helper sources belong under custom_quals_src/ only; ")
+            append("do not add helper declarations or calls to application code.")
+        }
+    }
+    return mapOf(
+        "allowed_annotation_positions" to allowed,
+        "immutable_code_rule" to immutable,
+    )
+}
+
 object TelemetryIds {
     fun id(): String = UUID.randomUUID().toString()
 }

@@ -29,7 +29,7 @@ class ApplicationPromptTest {
             "enabled_contract_names" to simpleAnnotationNames(enabledContracts).ifEmpty { "none" },
             "enabled_dependent_qualifier_names" to simpleAnnotationNames(enabledDependent).ifEmpty { "none" },
             "forbidden_annotation_names" to simpleAnnotationNames(forbiddenAnnotationNames(policy)).ifEmpty { "none" },
-        )
+        ) + applicationMutationRules(policy)
     }
 
     private fun render(
@@ -284,5 +284,110 @@ class ApplicationPromptTest {
             val vars = EffectiveFreedomPolicy(level, emptyMap()).promptVariables()
             assertEquals(values, keys.map(vars::getValue), "policy lists at $level")
         }
+    }
+
+    private val legacyAllowed =
+        "- ONLY type-use qualifier annotations on declarations/types (fields, parameters,\n" +
+            "  return types, type arguments, local types governed by the same lattice)."
+    private val legacyImmutable =
+        "- Never change executable statements, expressions, method bodies, signatures,\n" +
+            "  declarations, initializers, or control flow."
+
+    @Test
+    fun `catalog-default L0-L2 mutation rules stay byte-identical`() {
+        listOf(FreedomLevel.LEVEL_0, FreedomLevel.LEVEL_1, FreedomLevel.LEVEL_2).forEach { level ->
+            val policy = EffectiveFreedomPolicy(level, emptyMap())
+            assertEquals(
+                mapOf(
+                    "allowed_annotation_positions" to legacyAllowed,
+                    "immutable_code_rule" to legacyImmutable,
+                ),
+                applicationMutationRules(policy),
+                "mutation rules at $level",
+            )
+            val prompt = render(false, policy)
+            assertTrue(prompt.contains(legacyAllowed), "legacy allowed bullet at $level")
+            assertTrue(prompt.contains(legacyImmutable), "legacy immutable bullet at $level")
+            assertFalse(prompt.contains("{{"), "every placeholder must be replaced at $level")
+        }
+    }
+
+    @Test
+    fun `poly override renders the qualified rules instead of the absolute signature ban`() {
+        assertFalse(
+            render(false, EffectiveFreedomPolicy(FreedomLevel.LEVEL_2, emptyMap()))
+                .contains("Polymorphic qualifier annotations are also permitted"),
+        )
+
+        val l3 = EffectiveFreedomPolicy(FreedomLevel.LEVEL_3, emptyMap())
+        val enabled = render(false, l3)
+        assertTrue(enabled.contains("Polymorphic qualifier annotations are also permitted"), enabled)
+        assertTrue(
+            enabled.contains("policy-authorized annotation placements, including polymorphic qualifiers"),
+            enabled,
+        )
+        assertFalse(
+            enabled.contains("Never change executable statements, expressions, method bodies, signatures,"),
+            "signatures must not be listed as absolutely immutable when poly is enabled: $enabled",
+        )
+
+        // Enabling the capability by override works at any ceiling.
+        val overridden = EffectiveFreedomPolicy(
+            FreedomLevel.LEVEL_0,
+            mapOf("polymorphic_qualifiers" to FeatureCatalog.parseLevel("polymorphic_qualifiers", "level0")),
+        )
+        assertTrue(
+            render(false, overridden).contains("Polymorphic qualifier annotations are also permitted"),
+        )
+
+        // Disabling the capability by override at L3 restores the legacy bullets.
+        val downgraded = EffectiveFreedomPolicy(
+            FreedomLevel.LEVEL_3,
+            mapOf("polymorphic_qualifiers" to FeatureLevel.DISABLED),
+        )
+        val restored = render(false, downgraded)
+        assertTrue(restored.contains(legacyAllowed))
+        assertTrue(restored.contains(legacyImmutable))
+        assertFalse(restored.contains("Polymorphic qualifier annotations are also permitted"))
+    }
+
+    @Test
+    fun `guard override renders the helper-source clause without permitting helper calls`() {
+        val l4 = EffectiveFreedomPolicy(FreedomLevel.LEVEL_4, emptyMap())
+        val enabled = render(false, l4)
+        assertTrue(
+            enabled.contains("do not add helper declarations or calls to application code"),
+            enabled,
+        )
+        assertTrue(
+            enabled.contains("CertifiedGuards helper sources belong under custom_quals_src/ only"),
+            enabled,
+        )
+
+        val overridden = EffectiveFreedomPolicy(
+            FreedomLevel.LEVEL_2,
+            mapOf("certified_guard_templates" to FeatureCatalog.parseLevel("certified_guard_templates", "level2")),
+        )
+        assertTrue(
+            render(false, overridden).contains("do not add helper declarations or calls to application code"),
+        )
+
+        val downgraded = EffectiveFreedomPolicy(
+            FreedomLevel.LEVEL_4,
+            mapOf("certified_guard_templates" to FeatureLevel.DISABLED),
+        )
+        assertFalse(
+            render(false, downgraded).contains("do not add helper declarations or calls to application code"),
+        )
+    }
+
+    @Test
+    fun `policy-driven mutation rules introduce no unresolved placeholders`() {
+        FreedomLevel.entries.forEach { level ->
+            val prompt = render(false, EffectiveFreedomPolicy(level, emptyMap()))
+            assertFalse(prompt.contains("{{"), "unresolved placeholder at $level")
+        }
+        assertTrue(PromptTemplates.load("application.md").contains("{{allowed_annotation_positions}}"))
+        assertTrue(PromptTemplates.load("application.md").contains("{{immutable_code_rule}}"))
     }
 }

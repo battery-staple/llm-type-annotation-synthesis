@@ -54,7 +54,7 @@ class BoundaryRulesSectionTest {
                 "enabled_dependent_qualifier_names" to simpleAnnotationNames(enabledDependent).ifEmpty { "none" },
                 "forbidden_annotation_names" to simpleAnnotationNames(forbiddenAnnotationNames(policy)).ifEmpty { "none" },
                 "polymorphic_rules" to freedom.getValue("polymorphic_rules"),
-            ),
+            ) + applicationMutationRules(policy),
         ) + polymorphicRulesSection(policy) + guardTemplateRulesSection(policy) + boundaryRulesSection(policy)
     }
 

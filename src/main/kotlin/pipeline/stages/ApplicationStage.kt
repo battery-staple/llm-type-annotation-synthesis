@@ -583,7 +583,7 @@ internal fun applicationPrompt(template: String, lattice: SynthesizedLattice, ct
             "enabled_dependent_qualifier_names" to simpleAnnotationNames(enabledDependent).ifEmpty { "none" },
             "forbidden_annotation_names" to simpleAnnotationNames(forbiddenAnnotationNames(policy)).ifEmpty { "none" },
             "polymorphic_rules" to freedomVars.getValue("polymorphic_rules"),
-        ),
+        ) + applicationMutationRules(policy),
     ) + polymorphicRulesSection(policy) + guardTemplateRulesSection(policy) + boundaryRulesSection(policy)
 }
 
