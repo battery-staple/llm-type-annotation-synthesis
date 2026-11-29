@@ -4,6 +4,12 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import pipeline.stages.FreedomLevel
 
+/** Prompt-only guidance derived from a dependent feature's validator processor. */
+private fun dependentProcessorHint(processor: String): String =
+    " The element values are enforced only by $processor, which is a supported `builtin_checker`; " +
+        "under any other processor (including SubtypingChecker) these annotations are inert. " +
+        "If the configured built-in is a poor fit, choose `builtin_checker` with $processor in synthesis_decision.json."
+
 @Serializable
 enum class FeatureLevel(val wireName: String, val rank: Int) {
     @SerialName("level0") LEVEL_0("level0", 0),
@@ -114,7 +120,11 @@ object FeatureCatalog {
             defaultLevel = FeatureLevel.LEVEL_1,
             label = "@RequiresQualifier contracts",
             group = CONTRACT_GROUP,
-            ruleText = "- Methods may declare @RequiresQualifier preconditions on their parameters.",
+            ruleText = "- @RequiresQualifier preconditions are declarative: do not emit application source or " +
+                "attach contracts to qualifier declarations during synthesis. In `placement_guide.md`, record " +
+                "the target with a generic description (no repository symbols) together with the target method " +
+                "or constructor signature and the exact parameter position the precondition applies to. " +
+                "The application stage applies the recorded contract to that declaration.",
             validatorRuleId = "contract.requires_qualifier",
             nameHints = listOf("org.checkerframework.framework.qual.RequiresQualifier")
         ),
@@ -124,7 +134,11 @@ object FeatureCatalog {
             defaultLevel = FeatureLevel.LEVEL_1,
             label = "@EnsuresQualifier contracts",
             group = CONTRACT_GROUP,
-            ruleText = "- Methods may declare @EnsuresQualifier postconditions on their return value.",
+            ruleText = "- @EnsuresQualifier postconditions are declarative: do not emit application source or " +
+                "attach contracts to qualifier declarations during synthesis. In `placement_guide.md`, record " +
+                "the target with a generic description (no repository symbols) together with the target method " +
+                "or constructor signature and that the contract applies to the return value. " +
+                "The application stage applies the recorded contract to that declaration.",
             validatorRuleId = "contract.ensures_qualifier",
             nameHints = listOf("org.checkerframework.framework.qual.EnsuresQualifier")
         ),
@@ -134,7 +148,12 @@ object FeatureCatalog {
             defaultLevel = FeatureLevel.LEVEL_1,
             label = "@EnsuresQualifierIf contracts",
             group = CONTRACT_GROUP,
-            ruleText = "- Methods may declare @EnsuresQualifierIf conditional postconditions.",
+            ruleText = "- @EnsuresQualifierIf conditional postconditions are declarative: do not emit application " +
+                "source or attach contracts to qualifier declarations during synthesis. In `placement_guide.md`, " +
+                "record the target with a generic description (no repository symbols) together with the target " +
+                "method or constructor signature, the return-value position, and the boolean condition and result " +
+                "that determine the conditional outcome. The application stage applies the recorded contract to " +
+                "that declaration.",
             validatorRuleId = "contract.ensures_qualifier_if",
             nameHints = listOf("org.checkerframework.framework.qual.EnsuresQualifierIf")
         ),
@@ -144,7 +163,11 @@ object FeatureCatalog {
             defaultLevel = FeatureLevel.LEVEL_2,
             label = "Value and range qualifiers",
             group = DEPENDENT_GROUP,
-            ruleText = "- Value-dependent qualifiers use @IntRange and @MinLen only.",
+            ruleText = "- Value-dependent qualifiers use @IntRange and @MinLen only. Declare them as TYPE_USE " +
+                "annotations under `custom_quals_src`. Their element values are literal bounds: record each " +
+                "bound in `placement_guide.md` as a literal value (no repository symbols), with no method calls, " +
+                "field access, casts, or other executable expressions." +
+                dependentProcessorHint("org.checkerframework.common.value.ValueChecker"),
             validatorRuleId = "dependent.value_range",
             nameHints = listOf(
                 "org.checkerframework.common.value.qual.IntRange",
@@ -158,7 +181,11 @@ object FeatureCatalog {
             defaultLevel = FeatureLevel.LEVEL_2,
             label = "Regex qualifiers",
             group = DEPENDENT_GROUP,
-            ruleText = "- Regex-dependent qualifiers use @Regex only.",
+            ruleText = "- Regex-dependent qualifiers use @Regex only. Declare them as TYPE_USE annotations " +
+                "under `custom_quals_src`. Record each regular-expression pattern in `placement_guide.md` as a " +
+                "literal string (no repository symbols), with no method calls, field access, casts, or other " +
+                "executable expressions." +
+                dependentProcessorHint("org.checkerframework.checker.regex.RegexChecker"),
             validatorRuleId = "dependent.regex",
             nameHints = listOf("org.checkerframework.checker.regex.qual.Regex"),
             requiredProcessor = "org.checkerframework.checker.regex.RegexChecker"
@@ -169,7 +196,11 @@ object FeatureCatalog {
             defaultLevel = FeatureLevel.LEVEL_2,
             label = "Map key qualifiers",
             group = DEPENDENT_GROUP,
-            ruleText = "- Map keys may use @KeyFor to tie a value to a particular map.",
+            ruleText = "- Map keys may use @KeyFor to tie a value to a particular map. Declare it as a TYPE_USE " +
+                "annotation under `custom_quals_src`. Record each map name in `placement_guide.md` as a literal " +
+                "identifier (no repository symbols), with no method calls, field access, casts, or other " +
+                "executable expressions." +
+                dependentProcessorHint("org.checkerframework.checker.nullness.NullnessChecker"),
             validatorRuleId = "dependent.key_for",
             nameHints = listOf("org.checkerframework.checker.nullness.qual.KeyFor"),
             requiredProcessor = "org.checkerframework.checker.nullness.NullnessChecker"

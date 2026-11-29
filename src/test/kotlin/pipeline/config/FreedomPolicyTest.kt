@@ -1,5 +1,6 @@
 package pipeline.config
 
+import pipeline.stages.BuiltinCheckerCatalog
 import pipeline.stages.FreedomLevel
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -386,5 +387,68 @@ class FreedomPolicyTest {
         assertTrue(vars.getValue("restrictions_lifted").contains("annotation_only_sources"))
         assertTrue(vars.getValue("source_shape_rule").contains("contain only annotation declarations"))
         assertFalse(vars.getValue("source_shape_rule").contains("Helper classes"))
+    }
+
+    @Test
+    fun `contract rules are declarative placement instructions`() {
+        val ids = listOf("requires_qualifier", "ensures_qualifier", "ensures_qualifier_if")
+        ids.forEach { id ->
+            val rule = FeatureCatalog.require(id).ruleText
+            assertTrue(rule.contains("declarative"), "$id: $rule")
+            assertTrue(rule.contains("placement_guide.md"), "$id: $rule")
+            assertTrue(rule.contains("no repository symbols"), "$id: $rule")
+            assertTrue(rule.contains("do not emit application source"), "$id: $rule")
+            assertTrue(rule.contains("application stage applies"), "$id: $rule")
+            assertTrue(rule.contains("signature"), "$id: $rule")
+        }
+        assertTrue(FeatureCatalog.require("requires_qualifier").ruleText.contains("parameter position"))
+        assertTrue(FeatureCatalog.require("ensures_qualifier").ruleText.contains("return value"))
+        val conditional = FeatureCatalog.require("ensures_qualifier_if").ruleText
+        assertTrue(conditional.contains("return-value position"), conditional)
+        assertTrue(conditional.contains("conditional outcome"), conditional)
+        assertTrue(conditional.contains("boolean condition"), conditional)
+    }
+
+    @Test
+    fun `dependent rules declare type-use annotations with literal-only element values`() {
+        val ids = listOf("value_range_qualifiers", "regex_qualifiers", "key_for_qualifiers")
+        ids.forEach { id ->
+            val rule = FeatureCatalog.require(id).ruleText
+            assertTrue(rule.contains("TYPE_USE"), "$id: $rule")
+            assertTrue(rule.contains("custom_quals_src"), "$id: $rule")
+            assertTrue(rule.contains("placement_guide.md"), "$id: $rule")
+            assertTrue(rule.contains("no method calls, field access, casts"), "$id: $rule")
+            assertTrue(rule.contains("executable expressions"), "$id: $rule")
+            assertTrue(rule.contains("literal"), "$id: $rule")
+        }
+        assertTrue(FeatureCatalog.require("value_range_qualifiers").ruleText.contains("literal bounds"))
+        assertTrue(FeatureCatalog.require("regex_qualifiers").ruleText.contains("literal string"))
+        assertTrue(FeatureCatalog.require("key_for_qualifiers").ruleText.contains("literal identifier"))
+    }
+
+    @Test
+    fun `processor hints are generated from requiredProcessor metadata`() {
+        val expectedProcessors = mapOf(
+            "value_range_qualifiers" to BuiltinCheckerCatalog.value.processor,
+            "regex_qualifiers" to BuiltinCheckerCatalog.regex.processor,
+            "key_for_qualifiers" to BuiltinCheckerCatalog.nullness.processor,
+        )
+        FeatureCatalog.inGroup(FeatureCatalog.DEPENDENT_GROUP).forEach { spec ->
+            val processor = checkNotNull(spec.requiredProcessor) { "${spec.id} has no requiredProcessor" }
+            assertTrue(processor in BuiltinCheckerCatalog.all, "$processor is not a supported built-in checker")
+            val rule = spec.ruleText
+            assertTrue(rule.contains("The element values are enforced only by $processor"), rule)
+            assertTrue(rule.contains("choose `builtin_checker` with $processor in synthesis_decision.json"), rule)
+            assertTrue(rule.contains("including SubtypingChecker) these annotations are inert"), rule)
+        }
+        expectedProcessors.forEach { (id, processor) ->
+            assertEquals(processor, FeatureCatalog.require(id).requiredProcessor)
+            assertTrue(FeatureCatalog.require(id).ruleText.contains("only by $processor"), id)
+        }
+        val rendered = EffectiveFreedomPolicy(FreedomLevel.LEVEL_2, emptyMap())
+            .promptVariables().getValue("dependent_qualifier_rules")
+        expectedProcessors.values.forEach { processor ->
+            assertTrue(rendered.contains("only by $processor"), processor)
+        }
     }
 }

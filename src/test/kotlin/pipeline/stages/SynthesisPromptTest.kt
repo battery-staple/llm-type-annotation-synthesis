@@ -237,6 +237,58 @@ class SynthesisPromptTest {
         assertFalse("custom_qualifier_hierarchy" in warning, warning)
     }
 
+    @Test
+    fun `actionable rule text renders only at its level without stale text or placeholders`() {
+        val base = ProjectConfig()
+        fun config(level: FreedomLevel) = base.copy(synthesis = base.synthesis.copy(freedomLevel = level))
+
+        val level0 = render(config(FreedomLevel.LEVEL_0))
+        val level1 = render(config(FreedomLevel.LEVEL_1))
+        val level2 = render(config(FreedomLevel.LEVEL_2))
+
+        // Rules that are switched off stay empty rather than leaking into earlier levels.
+        val level0Vars = EffectiveFreedomPolicy(FreedomLevel.LEVEL_0, emptyMap()).promptVariables()
+        assertEquals("", level0Vars.getValue("contract_rules"))
+        assertEquals("", level0Vars.getValue("dependent_qualifier_rules"))
+        assertEquals(
+            "",
+            EffectiveFreedomPolicy(FreedomLevel.LEVEL_1, emptyMap()).promptVariables()
+                .getValue("dependent_qualifier_rules"),
+        )
+
+        listOf(level0, level1, level2).forEach { prompt ->
+            assertFalse("{{" in prompt || "}}" in prompt, prompt)
+            assertFalse("Methods may declare" in prompt, prompt)
+            assertFalse("attach contracts to qualifier declarations during synthesis. Do not" in prompt, prompt)
+            assertFalse("these annotations are enforced under SubtypingChecker" in prompt, prompt)
+        }
+
+        assertFalse("@RequiresQualifier preconditions are declarative" in level0, level0)
+        assertTrue(level1.contains("@RequiresQualifier preconditions are declarative"), level1)
+        assertTrue(level1.contains("In `placement_guide.md`"), level1)
+        assertTrue(level1.contains("do not emit application source"), level1)
+        assertTrue(level1.contains("The application stage applies"), level1)
+        assertFalse("Declare them as TYPE_USE" in level1, level1)
+
+        assertTrue(level2.contains("Declare them as TYPE_USE"), level2)
+        assertTrue(level2.contains("no method calls, field access, casts"), level2)
+        assertTrue(level2.contains("placement_guide.md` as a literal"), level2)
+
+        // Processor guidance is prompt guidance only, rendered with the dependent rules.
+        assertFalse("enforced only by" in level0, level0)
+        assertFalse("enforced only by" in level1, level1)
+        assertTrue(level2.contains("The element values are enforced only by"), level2)
+        listOf(
+            "org.checkerframework.common.value.ValueChecker",
+            "org.checkerframework.checker.regex.RegexChecker",
+            "org.checkerframework.checker.nullness.NullnessChecker",
+        ).forEach { processor ->
+            assertTrue(level2.contains("enforced only by $processor"), processor)
+            assertTrue(level2.contains("choose `builtin_checker` with $processor in synthesis_decision.json"), processor)
+        }
+        assertTrue(level2.contains("under any other processor (including SubtypingChecker) these annotations are inert"))
+    }
+
     private fun writeDefaultOnChildSources(dir: File) {
         dir.resolve("Root.java").writeText(
             """
