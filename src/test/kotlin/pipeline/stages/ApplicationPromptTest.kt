@@ -369,14 +369,21 @@ class ApplicationPromptTest {
     }
 
     @Test
-    fun `guard override renders the helper-source clause without permitting helper calls`() {
+    fun `guard override permits exactly one literal-only call and forbids helpers`() {
         val l4 = EffectiveFreedomPolicy(FreedomLevel.LEVEL_4, emptyMap())
         val enabled = render(false, l4)
-        assertTrue(
+        assertTrue(enabled.contains("CertifiedGuards.<method>(literal, ...)"), enabled)
+        assertTrue(enabled.contains("standalone statement"), enabled)
+        assertTrue(enabled.contains("method body that already"), enabled)
+        assertTrue(enabled.contains("`matches`, `inRange`, or `isMember`"), enabled)
+        assertTrue(enabled.contains("variables, casts, nested calls, field"), enabled)
+        assertTrue(enabled.contains("Do not declare helper"), enabled)
+        assertTrue(enabled.contains("At most one such call"), enabled)
+        assertFalse(
             enabled.contains("do not add helper declarations or calls to application code"),
-            enabled,
+            "the old absolute helper ban must be gone: $enabled",
         )
-        assertTrue(
+        assertFalse(
             enabled.contains("CertifiedGuards helper sources belong under custom_quals_src/ only"),
             enabled,
         )
@@ -385,17 +392,21 @@ class ApplicationPromptTest {
             FreedomLevel.LEVEL_2,
             mapOf("certified_guard_templates" to FeatureCatalog.parseLevel("certified_guard_templates", "level2")),
         )
-        assertTrue(
-            render(false, overridden).contains("do not add helper declarations or calls to application code"),
-        )
+        assertTrue(render(false, overridden).contains("CertifiedGuards.<method>(literal, ...)"))
 
         val downgraded = EffectiveFreedomPolicy(
             FreedomLevel.LEVEL_4,
             mapOf("certified_guard_templates" to FeatureLevel.DISABLED),
         )
-        assertFalse(
-            render(false, downgraded).contains("do not add helper declarations or calls to application code"),
-        )
+        val downgradedPrompt = render(false, downgraded)
+        assertTrue(downgradedPrompt.contains("Do not reference `CertifiedGuards`"), downgradedPrompt)
+        assertFalse(downgradedPrompt.contains("CertifiedGuards.<method>"), downgradedPrompt)
+    }
+
+    @Test
+    fun `poly-only override still forbids CertifiedGuards references`() {
+        val prompt = render(false, EffectiveFreedomPolicy(FreedomLevel.LEVEL_3, emptyMap()))
+        assertTrue(prompt.contains("Do not reference `CertifiedGuards`"), prompt)
     }
 
     @Test

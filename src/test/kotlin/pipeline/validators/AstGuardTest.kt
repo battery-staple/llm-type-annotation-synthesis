@@ -7,6 +7,7 @@ import kotlin.test.assertTrue
 import pipeline.cas.ChangedPath
 import pipeline.config.EffectiveFreedomPolicy
 import pipeline.config.FeatureCatalog
+import pipeline.config.FeatureLevel
 import pipeline.stages.CheckerCategory
 import pipeline.stages.Fqcn
 import pipeline.stages.FreedomLevel
@@ -532,5 +533,146 @@ class AstGuardTest {
             result.violations.any { it.message.contains("symbolic expression") },
             "expected a contract-expression violation, got: ${result.violations}"
         )
+    }
+
+    // --- Level 4: the one policy-gated certified guard call ---
+
+    private val guardBaseline = """
+        package com.example;
+
+        public class Foo {
+            static final int LIMIT = 5;
+
+            public String greet(String name) {
+                return "hello " + name;
+            }
+        }
+    """.trimIndent()
+
+    private fun withGuardStatements(vararg statements: String): String = """
+        package com.example;
+
+        import demo.guards.CertifiedGuards;
+
+        public class Foo {
+            static final int LIMIT = 5;
+
+            public String greet(String name) {
+                ${statements.joinToString("\n            ")}
+                return "hello " + name;
+            }
+        }
+    """.trimIndent()
+
+    private fun guardPolicy(enabled: Boolean) = if (enabled) {
+        policy(FreedomLevel.LEVEL_4)
+    } else {
+        EffectiveFreedomPolicy(
+            FreedomLevel.LEVEL_4,
+            mapOf("certified_guard_templates" to FeatureLevel.DISABLED),
+        )
+    }
+
+    private fun validateGuard(
+        dir: File,
+        enabled: Boolean = true,
+    ) = AstGuard.validate(
+        dir, listOf(ChangedPath("M", fooPath)), lattice(), policy = guardPolicy(enabled)
+    )
+
+    private fun guardRepo(vararg statements: String): File {
+        val dir = repoWith(mapOf(fooPath to guardBaseline))
+        modify(dir, fooPath, withGuardStatements(*statements))
+        return dir
+    }
+
+    @Test
+    fun `one literal-only certified guard call is accepted when the feature is enabled`() {
+        listOf(
+            "CertifiedGuards.matches(\"[a-z]+\", \"abc\");",
+            "CertifiedGuards.inRange(5, 0, 10);",
+            "CertifiedGuards.isMember(\"ALPHA\", \"ALPHA\", \"BETA\");",
+        ).forEach { call ->
+            val dir = guardRepo(call)
+            val result = validateGuard(dir)
+            assertTrue(result.valid, "expected '$call' to be accepted, got: ${result.violations}")
+        }
+    }
+
+    @Test
+    fun `a certified guard call is rejected when the feature is disabled`() {
+        val dir = guardRepo("CertifiedGuards.matches(\"[a-z]+\", \"abc\");")
+        val result = validateGuard(dir, enabled = false)
+        assertTrue(!result.valid, "a guard call must be rejected when the feature is disabled")
+        assertTrue(
+            result.violations.any { it.category == GuardrailViolationCategory.EXECUTABLE_EDIT },
+            "expected EXECUTABLE_EDIT, got: ${result.violations}"
+        )
+    }
+
+    @Test
+    fun `two certified guard calls are rejected`() {
+        val dir = guardRepo(
+            "CertifiedGuards.matches(\"[a-z]+\", \"abc\");",
+            "CertifiedGuards.inRange(5, 0, 10);",
+        )
+        val result = validateGuard(dir)
+        assertTrue(!result.valid, "two guard calls must be rejected")
+        assertTrue(
+            result.violations.any { it.message.contains("At most one CertifiedGuards call") },
+            "expected the single-call violation, got: ${result.violations}"
+        )
+    }
+
+    @Test
+    fun `wrong method name is rejected`() {
+        val dir = guardRepo("CertifiedGuards.leak(\"secret\");")
+        val result = validateGuard(dir)
+        assertTrue(!result.valid, "an unregistered method name must be rejected")
+        assertTrue(
+            result.violations.any { it.message.contains("registered method name") },
+            "expected a method-name violation, got: ${result.violations}"
+        )
+    }
+
+    @Test
+    fun `non-literal guard arguments are rejected`() {
+        val cases = listOf(
+            "CertifiedGuards.matches(\"[a-z]+\", name);" to "variable",
+            "CertifiedGuards.matches(\"[a-z]+\", String.valueOf(name));" to "nested call",
+            "CertifiedGuards.matches(\"[a-z]+\", (String) name);" to "cast",
+            "CertifiedGuards.inRange(Foo.LIMIT, 0, 10);" to "field access",
+            "CertifiedGuards.inRange(1 + 2, 0, 10);" to "expression",
+        )
+        cases.forEach { (call, label) ->
+            val dir = guardRepo(call)
+            val result = validateGuard(dir)
+            assertTrue(!result.valid, "$label argument must be rejected: $call")
+            assertTrue(
+                result.violations.any { it.message.contains("literal arguments") },
+                "expected a literal-argument violation for $label, got: ${result.violations}"
+            )
+        }
+    }
+
+    @Test
+    fun `guard call outside an existing method body is rejected`() {
+        val dir = repoWith(mapOf(fooPath to guardBaseline))
+        modify(dir, fooPath, """
+            package com.example;
+
+            import demo.guards.CertifiedGuards;
+
+            public class Foo {
+                static final int LIMIT = 5;
+                static final boolean OK = CertifiedGuards.matches("[a-z]+", "abc");
+
+                public String greet(String name) {
+                    return "hello " + name;
+                }
+            }
+        """.trimIndent())
+        val result = validateGuard(dir)
+        assertTrue(!result.valid, "a guard call in a field initializer must be rejected")
     }
 }

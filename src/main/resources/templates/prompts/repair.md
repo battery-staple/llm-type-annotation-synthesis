@@ -45,6 +45,9 @@ bodies**.
   static/instance initializers.
 {{cast_rule}}
 - NEVER add `@SuppressWarnings`, `@AssumeAssertion`, or any suppression.
+- Any `CertifiedGuards` call present in the tree is part of the frozen baseline:
+  never add, remove, rename, or change its literal arguments. If certified guards
+  are not enabled for this run, do not reference `CertifiedGuards` at all.
 - NEVER modify tests, build scripts, `package-info.java`, or `.astub` files.
 - NEVER add, delete, or rename files.
 

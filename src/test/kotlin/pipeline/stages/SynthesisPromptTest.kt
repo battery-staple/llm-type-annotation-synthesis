@@ -289,6 +289,41 @@ class SynthesisPromptTest {
         assertTrue(level2.contains("under any other processor (including SubtypingChecker) these annotations are inert"))
     }
 
+    @Test
+    fun `guard section is empty through L3 and lists only ids and signatures at L4`() {
+        listOf(FreedomLevel.LEVEL_0, FreedomLevel.LEVEL_1, FreedomLevel.LEVEL_2, FreedomLevel.LEVEL_3)
+            .forEach { level ->
+                assertEquals("", guardTemplateRulesSection(EffectiveFreedomPolicy(level, emptyMap())))
+            }
+
+        val section = guardTemplateRulesSection(EffectiveFreedomPolicy(FreedomLevel.LEVEL_4, emptyMap()))
+        assertTrue(section.contains("## Certified guard templates"), section)
+        assertTrue(section.contains("guard-decision.json"), section)
+        assertTrue(section.contains("templateId"), section)
+        assertTrue(section.contains("literalArguments"), section)
+
+        pipeline.config.GuardTemplateCatalog.templates.forEach { spec ->
+            assertTrue(section.contains("`${spec.id}`"), "missing template id ${spec.id}: $section")
+            assertTrue(section.contains("`${spec.signature}`"), "missing signature ${spec.id}: $section")
+        }
+        assertTrue(section.contains("`regex_matches`"), section)
+        assertTrue(section.contains("`range_contains`"), section)
+        assertTrue(section.contains("`enum_membership`"), section)
+
+        // Both annotations are the tooling's job; the agent must not author them.
+        assertTrue(section.contains("@Pure"), section)
+        assertTrue(section.contains("@SideEffectFree"), section)
+        assertTrue(section.contains("Both `@Pure` and `@SideEffectFree`"), section)
+        assertTrue(section.contains("Do not write, edit, or include"), section)
+        assertFalse(section.contains("`@Pure` or `@SideEffectFree`"), "the old 'either annotation' wording leaked: $section")
+
+        // Template bodies must never reach the agent.
+        pipeline.config.GuardTemplateCatalog.templates.forEach { spec ->
+            assertFalse(section.contains(spec.body), "template body leaked for ${spec.id}: $section")
+        }
+        assertFalse("{{" in section, section)
+    }
+
     private fun writeDefaultOnChildSources(dir: File) {
         dir.resolve("Root.java").writeText(
             """

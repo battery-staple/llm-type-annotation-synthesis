@@ -431,4 +431,84 @@ class DiffAwareAstGuardTest {
             "expected TEST_TAMPERING, got: ${result.violations}"
         )
     }
+
+    // --- Certified guard calls are frozen in the annotated baseline ---
+
+    private fun guardBaseline(call: String) = """
+        package com.example;
+
+        import demo.guards.CertifiedGuards;
+
+        public class Foo {
+            public String greet(String name) {
+                $call
+                return "hello " + name;
+            }
+        }
+    """.trimIndent()
+
+    private fun guardRepo(call: String): File = GitRepos.tempDir("diffaware-guard").also { dir ->
+        GitRepos.init(dir, mapOf(fooPath to guardBaseline(call)))
+    }
+
+    private fun validateGuard(dir: File) = DiffAwareAstGuard.validate(
+        dir, mainChange(dir), "HEAD", LocalAnnotationPolicy.FROZEN
+    )
+
+    @Test
+    fun `unchanged certified guard call allows other body edits`() {
+        val call = "CertifiedGuards.matches(\"[a-z]+\", \"abc\");"
+        val dir = guardRepo(call)
+        modify(dir, fooPath, guardBaseline(call).replace("return \"hello \" + name;", "return \"hi \" + name;"))
+        val result = validateGuard(dir)
+        assertTrue(result.valid, "an unchanged guard call must not block ordinary body edits: ${result.violations}")
+    }
+
+    @Test
+    fun `changing a certified guard literal is signature tampering`() {
+        val call = "CertifiedGuards.inRange(5, 0, 10);"
+        val dir = guardRepo(call)
+        modify(dir, fooPath, guardBaseline(call).replace(call, "CertifiedGuards.inRange(6, 0, 10);"))
+        val result = validateGuard(dir)
+        assertTrue(!result.valid, "changing a guard literal must be rejected")
+        assertTrue(
+            result.violations.any { it.category == GuardrailViolationCategory.SIGNATURE_TAMPERING },
+            "expected SIGNATURE_TAMPERING, got: ${result.violations}"
+        )
+    }
+
+    @Test
+    fun `changing a certified guard method name is signature tampering`() {
+        val call = "CertifiedGuards.matches(\"[a-z]+\", \"abc\");"
+        val dir = guardRepo(call)
+        modify(dir, fooPath, guardBaseline(call).replace(call, "CertifiedGuards.isMember(\"[a-z]+\", \"abc\");"))
+        val result = validateGuard(dir)
+        assertTrue(!result.valid, "changing a guard method name must be rejected")
+        assertTrue(
+            result.violations.any { it.category == GuardrailViolationCategory.SIGNATURE_TAMPERING },
+            "expected SIGNATURE_TAMPERING, got: ${result.violations}"
+        )
+    }
+
+    @Test
+    fun `removing or adding a certified guard call is signature tampering`() {
+        val call = "CertifiedGuards.isMember(\"ALPHA\", \"ALPHA\", \"BETA\");"
+        val removed = guardRepo(call)
+        modify(removed, fooPath, guardBaseline(call).replace("    $call\n", ""))
+        val removedResult = validateGuard(removed)
+        assertTrue(!removedResult.valid, "removing a frozen guard call must be rejected")
+        assertTrue(
+            removedResult.violations.any { it.category == GuardrailViolationCategory.SIGNATURE_TAMPERING },
+            "expected SIGNATURE_TAMPERING, got: ${removedResult.violations}"
+        )
+
+        val added = guardRepo(call)
+        modify(added, fooPath, guardBaseline(call).replace("    $call\n", "    $call\n    $call\n"))
+        val addedResult = validateGuard(added)
+        assertTrue(!addedResult.valid, "adding a second frozen guard call must be rejected")
+        assertTrue(
+            addedResult.violations.any { it.category == GuardrailViolationCategory.SIGNATURE_TAMPERING },
+            "expected SIGNATURE_TAMPERING, got: ${addedResult.violations}"
+        )
+    }
 }

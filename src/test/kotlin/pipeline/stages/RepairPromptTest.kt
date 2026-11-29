@@ -158,4 +158,22 @@ class RepairPromptTest {
             }
         }
     }
+
+    @Test
+    fun `certified guard calls are frozen with enabled and disabled wording`() {
+        val template = PromptTemplates.load("repair.md")
+        assertTrue("frozen baseline" in template.normalized(), template)
+        assertTrue("CertifiedGuards" in template)
+
+        for (local in LocalAnnotationPolicy.entries) {
+            for (cast in CastPolicy.entries) {
+                val prompt = render(local, cast)
+                assertTrue("part of the frozen baseline" in prompt.normalized(), prompt)
+                assertTrue("never add, remove, rename, or change its literal arguments" in prompt.normalized(), prompt)
+                // Covers both policy arms without needing a new render variable.
+                assertTrue("If certified guards are not enabled for this run" in prompt.normalized(), prompt)
+                assertFalse("{{" in prompt, "unsubstituted placeholder for $local/$cast: $prompt")
+            }
+        }
+    }
 }

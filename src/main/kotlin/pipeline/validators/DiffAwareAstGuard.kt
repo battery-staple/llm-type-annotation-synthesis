@@ -176,6 +176,7 @@ object DiffAwareAstGuard {
                 guardUtilityBypass(baseline, modified, relPath, violations)
             }
             guardDeclarationDigest(baseline, modified, relPath, violations)
+            guardCertifiedCalls(baseline, modified, relPath, violations)
             if (localAnnotationPolicy == LocalAnnotationPolicy.FROZEN) {
                 guardLocalAnnotations(baseline, modified, relPath, violations)
             }
@@ -481,6 +482,41 @@ object DiffAwareAstGuard {
         }
         return normalize(copy.toString())
     }
+
+    // --- Guard 4b: certified calls are frozen in the annotated baseline ---
+
+    /**
+     * A certified guard call added during application is part of the annotated
+     * baseline. Repair may edit other body statements, but it must not add,
+     * remove, rename, or re-literal such a call. This only ever adds violations;
+     * every other repair guard stays exactly as strict as before.
+     */
+    private fun guardCertifiedCalls(
+        baseline: CompilationUnit,
+        modified: CompilationUnit,
+        relPath: String,
+        violations: MutableList<RepairViolation>
+    ) {
+        val base = certifiedCallKeys(baseline)
+        val mod = certifiedCallKeys(modified)
+        if (base != mod) {
+            violations += RepairViolation(
+                GuardrailViolationCategory.SIGNATURE_TAMPERING, "guard_call_guard",
+                relPath, null,
+                "Certified guard call in the annotated baseline is frozen: its method name " +
+                    "and literal arguments must not be added, removed, or changed"
+            )
+        }
+    }
+
+    private fun certifiedCallKeys(cu: CompilationUnit): List<String> =
+        cu.findAll(MethodCallExpr::class.java)
+            .filter { CertifiedGuardSyntax.isGuardScope(it) }
+            .mapNotNull { call ->
+                val owner = CertifiedGuardSyntax.enclosingCallableKey(call) ?: return@mapNotNull null
+                owner + ":" + normalize(call.toString())
+            }
+            .sorted()
 
     // --- Guard 5: local-variable policy ---
 

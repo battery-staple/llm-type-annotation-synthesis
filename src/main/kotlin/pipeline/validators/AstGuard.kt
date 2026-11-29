@@ -4,25 +4,35 @@ import com.github.javaparser.ParserConfiguration
 import com.github.javaparser.StaticJavaParser
 import com.github.javaparser.ast.CompilationUnit
 import com.github.javaparser.ast.ImportDeclaration
+import com.github.javaparser.ast.Node
+import com.github.javaparser.ast.body.CallableDeclaration
 import com.github.javaparser.ast.body.CompactConstructorDeclaration
 import com.github.javaparser.ast.body.ConstructorDeclaration
+import com.github.javaparser.ast.body.InitializerDeclaration
 import com.github.javaparser.ast.body.MethodDeclaration
+import com.github.javaparser.ast.body.TypeDeclaration
 import com.github.javaparser.ast.expr.AnnotationExpr
 import com.github.javaparser.ast.expr.ArrayInitializerExpr
 import com.github.javaparser.ast.expr.ClassExpr
 import com.github.javaparser.ast.expr.EnclosedExpr
 import com.github.javaparser.ast.expr.Expression
+import com.github.javaparser.ast.expr.IntegerLiteralExpr
 import com.github.javaparser.ast.expr.LiteralExpr
+import com.github.javaparser.ast.expr.LongLiteralExpr
+import com.github.javaparser.ast.expr.MethodCallExpr
 import com.github.javaparser.ast.expr.NameExpr
 import com.github.javaparser.ast.expr.NormalAnnotationExpr
 import com.github.javaparser.ast.expr.SingleMemberAnnotationExpr
 import com.github.javaparser.ast.expr.StringLiteralExpr
 import com.github.javaparser.ast.expr.UnaryExpr
+import com.github.javaparser.ast.stmt.BlockStmt
+import com.github.javaparser.ast.stmt.ExpressionStmt
 import com.github.javaparser.ast.type.Type
 import java.io.File
 import pipeline.cas.ChangedPath
 import pipeline.config.EffectiveFreedomPolicy
 import pipeline.config.FeatureCatalog
+import pipeline.config.GuardTemplateCatalog
 import pipeline.stages.AnnotationScanner
 import pipeline.stages.BuiltinCheckerCatalog
 import pipeline.stages.CheckerCategory
@@ -45,6 +55,62 @@ data class AstAuditResult(
     val placements: List<ScannedPlacement>,
     val details: String = ""
 )
+
+/**
+ * Shape of the single executable addition admitted at level 4. The helper source
+ * itself is harness-emitted; application code may contain at most one call whose
+ * scope is `CertifiedGuards`, whose method name is registered in the catalog, and
+ * whose arguments are plain Java string/numeric literals. Shared with the repair
+ * guard so a certified call frozen in the annotated baseline cannot be rewritten.
+ */
+internal object CertifiedGuardSyntax {
+    const val HELPER_CLASS = "CertifiedGuards"
+    const val HELPER_PACKAGE = "demo.guards"
+    val allowedImport: String = "$HELPER_PACKAGE.$HELPER_CLASS"
+
+    /** Method names come from catalog signatures, never from a hard-coded list. */
+    val methodNames: Set<String> = GuardTemplateCatalog.templates.map { spec ->
+        spec.signature.substringBefore('(').trim().substringAfterLast(' ')
+    }.toSet()
+
+    fun isGuardScope(call: MethodCallExpr): Boolean {
+        val scope = call.scope.orElse(null) ?: return false
+        val written = scope.toString().replace(Regex("\\s+"), "")
+        return written == HELPER_CLASS || written == allowedImport
+    }
+
+    private fun isLiteralArgument(expr: Expression): Boolean = when (expr) {
+        is StringLiteralExpr, is IntegerLiteralExpr, is LongLiteralExpr -> true
+        else -> false
+    }
+
+    fun literalArguments(call: MethodCallExpr): List<String>? {
+        val args = call.arguments
+        if (args.isEmpty() || args.any { !isLiteralArgument(it) }) return null
+        return args.map { it.toString() }
+    }
+
+    fun isAllowedCall(call: MethodCallExpr): Boolean =
+        isGuardScope(call) && call.nameAsString in methodNames && literalArguments(call) != null
+
+    fun key(callable: CallableDeclaration<*>): String {
+        val params = callable.parameters.joinToString(",") {
+            it.type.asString().replace(Regex("\\s+"), "")
+        }
+        return callable.nameAsString + "(" + params + ")"
+    }
+
+    /** Key of the enclosing executable, or null for initializers/top-level expressions. */
+    fun enclosingCallableKey(node: Node): String? {
+        var current: Node? = node.parentNode.orElse(null)
+        while (current != null) {
+            if (current is CallableDeclaration<*>) return key(current)
+            if (current is InitializerDeclaration) return null
+            current = current.parentNode.orElse(null)
+        }
+        return null
+    }
+}
 
 /**
  * Application-stage AST gate: only type annotations, policy-enabled declaration
@@ -108,6 +174,8 @@ object AstGuard {
             .filter { it.nameHints.isNotEmpty() && effectivePolicy.enabled(it.id) }
             .flatMap { it.nameHints }
             .toSet()
+        val guardsEnabled = effectivePolicy.enabled("certified_guard_templates")
+        val guardCalls = mutableListOf<Pair<String, MethodCallExpr>>()
 
         // Allowlisting is strictly by resolved fully-qualified name. Simple names
         // are used only for telemetry, never for deciding whether an annotation
@@ -195,12 +263,15 @@ object AstGuard {
                 continue
             }
 
-            checkAddedImports(original, modified, qualifierPackages, relPath, violations)
+            checkAddedImports(original, modified, qualifierPackages, relPath, violations, guardsEnabled)
             checkAddedAnnotations(original, modified, allowedNames, relPath, violations)
             checkContractPositions(modified, allowedNames, relPath, violations)
+            if (guardsEnabled) {
+                checkCertifiedGuardEdits(original, modified, relPath, violations, guardCalls)
+            }
 
-            val strippedOriginal = stripForComparison(original, allowedNames)
-            val strippedModified = stripForComparison(modified, allowedNames)
+            val strippedOriginal = stripForComparison(original, allowedNames, guardsEnabled)
+            val strippedModified = stripForComparison(modified, allowedNames, guardsEnabled)
             if (normalize(strippedOriginal.toString()) != normalize(strippedModified.toString())) {
                 violations += AstViolation(
                     GuardrailViolationCategory.EXECUTABLE_EDIT, relPath, null,
@@ -208,6 +279,14 @@ object AstGuard {
                         "annotations and imports: $relPath"
                 )
             }
+        }
+
+        if (guardCalls.size > 1) {
+            violations += AstViolation(
+                GuardrailViolationCategory.EXECUTABLE_EDIT, guardCalls.first().first, null,
+                "At most one CertifiedGuards call is allowed in an application change " +
+                    "(found ${guardCalls.size})"
+            )
         }
 
         val placements = runCatching {
@@ -287,14 +366,16 @@ object AstGuard {
         modified: CompilationUnit,
         qualifierPackages: Set<String>,
         relPath: String,
-        violations: MutableList<AstViolation>
+        violations: MutableList<AstViolation>,
+        guardsEnabled: Boolean = false,
     ) {
         val originalImports = original.imports.map { importKey(it) }.toSet()
         modified.imports.forEach { import ->
             if (importKey(import) in originalImports) return@forEach
             val name = import.name.asString()
             val allowed = name.startsWith("org.checkerframework.") ||
-                qualifierPackages.any { pkg -> name == pkg || name.startsWith("$pkg.") }
+                qualifierPackages.any { pkg -> name == pkg || name.startsWith("$pkg.") } ||
+                (guardsEnabled && name == CertifiedGuardSyntax.allowedImport)
             if (!allowed) {
                 val line = import.range.map { it.begin.line }.orElse(null)
                 violations += AstViolation(
@@ -464,15 +545,81 @@ object AstGuard {
         else -> true
     }
 
+    /**
+     * Validates the one admissible executable addition. Anything that is not a
+     * registered, literal-only call used as a standalone statement in a method
+     * that already exists in the baseline is rejected explicitly; the structural
+     * comparison below remains the final backstop.
+     */
+    private fun checkCertifiedGuardEdits(
+        original: CompilationUnit,
+        modified: CompilationUnit,
+        relPath: String,
+        violations: MutableList<AstViolation>,
+        guardCalls: MutableList<Pair<String, MethodCallExpr>>,
+    ) {
+        val originalCallables = original.findAll(CallableDeclaration::class.java)
+            .map { CertifiedGuardSyntax.key(it) }.toSet()
+
+        modified.findAll(TypeDeclaration::class.java).forEach { type ->
+            if (type.nameAsString == CertifiedGuardSyntax.HELPER_CLASS) {
+                violations += AstViolation(
+                    GuardrailViolationCategory.EXECUTABLE_EDIT, relPath,
+                    type.range.map { it.begin.line }.orElse(null),
+                    "Helper declaration '${CertifiedGuardSyntax.HELPER_CLASS}' is not permitted " +
+                        "in application code; certified guard helpers are supplied by the tooling"
+                )
+            }
+        }
+
+        modified.findAll(MethodCallExpr::class.java).forEach { call ->
+            if (!CertifiedGuardSyntax.isGuardScope(call)) return@forEach
+            val line = call.range.map { it.begin.line }.orElse(null)
+            if (!CertifiedGuardSyntax.isAllowedCall(call)) {
+                violations += AstViolation(
+                    GuardrailViolationCategory.EXECUTABLE_EDIT, relPath, line,
+                    "Certified guard call must be CertifiedGuards.<method>(literal, ...) with a " +
+                        "registered method name and only Java string/numeric literal arguments; " +
+                        "found: ${normalize(call.toString())}"
+                )
+                return@forEach
+            }
+            val statement = call.parentNode.orElse(null)
+            val block = (statement as? ExpressionStmt)?.parentNode?.orElse(null)
+            val owner = CertifiedGuardSyntax.enclosingCallableKey(call)
+            if (statement !is ExpressionStmt || block !is BlockStmt ||
+                owner == null || owner !in originalCallables
+            ) {
+                violations += AstViolation(
+                    GuardrailViolationCategory.EXECUTABLE_EDIT, relPath, line,
+                    "A certified guard call must be a standalone statement in an existing " +
+                        "method body; found: ${normalize(call.toString())}"
+                )
+                return@forEach
+            }
+            guardCalls += relPath to call
+        }
+    }
+
     private fun stripForComparison(
         cu: CompilationUnit,
         allowedNames: Set<String>,
+        stripGuards: Boolean = false,
     ): CompilationUnit {
         val copy = cu.clone()
         copy.imports.clear()
         copy.findAll(AnnotationExpr::class.java)
             .filter { isStrippable(it, cu, allowedNames) }
             .forEach { it.remove() }
+        if (stripGuards) {
+            copy.findAll(MethodCallExpr::class.java)
+                .filter { CertifiedGuardSyntax.isAllowedCall(it) }
+                .toList()
+                .forEach { call ->
+                    val statement = call.parentNode.orElse(null)
+                    if (statement is ExpressionStmt) statement.remove() else call.remove()
+                }
+        }
         return copy
     }
 
