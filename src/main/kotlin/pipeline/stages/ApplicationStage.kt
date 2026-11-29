@@ -501,12 +501,15 @@ internal fun simpleAnnotationNames(names: Collection<String>): String =
  * Framework annotations whose feature is not enabled at the current policy level.
  * Enabled or required lattice hints stay off this list, so the prompt does not
  * contradict the `package-info.java` defaulting annotations it explicitly permits.
+ * Features that opt out of policy lists contribute neither hints nor allowances,
+ * keeping later-phase annotations out of the forbidden list as well.
  */
 internal fun forbiddenAnnotationNames(policy: EffectiveFreedomPolicy): Set<String> {
-    val all = FeatureCatalog.features.flatMap { it.nameHints }.toSet()
+    val listed = FeatureCatalog.listedInPrompts()
+    val all = listed.flatMap { it.nameHints }.toSet()
     // Required features stay legal even when an unusually high threshold puts
     // them above the ceiling: the lattice validator still requires them.
-    val allowed = FeatureCatalog.features
+    val allowed = listed
         .filter { policy.enabled(it.id) || it.required }
         .flatMap { it.nameHints }.toSet()
     return all - allowed

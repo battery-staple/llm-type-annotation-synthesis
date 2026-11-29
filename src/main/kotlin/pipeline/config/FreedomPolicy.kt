@@ -30,9 +30,19 @@ data class FeatureSpec(
     val validatorRuleId: String? = null,
     /** Annotation names used for matching, not for decoding config; all exist in vendored CF 3.42.0. */
     val nameHints: List<String> = emptyList(),
-    /** Sensitive annotation names reserved for diagnostic redaction only; never part of AST allowlists. */
+    /**
+     * Sensitive annotation names reserved for diagnostic redaction. This metadata is independent of
+     * [nameHints] and AST allowlists, which may legitimately overlap with it (polymorphic qualifiers
+     * are both name hints and redaction targets). It never gates [EffectiveFreedomPolicy.enabled].
+     */
     val sensitiveNames: List<String> = emptyList(),
-    val requiredProcessor: String? = null
+    val requiredProcessor: String? = null,
+    /**
+     * Whether this feature's id and hints participate in rendered policy lists and the
+     * forbidden-annotation derivation. Later-phase features opt out so adding them leaves
+     * L0-L2 prompts byte-identical; their rule groups remain available for later phases.
+     */
+    val listInPolicyPrompts: Boolean = true
 )
 
 object FeatureCatalog {
@@ -184,7 +194,8 @@ object FeatureCatalog {
             sensitiveNames = listOf(
                 "org.checkerframework.framework.qual.PolymorphicQualifier",
                 "org.checkerframework.framework.qual.QualifierForLiterals"
-            )
+            ),
+            listInPolicyPrompts = false
         ),
         FeatureSpec(
             id = "external_boundary_astubs",
@@ -196,7 +207,8 @@ object FeatureCatalog {
                 "     `-Astubs=<paths>`. Every annotation used in a stub must be imported, and stub declarations\n" +
                 "     override the annotations found in bytecode. Agents MUST NOT create or edit `.astub` files;\n" +
                 "     stubs are authored and owned exclusively by the harness.",
-            validatorRuleId = "boundary.astub"
+            validatorRuleId = "boundary.astub",
+            listInPolicyPrompts = false
         ),
         FeatureSpec(
             id = "certified_guard_templates",
@@ -212,7 +224,8 @@ object FeatureCatalog {
             sensitiveNames = listOf(
                 "org.checkerframework.dataflow.qual.Pure",
                 "org.checkerframework.dataflow.qual.SideEffectFree"
-            )
+            ),
+            listInPolicyPrompts = false
         )
     )
 
@@ -245,6 +258,9 @@ object FeatureCatalog {
     fun levelName(level: FreedomLevel): String = levelNames.getValue(level)
 
     fun inGroup(group: String): List<FeatureSpec> = features.filter { it.group == group }
+
+    /** Features whose ids and hints are safe to render into existing prompts. */
+    fun listedInPrompts(): List<FeatureSpec> = features.filter { it.listInPolicyPrompts }
 }
 
 object FreedomPolicy {
@@ -312,7 +328,7 @@ data class EffectiveFreedomPolicy(
                 }
             }
             .joinToString("\n")
-        fun names(kind: FeatureKind, active: Boolean): String = FeatureCatalog.features
+        fun names(kind: FeatureKind, active: Boolean): String = FeatureCatalog.listedInPrompts()
             .filter { it.kind == kind && enabled(it.id) == active }
             .joinToString(", ") { it.id }
         return mapOf(

@@ -1,6 +1,7 @@
 package pipeline.stages
 
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import pipeline.config.EffectiveFreedomPolicy
@@ -229,5 +230,39 @@ class ApplicationPromptTest {
             forbiddenSection.startsWith("\n."),
             "the forbidden list must not render a bare colon followed by '.'",
         )
+    }
+
+    @Test
+    fun `L0-L2 policy lists stay byte-identical after the L3-L4 catalog extension`() {
+        val expected = mapOf(
+            FreedomLevel.LEVEL_0 to listOf(
+                "marker_lattice, default_qualifier",
+                "requires_qualifier, ensures_qualifier, ensures_qualifier_if, " +
+                    "value_range_qualifiers, regex_qualifiers, key_for_qualifiers",
+                "default_qualifier_must_be_root, annotation_only_sources",
+                "",
+            ),
+            FreedomLevel.LEVEL_1 to listOf(
+                "marker_lattice, default_qualifier, requires_qualifier, ensures_qualifier, ensures_qualifier_if",
+                "value_range_qualifiers, regex_qualifiers, key_for_qualifiers",
+                "annotation_only_sources",
+                "default_qualifier_must_be_root",
+            ),
+            FreedomLevel.LEVEL_2 to listOf(
+                "marker_lattice, default_qualifier, requires_qualifier, ensures_qualifier, ensures_qualifier_if, " +
+                    "value_range_qualifiers, regex_qualifiers, key_for_qualifiers",
+                "",
+                "annotation_only_sources",
+                "default_qualifier_must_be_root",
+            ),
+        )
+        val keys = listOf(
+            "capabilities_enabled", "capabilities_disabled",
+            "restrictions_enforced", "restrictions_lifted",
+        )
+        expected.forEach { (level, values) ->
+            val vars = EffectiveFreedomPolicy(level, emptyMap()).promptVariables()
+            assertEquals(values, keys.map(vars::getValue), "policy lists at $level")
+        }
     }
 }

@@ -108,6 +108,7 @@ class FreedomPolicyTest {
         assertTrue(FeatureLevel.LEVEL_1.rank < FeatureLevel.LEVEL_2.rank)
         assertTrue(FeatureLevel.LEVEL_2.rank < FeatureLevel.LEVEL_3.rank)
         assertTrue(FeatureLevel.LEVEL_3.rank < FeatureLevel.LEVEL_4.rank)
+        assertTrue(FeatureLevel.LEVEL_4.rank < FeatureLevel.DISABLED.rank)
     }
 
     @Test
@@ -285,24 +286,41 @@ class FreedomPolicyTest {
     }
 
     @Test
-    fun `sensitiveNames never participate in enablement`() {
+    fun `sensitiveNames are redaction metadata and never drive enablement`() {
         val polymorphic = FeatureCatalog.require("polymorphic_qualifiers")
-        val guard = FeatureCatalog.require("certified_guard_templates")
+        // Legitimate overlap: polymorphic qualifiers are both name hints and redaction targets.
         assertTrue(polymorphic.sensitiveNames.containsAll(polymorphic.nameHints))
-        assertTrue(guard.sensitiveNames.contains("org.checkerframework.dataflow.qual.Pure"))
-        assertTrue(guard.sensitiveNames.contains("org.checkerframework.dataflow.qual.SideEffectFree"))
-        assertTrue(guard.nameHints.isEmpty())
-        assertTrue(
-            FeatureCatalog.features.all {
-                it.sensitiveNames.isEmpty() || it.id in setOf("polymorphic_qualifiers", "certified_guard_templates")
-            }
-        )
 
+        // The guard feature's sensitiveNames differ from its nameHints (which are
+        // empty), so any influence on enablement would be observable here.
+        val guard = FeatureCatalog.require("certified_guard_templates")
+        assertTrue(guard.nameHints.isEmpty())
+        assertEquals(
+            setOf(
+                "org.checkerframework.dataflow.qual.Pure",
+                "org.checkerframework.dataflow.qual.SideEffectFree",
+            ),
+            guard.sensitiveNames.toSet(),
+        )
+        assertTrue(guard.sensitiveNames.none { it in FeatureCatalog.validIds })
+
+        // At L4 the feature is enabled even though none of its sensitive names is
+        // an id: enablement is keyed by feature id, not by the redaction metadata.
         val level4 = EffectiveFreedomPolicy(FreedomLevel.LEVEL_4, emptyMap())
+        assertTrue(level4.enabled("certified_guard_templates"))
         guard.sensitiveNames.forEach { name -> assertFalse(level4.enabled(name)) }
-        assertFailsWith<IllegalArgumentException> {
-            EffectiveFreedomPolicy(FreedomLevel.LEVEL_4, mapOf(guard.sensitiveNames.first() to FeatureLevel.LEVEL_0))
-        }
+
+        // Flipping only the id flips both enablement and the rendered rule. The
+        // @Pure in that rule comes from ruleText, not from sensitiveNames.
+        val lifted = EffectiveFreedomPolicy(
+            FreedomLevel.LEVEL_3,
+            mapOf("certified_guard_templates" to FeatureLevel.LEVEL_0),
+        )
+        assertTrue(lifted.enabled("certified_guard_templates"))
+        assertTrue(lifted.promptVariables().getValue("guard_template_rules").contains("@Pure"))
+        val off = EffectiveFreedomPolicy(FreedomLevel.LEVEL_3, emptyMap())
+        assertFalse(off.enabled("certified_guard_templates"))
+        assertEquals("", off.promptVariables().getValue("guard_template_rules"))
     }
 
     @Test
