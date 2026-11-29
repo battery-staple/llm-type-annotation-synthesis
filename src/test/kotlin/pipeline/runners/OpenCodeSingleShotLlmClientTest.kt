@@ -5,6 +5,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
@@ -78,7 +79,7 @@ class OpenCodeSingleShotLlmClientTest {
 
         assertEquals(true, response.value.isBugfix)
         assertEquals(transcript, response.transcript)
-        assertEquals(5, runner.maxSteps)
+        assertEquals(2, runner.maxSteps)
         assertTrue(runner.cwd.name.startsWith("triage-llm-"))
         assertTrue(runner.prompt.contains("Respond with exactly one JSON object matching this schema"))
 
@@ -88,7 +89,7 @@ class OpenCodeSingleShotLlmClientTest {
         assertEquals("pipeline-triage-json", config["default_agent"]?.jsonPrimitive?.content)
         val agent = requireNotNull(config["agents"]).jsonObject["pipeline-triage-json"]
         assertNotNull(agent)
-        assertEquals("1", agent.jsonObject["steps"]?.jsonPrimitive?.content)
+        assertNull(agent.jsonObject["steps"])
         val permissions = requireNotNull(agent.jsonObject["permissions"]).jsonArray
         assertTrue(
             permissions.any {

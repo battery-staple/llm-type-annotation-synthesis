@@ -8,6 +8,8 @@ consumed by the automated crawler.
 
 - Do not call any tools. The commit message and diff below are the complete
   input; answer directly from them.
+- You have a single turn. Your very next message must be the final JSON object:
+  no intermediate prose, no multi-step plan, and no follow-up message.
 - Examine the commit message and the commit diff provided by the harness.
 - Decide whether the commit is a genuine bug fix (`bugfix`) or anything else
   (`non_bugfix`: feature, refactor, documentation, test-only, revert, merge).

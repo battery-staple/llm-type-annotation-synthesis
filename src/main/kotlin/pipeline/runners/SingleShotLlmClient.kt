@@ -31,11 +31,14 @@ class OpenCodeSingleShotLlmClient(
      * Triage is a classifier, not a coding agent: it must answer from the prompt
      * alone. The config is injected via the environment so no files are written
      * into the agent workspace and project-level opencode configs cannot
-     * re-enable tools. `steps = 1` makes the first (final) step tool-free; the
-     * deny-all permission rule is a second layer.
+     * re-enable tools. No `steps` cap is set on the agent: when OpenCode's step
+     * limit is reached it injects a "MAXIMUM STEPS REACHED" instruction into the
+     * request itself, which overrides the JSON-only output contract. The
+     * deny-all permission rule prevents tool use, and the pipeline's own
+     * two-step cap is the backstop.
      */
     private val noToolsConfig = """
-        {"default_agent":"pipeline-triage-json","agents":{"pipeline-triage-json":{"mode":"primary","steps":1,"permissions":[{"action":"*","resource":"*","effect":"deny"}]}}}
+        {"default_agent":"pipeline-triage-json","agents":{"pipeline-triage-json":{"mode":"primary","permissions":[{"action":"*","resource":"*","effect":"deny"}]}}}
     """.trimIndent()
 
     override suspend fun classifyCommit(
@@ -53,7 +56,7 @@ class OpenCodeSingleShotLlmClient(
             append("\"regressionTest\": {\"testClass\": string, \"testMethod\": string} | null}")
         }
         val started = System.currentTimeMillis()
-        val maxSteps = 5
+        val maxSteps = 2
         val result = runner.runAgent(
             prompt = fullPrompt,
             cwd = scratch,

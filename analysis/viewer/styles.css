@@ -1154,6 +1154,30 @@ code, pre {
 }
 
 /* Diff Viewer */
+.pr-diff-summary {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px 16px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  background: var(--bg-elev-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 12px;
+}
+
+.pr-diff-summary-stats {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.pr-diff-count {
+  font-weight: 600;
+}
+
 .diff-toolbar {
   display: flex;
   justify-content: space-between;

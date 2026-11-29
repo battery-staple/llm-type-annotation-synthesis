@@ -50,11 +50,11 @@ guardrails:
 model:
   # The pipeline seeds its isolated OpenCode DB with the global account and
   # credential rows, so opencode-go/* routes resolve normally.
-  default: "opencode-go/deepseek-v4.1-flash"
-  triage: "opencode-go/deepseek-v4.1-flash"
-  synthesis: "opencode-go/deepseek-v4.1-flash"
-  application: "opencode-go/deepseek-v4.1-flash"
-  repair: "opencode-go/deepseek-v4.1-flash"
+  default: "opencode-go/hy4-flash-free"
+  triage: "opencode-go/hy4-flash-free"
+  synthesis: "opencode-go/hy4-flash-free"
+  application: "opencode-go/hy4-flash-free"
+  repair: "opencode-go/hy4-flash-free"
 
 agent:
   # Experiment profile: these are overrides of the code defaults (25/20/50).
@@ -112,10 +112,10 @@ checker:
   category: "custom_qualifier_hierarchy"
 
 repair:
-  local_variable_annotations: "frozen"
+  local_variable_annotations: "allowed"
   # "frozen" (default) bans casts and coercions; "allowed" permits narrow cast
   # use in the repair stage only, with every other guard left in force.
-  cast_policy: "frozen"
+  cast_policy: "allowed"
   internet_access: false
   # Feedback turns per repair execution. The effective bound is
   # min(retry_turns, agent.max_checker_invocations).
