@@ -197,6 +197,12 @@ enum class LocalAnnotationPolicy {
 }
 
 @Serializable
+enum class CastPolicy {
+    @SerialName("frozen") FROZEN,
+    @SerialName("allowed") ALLOWED
+}
+
+@Serializable
 enum class GuardrailViolationCategory {
     @SerialName("executable_edit") EXECUTABLE_EDIT,
     @SerialName("suppression") SUPPRESSION,

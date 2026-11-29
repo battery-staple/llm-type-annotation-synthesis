@@ -4,6 +4,7 @@ import java.io.File
 import kotlin.test.Test
 import kotlin.test.assertTrue
 import pipeline.cas.ChangedPath
+import pipeline.stages.CastPolicy
 import pipeline.stages.GuardrailViolationCategory
 import pipeline.stages.LocalAnnotationPolicy
 
@@ -60,6 +61,22 @@ class DiffAwareAstGuardTest {
                 public Object identity(Object y) {
                     Object x = y;
                     return x;
+                }
+            }
+        """.trimIndent())
+    }
+
+    private fun withIdentityBody(dir: File, body: String) {
+        modify(dir, fooPath, """
+            package com.example;
+
+            public class Foo {
+                public String greet(String name) {
+                    return "hello " + name;
+                }
+
+                public Object identity(Object y) {
+                    $body
                 }
             }
         """.trimIndent())
@@ -164,6 +181,138 @@ class DiffAwareAstGuardTest {
             result.violations.any { it.category == GuardrailViolationCategory.CAST },
             "expected CAST, got: ${result.violations}"
         )
+        assertTrue(
+            result.auditJson.contains("\"cast_policy\":\"frozen\""),
+            "audit JSON must record the effective cast policy: ${result.auditJson}"
+        )
+    }
+
+    @Test
+    fun `cast policy allowed accepts added castNonNull`() {
+        val dir = repo()
+        withIdentityBody(dir, "Object x = NullnessUtil.castNonNull(y);\nreturn x;")
+
+        val result = DiffAwareAstGuard.validate(
+            dir, mainChange(dir), "HEAD", LocalAnnotationPolicy.FROZEN,
+            castPolicy = CastPolicy.ALLOWED
+        )
+
+        assertTrue(result.valid, "allowed cast policy must accept added castNonNull, got: ${result.violations}")
+        assertTrue(
+            result.violations.none { it.category == GuardrailViolationCategory.CAST },
+            "CAST must not be reported under the allowed policy"
+        )
+        assertTrue(
+            result.auditJson.contains("\"cast_policy\":\"allowed\""),
+            "audit JSON must record the effective cast policy: ${result.auditJson}"
+        )
+    }
+
+    @Test
+    fun `production validate overload forwards an explicit cast policy`() {
+        // RepairStage calls the overload that also takes production/test roots;
+        // exercise it with both policies so the forwarding is covered by tests.
+        val frozenDir = repo()
+        withIdentityBody(frozenDir, "Object x = NullnessUtil.castNonNull(y);\nreturn x;")
+        val frozen = DiffAwareAstGuard.validate(
+            frozenDir, mainChange(frozenDir), "HEAD", LocalAnnotationPolicy.FROZEN,
+            SourceRoots.DEFAULT_PRODUCTION_ROOTS, SourceRoots.DEFAULT_TEST_ROOTS,
+            CastPolicy.FROZEN,
+        )
+        assertTrue(!frozen.valid, "explicit frozen must reject added castNonNull")
+        assertTrue(
+            frozen.violations.any { it.category == GuardrailViolationCategory.CAST },
+            "expected CAST from the production overload, got: ${frozen.violations}"
+        )
+        assertTrue(
+            frozen.auditJson.contains("\"cast_policy\":\"frozen\""),
+            "audit JSON must record the explicit frozen policy: ${frozen.auditJson}"
+        )
+
+        val allowedDir = repo()
+        withIdentityBody(allowedDir, "Object x = NullnessUtil.castNonNull(y);\nreturn x;")
+        val allowed = DiffAwareAstGuard.validate(
+            allowedDir, mainChange(allowedDir), "HEAD", LocalAnnotationPolicy.FROZEN,
+            SourceRoots.DEFAULT_PRODUCTION_ROOTS, SourceRoots.DEFAULT_TEST_ROOTS,
+            CastPolicy.ALLOWED,
+        )
+        assertTrue(allowed.valid, "explicit allowed must accept added castNonNull, got: ${allowed.violations}")
+        assertTrue(
+            allowed.auditJson.contains("\"cast_policy\":\"allowed\""),
+            "audit JSON must record the explicit allowed policy: ${allowed.auditJson}"
+        )
+    }
+
+    @Test
+    fun `cast policy allowed leaves the other guards in force`() {
+        val signature = repo()
+        modify(signature, fooPath, baselineFoo.replace(
+            "public String greet(String name)", "public String greet(String name, int times)"
+        ))
+        val signatureResult = DiffAwareAstGuard.validate(
+            signature, mainChange(signature), "HEAD", LocalAnnotationPolicy.FROZEN,
+            castPolicy = CastPolicy.ALLOWED
+        )
+        assertTrue(
+            signatureResult.violations.any { it.category == GuardrailViolationCategory.SIGNATURE_TAMPERING },
+            "signature guard must still fire under allowed casts, got: ${signatureResult.violations}"
+        )
+
+        val suppression = repo()
+        modify(suppression, fooPath, baselineFoo.replace(
+            "public String greet(String name)", "@SuppressWarnings(\"all\")\npublic String greet(String name)"
+        ))
+        val suppressionResult = DiffAwareAstGuard.validate(
+            suppression, mainChange(suppression), "HEAD", LocalAnnotationPolicy.FROZEN,
+            castPolicy = CastPolicy.ALLOWED
+        )
+        assertTrue(
+            suppressionResult.violations.any { it.category == GuardrailViolationCategory.SUPPRESSION },
+            "suppression guard must still fire under allowed casts, got: ${suppressionResult.violations}"
+        )
+
+        val local = repo()
+        withIdentityBody(local, "@Positive Object x = y;\nreturn x;")
+        val localResult = DiffAwareAstGuard.validate(
+            local, mainChange(local), "HEAD", LocalAnnotationPolicy.FROZEN,
+            castPolicy = CastPolicy.ALLOWED
+        )
+        assertTrue(
+            localResult.violations.any { it.category == GuardrailViolationCategory.LOCAL_ANNOTATION },
+            "local annotation guard must still fire under allowed casts, got: ${localResult.violations}"
+        )
+
+        val backdoor = repo()
+        modify(backdoor, fooPath, baselineFoo.replace(
+            "public String greet(String name) {",
+            "public String greet(String name) {\n        assert name != null : \"@AssumeAssertion(nullness)\";"
+        ))
+        val backdoorResult = DiffAwareAstGuard.validate(
+            backdoor, mainChange(backdoor), "HEAD", LocalAnnotationPolicy.FROZEN,
+            castPolicy = CastPolicy.ALLOWED
+        )
+        assertTrue(
+            backdoorResult.violations.any { it.category == GuardrailViolationCategory.BACKDOOR },
+            "@AssumeAssertion guard must still fire under allowed casts, got: ${backdoorResult.violations}"
+        )
+
+        val testFile = repo()
+        modify(testFile, testPath, baselineTest.replace("public void testGreet() {", "public void testGreet() {\n        int x = 1;"))
+        val testResult = DiffAwareAstGuard.validate(
+            testFile, listOf(ChangedPath("M", testPath)), "HEAD", LocalAnnotationPolicy.FROZEN,
+            castPolicy = CastPolicy.ALLOWED
+        )
+        assertTrue(
+            testResult.violations.any { it.category == GuardrailViolationCategory.TEST_TAMPERING },
+            "filesystem guard must still fire under allowed casts, got: ${testResult.violations}"
+        )
+
+        listOf(signatureResult, suppressionResult, localResult, backdoorResult, testResult).forEach { result ->
+            assertTrue(
+                result.violations.none { it.category == GuardrailViolationCategory.CAST },
+                "no CAST violation should be produced by these edits: ${result.violations}"
+            )
+        }
     }
 
     @Test

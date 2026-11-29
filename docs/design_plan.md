@@ -211,7 +211,7 @@ Rather than executing the pipeline as a rigid, monolithic script, the orchestrat
 - **Formal Outputs (Artifacts & State)**:
   - `repair.patch`: Unified Git diff containing repaired method bodies relative to the annotated baseline (i.e., after `annotations.patch`), not clean $C-1$.
   - `final_checker_errors.log`: Diagnostic compiler output confirming 0 Checker Framework errors remain.
-  - `anti_cheat_audit.json`: JavaParser report verifying no suppressions, signature alterations, or backdoors.
+  - `anti_cheat_audit.json`: JavaParser report verifying no suppressions, signature alterations, or backdoors, with the effective `local_variable_annotations` and `cast_policy` values.
   - `fixer_transcript.json`: OpenCode agent interaction log.
   - `fixer_metrics.json`: Turn count, compiler invocations, repair latency, token usage.
 - **Permitted Actions & Anti-Cheat**:
@@ -219,7 +219,8 @@ Rather than executing the pipeline as a rigid, monolithic script, the orchestrat
   - Method signatures remain strictly locked against the annotated baseline, including any policy-enabled contract declarations.
   - Diagnostics shown to the fixer are canonicalized: worktree paths become `.`, and `@IntRange`/`@MinLen` bounds, `@Regex` patterns, and `@KeyFor` map names are replaced with `<bound redacted>` / `<contract redacted>`. Severity, file, line, and checker category are preserved; the raw log remains in artifacts and telemetry.
   - Test files (`src/test/**`) are immutable and read-only.
-  - Suppressions (`@SuppressWarnings`, `@AssumeAssertion`, utility casts) are blocked by JavaParser AST guardrails.
+  - Suppressions (`@SuppressWarnings`, `@AssumeAssertion`) are blocked by JavaParser AST guardrails. Under the default `repair.cast_policy: "frozen"`, the repair prompt bans annotated casts and other coercions, while the AST guard's `CAST` category rejects added `castNonNull`/`NullnessUtil` calls and method references; `"allowed"` permits narrow cast use in the repair stage only, with all other guards unchanged.
+  - The repair prompt is rendered from the configured policies: under `repair.local_variable_annotations: "frozen"` it forbids adding, removing, moving, or rewriting local-variable annotations; under `"allowed"` it describes edits permitted inside method bodies. Declarations, signatures, fields, and headers stay frozen in both settings. The local-variable clause is scoped to declarations (including local-variable declarations and their type arguments); qualifiers on cast expressions are governed only by `repair.cast_policy`, so combining `frozen` locals with `allowed` casts stays internally consistent.
 
 ### Stage: Ground-Truth Verification
 - **Execution Paradigm**: Deterministic Runner.
@@ -247,16 +248,16 @@ Rather than executing the pipeline as a rigid, monolithic script, the orchestrat
 ### Configurable Guardrail Modes
 To support empirical evaluation of whether strict guardrails are necessary versus prompt steering alone, the pipeline exposes `guardrails.mode`:
 
-1. **Mode A: `"disabled"` (Cheating Allowed / Prompt Steering Only)**:
-   Disables repair-stage AST guards and compiler restriction flags. The agent is only asked in the prompt not to cheat (no suppressions, no casting bypasses). This allows measuring how frequently LLMs naturally attempt to cheat when not constrained. The application-stage annotation-only AST gate and path audit remain enforced as structural invariants.
+1. **Mode A: `"disabled"` (accepted but inert)**:
+   The value is accepted for prompt-steering ablations, but every stage currently runs its AST/filesystem guards regardless, so no repair guard or compiler flag is actually bypassed (see `deviations.md`). The application-stage annotation-only AST gate and path audit remain enforced as structural invariants; a true prompt-only arm is future work.
 2. **Mode B: `"lenient"` (Active MVP Standard: Core Load-Bearing Defense)**:
    Enforces the essential invariants that prevent explicit evasion without breaking legacy Java builds:
    - **Signature & Header Lock**: Method, constructor, and field headers are immutable (validated via JavaParser AST equality on declarations).
    - **Suppression Bans**: Blocks added `@SuppressWarnings` and `@AssumeAssertion`.
-   - **Utility Cast Bans**: Blocks `NullnessUtil.castNonNull` and known escape hatches.
+   - **Utility Cast Bans**: Under the default `repair.cast_policy: "frozen"`, the AST guard rejects added `castNonNull`/`NullnessUtil` calls and method references (the `CAST` category), and the repair prompt bans annotated casts and other coercions. Setting `repair.cast_policy: "allowed"` skips only this cast-specific guard in the repair stage; every other guard (declaration/signature lock, suppression ban, `@AssumeAssertion` ban, filesystem lock, local-variable policy) remains active.
    - **Test & Build Immutability**: All files in `src/test/**` and `build.gradle` are read-only.
 3. **Mode C: `"strict"` (Extended Hardened Defense)**:
-   In the MVP, strict = lenient plus the four compiler restriction flags (`-AignoreRawTypeArguments=false`, `-AinvariantArrays`, `-AcheckPurityAnnotations`, `-Alint=cast:unsafe`). Extended AST reflection bans, covariant/bottom checks, and dynamic canary compilation are deferred to Future Developments, §7.13.
+   In the MVP, strict = lenient plus the four compiler restriction flags (`-AignoreRawTypeArguments=false`, `-AinvariantArrays`, `-AcheckPurityAnnotations`, `-Alint=cast:unsafe`). `-Alint=cast:unsafe` is added even when `repair.cast_policy: "allowed"`: cast permission is a repair-stage guardrail setting and does not relax the compiler lint or any application-stage check. Extended AST reflection bans, covariant/bottom checks, and dynamic canary compilation are deferred to Future Developments, §7.13.
 
 Independently of `guardrails.mode`, the application stage always performs a filesystem/path audit and permits only annotation/import edits in test files; executable test logic remains immutable and suppression annotations remain banned.
 
@@ -266,7 +267,7 @@ Independently of `guardrails.mode`, the application stage always performs a file
 | :--- | :--- | :--- | :--- | :--- |
 | **`@SuppressWarnings`** | JavaParser AST | Rejection | Rejection | `AstGuard.kt`: flags added `@SuppressWarnings` |
 | **`@AssumeAssertion`** | JavaParser AST | Rejection | Rejection | `AstGuard.kt`: flags `@AssumeAssertion` in `assert` |
-| **Utility Casts** | JavaParser AST | Rejection | Rejection | `AstGuard.kt`: bans `NullnessUtil.castNonNull` |
+| **Utility Casts** | JavaParser AST | Rejection under `repair.cast_policy: frozen`; skipped under `allowed` | Rejection under `frozen`; skipped under `allowed` (`-Alint=cast:unsafe` still added) | `DiffAwareAstGuard.kt`: flags added `castNonNull`/`NullnessUtil` calls and method references (the `CAST` category) only under the frozen policy, repair stage only; annotated casts are banned in the prompt |
 | **Signature Drift** | JavaParser AST | Rejection | Rejection | `AstGuard.kt`: locks method/field/constructor headers |
 | **Test & Build Tampering** | Filesystem / Diff | Rejection | Rejection | Repair diff audit rejects changes outside `src/main/**`; application uses a separate path audit permitting only annotation/import edits in test files |
 | **Raw Types** | Compiler + AST | Ignored (avoids legacy breakages) | `-AignoreRawTypeArguments=false` | Deferred to Future Work (§7.13) |
@@ -298,6 +299,7 @@ Independently of `guardrails.mode`, the application stage always performs a file
 | `agent.max_checker_invocations` | `int` | `20` | Maximum Checker Framework compiler invocations allowed within repair loop. |
 | `prompt.tell_non_triviality_error`| `bool` | `false` | Does informing the LLM that it must trigger an error bias it toward bad types? |
 | `repair.local_variable_annotations`| `"frozen"`, `"allowed"` (`LocalAnnotationPolicy`) | `"frozen"` | Does allowing local variable annotation modifications help or permit evasion? |
+| `repair.cast_policy` | `"frozen"`, `"allowed"` (`CastPolicy`) | `"frozen"` | Whether the repair agent may introduce casts: `frozen` keeps the cast/coercion guard and prompt ban active; `allowed` skips only that repair-stage guard and permits narrow cast use. |
 | `repair.internet_access` | `bool` | `false` | Does internet access enable information leakage vs helping with docs? |
 | `synthesis.allowed_checkers` | `"all"`, `"custom_only"`, `"builtin_only"` (`AllowedCheckers`) | `"all"` | Constrains whether synthesis may choose the custom qualifier hierarchy or exactly one built-in checker. The pipeline runs only the selected processor, never all built-ins simultaneously. |
 | `synthesis.builtin_checker` | Supported built-in processor FQCN (Nullness, Signedness, Index, Regex, FormatString, or Value) | `"org.checkerframework.checker.nullness.NullnessChecker"` | Processor used when the agent explicitly selects `builtin_checker`; unsupported catalog entries fail configuration loading. Included in the synthesis cache key. Dependent qualifiers advertised by a catalog entry (`@IntRange`, `@MinLen`, `@Regex`, `@KeyFor`) remain gated by the effective feature policy. This is a run-level setting, not a per-benchmark one: `builtin_only` is only meaningful when the configured checker matches the sample's bug family. |

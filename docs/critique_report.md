@@ -274,6 +274,7 @@ Target: `docs/design_plan.md`.
 - **Evidence:** `§5`: "`step5.local_variable_annotations` | `"frozen"`, `"allowed"` | `"frozen"`" vs `§3 Step 5 'Permitted Actions'`: "The fixer may call pure validators/coercions from `custom-quals.jar` inside method bodies."
 - **Impact:** `CustomerId.of(raw)` usually requires an annotated local or a type change; "frozen" may render the fix impossible, or conversely permit evasion.
 - **Recommendation:** Define `frozen` operationally (e.g., "may not add/remove annotations on existing locals, but may introduce new locals whose types are inferred") and give one worked example.
+- **Current status:** The live key is `repair.local_variable_annotations`, which now drives both the guard and the rendered repair prompt (`frozen` forbids local-variable annotation edits; `allowed` describes method-body edits while declarations, signatures, fields, and headers stay frozen). Cast permission is a separate `repair.cast_policy` knob (`frozen` by default; `allowed` permits repair-only casts).
 
 **D-11 — Turn budgets are implausible for real Gradle+Checker loops. (Moderate)**
 - **Evidence:** `§5`: "`agent.steps.synthesis` | `int` | `8`" and "`agent.steps.fixer` | `int` | `15`".

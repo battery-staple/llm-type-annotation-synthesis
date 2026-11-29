@@ -845,9 +845,9 @@ The evaluation layer consumes artifacts produced by the earlier stages: the veri
 **Priority:** Should-have · **Effort:** High · **Stage:** all · **Relation:** new
 
 - **Definition.** Estimate the effect of the two knobs with the clearest decision value: `guardrails.mode` (`disabled`/`lenient`/`strict`) and
-  `synthesis.allowed_checkers` (`all`/`custom_only`/`builtin_only`). Three further knobs are optional follow-ups if the run budget allows:
+  `synthesis.allowed_checkers` (`all`/`custom_only`/`builtin_only`). Four further knobs are optional follow-ups if the run budget allows:
   the effective policy (`synthesis.freedom_level` as the `level0`/`level1`/`level2` ceiling plus per-feature `synthesis.feature_levels` overrides),
-  `prompt.tell_non_triviality_error`, and `repair.local_variable_annotations` (`frozen`/`allowed`).
+  `prompt.tell_non_triviality_error`, `repair.local_variable_annotations` (`frozen`/`allowed`), and `repair.cast_policy` (`frozen`/`allowed`).
   Per-stage model keys are deliberately excluded because S2 estimates them with a dedicated paired design. Effect size per knob is the change in `eval.verdict` distribution, in E1 lift, and in `fixer.remaining_type_errors` relative to the default config, with cost from C2.
 - **Instrumentation.** The planned `evaluation_runs.config_snapshot` serializes the active config; add a `config_hash` and a `run.config_applied` event
   listing every knob value, so `GROUP BY config_hash` reconstructs arms. A one-factor-at-a-time schedule is the default; full factorial is out of scope
@@ -1804,7 +1804,8 @@ Several metrics are deliberately adjacent, and the boundary matters:
 | `custom_qualifier_hierarchy` | A run in which S3 synthesizes its own qualifiers (as opposed to selecting a built-in checker). |
 | `builtin_checker` | A run in which S3 selects a built-in Checker Framework checker such as Nullness, Index, Regex, FormatString, or Value. Dependent qualifiers stay gated by the effective feature policy. |
 | Effective freedom policy | The `synthesis.freedom_level` ceiling plus per-feature `synthesis.feature_levels` thresholds: capabilities enable when the ceiling reaches their rank, restrictions apply while the ceiling stays at or below their rank, and `disabled` is always off. Levels 0–2 are implemented; Levels 3–6 are future work. See `docs/freedom_levels.md`. |
-| `guardrails.mode` | `disabled` (prompt steering only), `lenient` (partial enforcement), or `strict` (enforcement of the implemented vector subset; a subset of vectors fully today). |
+| `guardrails.mode` | `disabled` (accepted but inert: guards still run), `lenient` (partial enforcement), or `strict` (enforcement of the implemented vector subset; a subset of vectors fully today). |
+| `repair.cast_policy` | `frozen` (default: repair casts/coercions banned by the guard and prompt) or `allowed` (narrow repair-stage casts permitted; all other guards unchanged). `strict` still adds `-Alint=cast:unsafe`. |
 | active defense matrix | The attack and evasion vectors enumerated in `design_plan.md` §4. |
 | SNR | Signal-to-noise ratio: new errors in the buggy method divided by all new errors (design `§7.3`). |
 | `full_success` | `T_reg` passes, all original unit tests pass, and the Checker reports zero errors under the existing verdict. T1 reports a parallel zero-new-errors `delta_success` without renaming the verdict. |

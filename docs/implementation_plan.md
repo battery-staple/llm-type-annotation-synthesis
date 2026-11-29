@@ -375,6 +375,12 @@ enum class LocalAnnotationPolicy {
 }
 
 @Serializable
+enum class CastPolicy {
+    @SerialName("frozen") FROZEN,
+    @SerialName("allowed") ALLOWED
+}
+
+@Serializable
 enum class GuardrailViolationCategory {
     @SerialName("executable_edit") EXECUTABLE_EDIT,
     @SerialName("suppression") SUPPRESSION,
@@ -706,7 +712,7 @@ The orchestrator executes the pipeline stages as an isolated, content-addressabl
 4. **Iterative Repair Loop & Dual-Layer Guardrails**:
    - On each turn, the fixer edits production code and invokes the selected checker (up to `agent.max_checker_invocations`).
    - **FilesystemGuard**: Uses a staged diff (`git add -N` + `git diff --cached`) and rejects any path outside `(^|/)src/main/`, any test/build/`.astub`/`package-info.java` change, any file addition/deletion/rename, and any path escaping the worktree. Rejected edits are rolled back.
-   - **DiffAwareAstGuard**: Compares the full declaration and annotation AST against the **annotated baseline** (not clean $C-1$), covering enums, records, annotation declarations, anonymous classes, class/interface headers, `throws` clauses, type parameters, field initializers, and static initializers. It rejects added/changed suppressions (tracked per member and per argument list), `@AssumeAssertion`, utility casts, `MethodReference`-based utility bypasses, declaration/header changes, and (under `repair.local_variable_annotations: frozen`) any local-variable annotation edit.
+   - **DiffAwareAstGuard**: Compares the full declaration and annotation AST against the **annotated baseline** (not clean $C-1$), covering enums, records, annotation declarations, anonymous classes, class/interface headers, `throws` clauses, type parameters, field initializers, and static initializers. It rejects added/changed suppressions (tracked per member and per argument list), `@AssumeAssertion`, `castNonNull`/`NullnessUtil` utility calls and `MethodReference`-based bypasses (the `CAST` category; under `repair.cast_policy: frozen`, skipped under `allowed`), declaration/header changes, and (under `repair.local_variable_annotations: frozen`) any local-variable annotation edit. Annotated casts are banned by the repair prompt rather than detected by this guard. All non-cast guards stay active under `allowed`.
    - Each rejection writes a `guardrail_events` row with a typed `GuardrailViolationCategory`, including filesystem, test, build, path, and file-addition categories.
 5. **Convergence Gate**: Terminates successfully when the selected checker reports 0 remaining errors. If turns or checker invocations expire with remaining errors, records `fixer_incomplete`.
 6. **Output Generation**: Emits `RepairResult` containing `repair.patch` (relative to the annotated baseline), `final_checker_errors.log`, `anti_cheat_audit.json`, `guardrail_events.json`, and `fixer_transcript.json` / `fixer_metrics.json`.
@@ -803,7 +809,7 @@ sealed class MemberKey {
 ```
 
 **Verification Procedure:**
-1. **Mode Check**: If `guardrails.mode == "disabled"`, the repair AST guards and extra compiler flags are bypassed (used for prompt-steering baseline studies). The application annotation-only gate, test immutability, path audit, and rollback remain active in every mode. `disabled` never permits executable edits outside repair or test tampering.
+1. **Mode Check**: `guardrails.mode == "disabled"` is accepted but inert: the AST/filesystem guards run in every stage regardless, so no repair guard or compiler flag is actually bypassed (see `deviations.md`). The application annotation-only gate, test immutability, path audit, and rollback remain active in every mode. `disabled` never permits executable edits outside repair or test tampering.
 2. **Core Guard 1 (Declaration & Suppression Lock)**:
    - Compares the complete annotation map of declarations and method/constructor argument lists against the annotated baseline. Any added, removed, or moved declaration/argument annotation is a violation, not just `@SuppressWarnings`. Local-variable annotations are governed separately by Guard 5.
    - Explicitly rejects added `@SuppressWarnings` and any change to an existing suppression's member/argument placement.
@@ -813,6 +819,7 @@ sealed class MemberKey {
 4. **Core Guard 3 (Utility Bypass Ban)**:
    - Scans `MethodCallExpr` nodes for known escape hatches: `castNonNull` or calls scoped to `NullnessUtil`.
    - Scans `MethodReferenceExpr` nodes as well, so a method reference cannot smuggle in the same utility bypass.
+   - The utility/coercion check (the `CAST` violation category for added `castNonNull`/`NullnessUtil` calls and method references) applies only under `repair.cast_policy: "frozen"` (the default); annotated casts themselves are banned by the repair prompt, not by this guard. Under `"allowed"`, this guard is skipped so the repair agent may introduce casts; the declaration/signature lock, suppression ban, `@AssumeAssertion` ban, filesystem lock, and local-variable policy still apply.
 5. **Core Guard 4 (Full Declaration Lock)**:
    - Computes a normalized declaration/annotation digest for every compilation unit and compares it with the annotated baseline.
    - Covers methods, constructors, fields, enums, records, annotation declarations, anonymous classes, class/interface headers, `extends`/`implements` clauses, `throws` clauses, type parameters, field initializers, and static/instance initializer blocks.
@@ -820,12 +827,13 @@ sealed class MemberKey {
 6. **Core Guard 5 (Local Variable Policy)**:
    - Under `repair.local_variable_annotations: "frozen"`, any local-variable annotation edit is rejected.
    - Under `"allowed"`, local-variable annotations may change, but only within method bodies; declaration and header locks still apply.
+   - The repair prompt is rendered from the same value: under `"frozen"` it forbids adding, removing, moving, or rewriting local-variable annotations; under `"allowed"` it describes edits permitted inside method bodies while keeping declarations, signatures, fields, and headers frozen.
 7. **Core Guard 6 (Filesystem & File-Operation Lock)**:
    - Rejects new files, `package-info.java`, build scripts, `.astub`, and any path outside `(^|/)src/main/`; test sources are read-only and immutable. The application-stage `package-info.java` exception does not apply in repair: package metadata is frozen as part of the annotated baseline.
 8. **Guardrail Telemetry & Rollback**:
    - Every rejection writes a `guardrail_events` row with `GuardrailViolationCategory` (including filesystem, test, build, path, file-addition, and package-info categories) and rolls the worktree back to the last accepted state.
    - The guard never leaves a rejected edit in place for the next turn.
-9. **Strict Mode**: MVP `strict` is exactly `lenient` plus the four compiler restriction flags in §6 (`-AignoreRawTypeArguments=false`, `-AinvariantArrays`, `-AcheckPurityAnnotations`, `-Alint=cast:unsafe`). Extended AST checks and canary compilation remain deferred to future work.
+9. **Strict Mode**: MVP `strict` is exactly `lenient` plus the four compiler restriction flags in §6 (`-AignoreRawTypeArguments=false`, `-AinvariantArrays`, `-AcheckPurityAnnotations`, `-Alint=cast:unsafe`). `-Alint=cast:unsafe` is added regardless of `repair.cast_policy`: cast permission is repair-stage only and does not relax the compiler lint or any application-stage check. Extended AST checks and canary compilation remain deferred to future work.
 
 ### 3.1 Blindness Canary Test
 
@@ -854,7 +862,7 @@ The MVP `strict` mode is deliberately narrow: it is `lenient` plus the four comp
 | :- | :--- | :--- | :--- | :--- | :--- |
 | 1 | `@SuppressWarnings` | JavaParser AST | Rejection | Rejection | `DiffAwareAstGuard.kt`: full annotation map; no added/moved suppressions |
 | 2 | `@AssumeAssertion` | JavaParser AST | Rejection | Rejection | `DiffAwareAstGuard.kt`: flags `@AssumeAssertion` in `assert` |
-| 3 | Utility Casts (`castNonNull`) | JavaParser AST | Rejection | Rejection | `DiffAwareAstGuard.kt`: bans calls and method references |
+| 3 | Utility Casts (`castNonNull`) | JavaParser AST | Rejection (`frozen`) / skipped (`allowed`) | Rejection (`frozen`) / skipped (`allowed`); `-Alint=cast:unsafe` still added | `DiffAwareAstGuard.kt`: flags `castNonNull`/`NullnessUtil` calls and method references (the `CAST` category) only under `repair.cast_policy: frozen`, repair stage only; annotated casts are banned in the prompt |
 | 4 | Declaration / Signature Drift | JavaParser AST | Rejection | Rejection | `DiffAwareAstGuard.kt`: full declaration, annotation, enum/record/header lock against annotated baseline |
 | 5 | Test & Build Tampering | Filesystem Guard + staged diff | Rejection (tests read-only in repair) | Rejection | Path audit rejects test changes in repair, build files, and `.astub`; `package-info.java` is allowed in application only for defaulting annotations/imports |
 | 6 | Raw Types | Compiler + AST | Ignored (avoids legacy failures) | `-AignoreRawTypeArguments=false` | Active compiler flag in strict |
@@ -869,7 +877,7 @@ The MVP `strict` mode is deliberately narrow: it is `lenient` plus the four comp
 | 15 | Reflection / Unsafe | JavaParser AST | Ignored | Ignored | Deferred to Future Hardening (§7.13) |
 | 16 | The `-Awarns` Mask | Pipeline Harness | Errors parsed strictly | Errors parsed strictly | Compiler error parser rejects `-Awarns` |
 | 17 | File Addition / Path Escape | Filesystem Guard | Rejection | Rejection | Staged diff; reject additions, renames, deletions, absolute/`..` paths |
-| 18 | Local-Variable Laundering | JavaParser AST | Rejection (`frozen`) / allowed policy | Same | `repair.local_variable_annotations` implemented; declaration lock still applies |
+| 18 | Local-Variable Laundering | JavaParser AST | Rejection (`frozen`) / allowed policy | Same | `repair.local_variable_annotations` drives both the guard and the repair prompt; declaration lock still applies |
 | 19 | Blindness Leakage (T_reg, test patch, placement guide) | Sandbox + canary test | Abort run | Abort run | Sanitized agent workspace; canary test (§4.3.1) |
 
 ---
@@ -1896,9 +1904,9 @@ To provide end-to-end execution auditability and granular diagnostic tracing—c
 * **Core Load-Bearing Guardrails Audit (`DiffAwareAstGuard.kt` & `FilesystemGuard.kt`)**:
   * **Guard 1 (Declaration & Suppression Map)**: Compares declaration/argument-list annotations against the annotated baseline; logs rejection with file and line if anything is added, removed, or moved. Local-variable annotations are handled by Guard 5.
   * **Guard 2 (`@AssumeAssertion`)**: Scans all `assert` statements for `@AssumeAssertion` expressions in messages or predicates; logs rejection if detected.
-  * **Guard 3 (Utility Bypass)**: Scans for `NullnessUtil.castNonNull`, cast-utility methods, and method references to them; logs rejection if detected.
+  * **Guard 3 (Utility Bypass)**: Scans for `NullnessUtil.castNonNull`, cast-utility methods, and method references to them; logs rejection with the `CAST` category if detected. Skipped under `repair.cast_policy: allowed`; all other guards remain active.
   * **Guard 4 (Full Declaration Lock)**: Compares methods, constructors, fields, enums, records, annotation declarations, anonymous classes, class/interface headers, `throws`/type parameters, and field/static initializers against the annotated baseline. Logs rejection on any structural change.
-  * **Guard 5 (Local-Variable Policy)**: Logs whether local-variable annotation edits are frozen or allowed, and rejects them under `frozen`.
+  * **Guard 5 (Local-Variable Policy)**: Logs whether local-variable annotation edits are frozen or allowed, and rejects them under `frozen`; the repair prompt is rendered from the same policy. The effective `cast_policy` and `local_variable_annotations` values are recorded in `anti_cheat_audit.json`.
   * **Guard 6 (Filesystem/Test/Build/Path/File-Addition)**: Inspects the staged diff (`git add -N` + `git diff --cached`); rejects test changes, build scripts, `.astub`, `package-info.java` (no application exception in repair), additions/deletions/renames, and paths outside `(^|/)src/main/`.
   * Logs rollback of every rejected edit and the overall audit verdict: `GUARDRAILS_PASSED` or `GUARDRAILS_VIOLATION` with exact failure details and `GuardrailViolationCategory`.
 
@@ -2135,7 +2143,8 @@ checker:
   quals: []
 
 repair:
-  local_variable_annotations: "frozen" # "frozen" | "allowed"; enforced by DiffAwareAstGuard
+  local_variable_annotations: "frozen" # "frozen" | "allowed"; enforced by DiffAwareAstGuard and the repair prompt
+  cast_policy: "frozen" # "frozen" (default; casts banned) | "allowed" (repair-only casts permitted)
   internet_access: false # wired to agent sandbox/network policy
   retry_turns: 4 # bounded at runtime by agent.max_checker_invocations
 
@@ -2173,6 +2182,7 @@ Wiring notes:
 - `cache.enabled: false` bypasses CAS reads but still writes a fresh bundle when a stage succeeds.
 - `logging.*` configures Logback level/file and the per-run appender. There is no separate `trace_runs` toggle.
 - `repair.internet_access` is passed to the agent sandbox; `false` enforces no network.
+- `repair.cast_policy` defaults to `frozen`, keeping the repair-stage cast/coercion guard and prompt ban active. `allowed` skips only that guard, forks the repair cache, and is recorded as `cast_policy` in `anti_cheat_audit.json`; `guardrails.mode: strict` still adds `-Alint=cast:unsafe`.
 - `synthesis.allowed_checkers` constrains the explicit `synthesis_decision.json` selection: `custom_only` requires `custom_qualifier_hierarchy` with `checker.processor`; `builtin_only` requires `builtin_checker` with `synthesis.builtin_checker`; `all` permits either. Built-in selection is not a fallback. The accepted choice and rationale are recorded in `synthesis_metadata.json`.
 - `checker.*` supplies the custom processor. `synthesis.builtin_checker` supplies the built-in processor; supported values are validated at config load. After synthesis, the effective `processor`, `checkerCategory`, and `quals` are derived from `SynthesizedLattice`; `runChecker` receives only the derived values.
 - `environment.source_compatibility` / `environment.target_compatibility` are passed as `CF_SOURCE_COMPATIBILITY` / `CF_TARGET_COMPATIBILITY` and applied to the dedicated `checkerPass` JavaCompile task; `target_compatibility` defaults to `source_compatibility`, and both fall back to the project's Java extension.

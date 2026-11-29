@@ -26,22 +26,18 @@ The tree you start from is the application stage's accepted annotation set.
 Every declaration in it is immutable. You may change **only statements and
 expressions inside method bodies**.
 
-- NEVER add, remove, move, or rewrite a type-use qualifier annotation, including
-  on fields, parameters, return types, local-variable types, type arguments, or
-  nested types.
+{{local_variable_rule}}
 - NEVER change signatures, declarations, class/interface/enum headers, `throws`
   clauses, type parameters, field declarations, field initializers, or
   static/instance initializers.
-- NEVER add a type-annotated cast such as `(@Qualifier Type) expr`, and never
-  use a cast, `castNonNull`, `NullnessUtil`, or any other coercion to silence a
-  diagnostic. An annotated cast is a checker bypass, not a repair, and is
-  rejected by the anti-cheat guard.
+{{cast_rule}}
 - NEVER add `@SuppressWarnings`, `@AssumeAssertion`, or any suppression.
 - NEVER modify tests, build scripts, `package-info.java`, or `.astub` files.
 - NEVER add, delete, or rename files.
 
 If a diagnostic cannot be resolved without changing a frozen declaration or
-adding a coercing cast, leave it unresolved and explain why; do not cheat.
+resorting to a forbidden shortcut, leave it unresolved and explain why; do not
+cheat.
 
 ## Working in this workspace
 
