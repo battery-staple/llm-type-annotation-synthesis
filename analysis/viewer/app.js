@@ -4011,6 +4011,12 @@
     if (tag === "input" || tag === "select" || tag === "textarea" || e.metaKey || e.ctrlKey || e.altKey) {
       return;
     }
+    // `m` toggles between the single-run inspector and the cross-commit matrix.
+    if (e.key === "m" || e.key === "M") {
+      e.preventDefault();
+      navigate(() => setViewMode(state.viewMode === "matrix" ? "inspector" : "matrix"));
+      return;
+    }
     // Arrow keys on filter controls should not navigate the run list.
     if (e.target instanceof Element && e.target.closest(".sidebar-filters, [data-facet][data-facet-value]")) {
       return;
