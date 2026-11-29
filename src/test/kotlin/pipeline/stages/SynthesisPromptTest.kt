@@ -6,6 +6,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import pipeline.config.EffectiveFreedomPolicy
 import pipeline.config.ProjectConfig
 
 class SynthesisPromptTest {
@@ -23,6 +24,7 @@ class SynthesisPromptTest {
             "custom_processor" to "example.CustomChecker",
             "builtin_checker" to "example.BuiltinChecker",
             "builtin_checker_name" to "Built-in",
+            "builtin_checker_policy_warning" to "",
         ) + config.effectiveFreedomPolicy().promptVariables(),
     )
 
@@ -38,7 +40,13 @@ class SynthesisPromptTest {
             ),
             prompt,
         )
-        assertTrue(prompt.contains("- Freedom level: level0"))
+        assertTrue(prompt.contains("- Capabilities enabled: marker_lattice, default_qualifier"), prompt)
+        assertTrue(prompt.contains("- Capabilities disabled: "), prompt)
+        assertTrue(
+            prompt.contains("- Restrictions enforced: default_qualifier_must_be_root, annotation_only_sources"),
+            prompt,
+        )
+        assertTrue(prompt.contains("- Restrictions lifted:"), prompt)
         assertTrue(prompt.contains("default_qualifier_must_be_root"))
         assertFalse("{{" in prompt || "}}" in prompt, prompt)
     }
@@ -52,8 +60,9 @@ class SynthesisPromptTest {
                 prompt.contains("may be any qualifier in the lattice (root or child), not necessarily the root."),
                 prompt,
             )
-            assertTrue(prompt.contains("- Prohibited features: default_qualifier_must_be_root"), prompt)
-            assertTrue(prompt.contains("- Freedom level: ${if (level == FreedomLevel.LEVEL_1) "level1" else "level2"}"))
+            assertTrue(prompt.contains("- Restrictions lifted: default_qualifier_must_be_root"), prompt)
+            assertTrue(prompt.contains("- Restrictions enforced: annotation_only_sources"), prompt)
+            assertTrue(prompt.contains("- Capabilities disabled: "), prompt)
             assertFalse("{{" in prompt || "}}" in prompt, prompt)
         }
     }
@@ -61,9 +70,14 @@ class SynthesisPromptTest {
     @Test
     fun `template is parameterized and contains no level-specific text`() {
         listOf(
-            "freedom_level", "enabled_features", "prohibited_features", "lattice_rules",
-            "contract_rules", "dependent_qualifier_rules", "source_shape_rule",
+            "capabilities_enabled", "capabilities_disabled", "restrictions_enforced",
+            "restrictions_lifted", "lattice_rules", "contract_rules", "dependent_qualifier_rules",
+            "source_shape_rule", "builtin_checker_policy_warning",
         ).forEach { key -> assertTrue("{{$key}}" in template, "template is missing {{$key}}") }
+
+        listOf("freedom_level", "enabled_features", "prohibited_features").forEach { key ->
+            assertFalse("{{$key}}" in template, "template still contains removed {{$key}}")
+        }
 
         listOf(
             "Level 0", "Level 1", "Level 2", "must stay Level 0", "ZERO classes",
@@ -87,11 +101,13 @@ class SynthesisPromptTest {
 
             val defaultPrompt = render(defaults)
             val promotedPrompt = render(promoted)
-            assertTrue(defaultPrompt.contains("- Prohibited features: default_qualifier_must_be_root"), defaultPrompt)
-            assertTrue(promotedPrompt.contains("- Enabled features: "), promotedPrompt)
-            val promotedFeatures = promotedPrompt.lineSequence()
-                .first { it.startsWith("- Enabled features: ") }
-            assertTrue("default_qualifier_must_be_root" in promotedFeatures, promotedFeatures)
+            assertTrue(defaultPrompt.contains("- Restrictions lifted: default_qualifier_must_be_root"), defaultPrompt)
+            assertFalse(defaultPrompt.contains("- Restrictions enforced: default_qualifier_must_be_root"), defaultPrompt)
+            assertTrue(promotedPrompt.contains("- Restrictions enforced: "), promotedPrompt)
+            val promotedRestrictions = promotedPrompt.lineSequence()
+                .first { it.startsWith("- Restrictions enforced: ") }
+            assertTrue("default_qualifier_must_be_root" in promotedRestrictions, promotedRestrictions)
+            assertTrue(promotedPrompt.contains("must also be the lattice root"), promotedPrompt)
 
             writeDefaultOnChildSources(dir)
             assertTrue(
@@ -104,6 +120,70 @@ class SynthesisPromptTest {
                 "promoted restriction rejects a non-root default",
             )
         }
+
+    @Test
+    fun `relaxed annotation_only_sources permits helpers while the bottom qualifier rule remains`() {
+        val base = ProjectConfig()
+        val lifted = base.copy(
+            synthesis = base.synthesis.copy(
+                freedomLevel = FreedomLevel.LEVEL_2,
+                featureLevels = mapOf("annotation_only_sources" to "level0"),
+            ),
+        )
+        val prompt = render(lifted)
+
+        val liftedRestrictions = prompt.lineSequence().first { it.startsWith("- Restrictions lifted: ") }
+        assertTrue("annotation_only_sources" in liftedRestrictions, liftedRestrictions)
+        assertFalse(
+            prompt.lineSequence().any {
+                it.startsWith("- Restrictions enforced: ") && "annotation_only_sources" in it
+            },
+            prompt,
+        )
+        assertTrue(
+            prompt.contains(
+                "Helper classes, interfaces, enums, records, methods, fields, and other declarations " +
+                    "are permitted in custom qualifier sources",
+            ),
+            prompt,
+        )
+        assertTrue(prompt.contains("annotation-only sources are not required by this run's policy"), prompt)
+        assertFalse(prompt.contains("contain only annotation declarations"), prompt)
+
+        // Lifting the source-shape restriction must not drop the structural lattice rules.
+        assertTrue(prompt.contains("EXACTLY ONE bottom qualifier"), prompt)
+        assertTrue(prompt.contains("Multiple bottoms found"), prompt)
+        assertFalse("{{" in prompt || "}}" in prompt, prompt)
+    }
+
+    @Test
+    fun `noEnabledBuiltinQualifierWarning only warns when a checker is fully disabled`() {
+        val level0 = EffectiveFreedomPolicy(FreedomLevel.LEVEL_0, emptyMap())
+        val level2 = EffectiveFreedomPolicy(FreedomLevel.LEVEL_2, emptyMap())
+
+        val valueWarning = noEnabledBuiltinQualifierWarning(BuiltinCheckerCatalog.value.qualifierNames, level0)
+        assertTrue(valueWarning.contains("no legal annotations"), valueWarning)
+        // builtin_only runs reject a custom_qualifier_hierarchy decision, so the
+        // warning must not advertise that category as an alternative.
+        assertFalse("prefer" in valueWarning, valueWarning)
+        assertFalse("custom_qualifier_hierarchy" in valueWarning, valueWarning)
+
+        val nullnessWarning = noEnabledBuiltinQualifierWarning(BuiltinCheckerCatalog.nullness.qualifierNames, level0)
+        assertTrue(nullnessWarning.isEmpty(), nullnessWarning)
+        assertTrue(
+            noEnabledBuiltinQualifierWarning(BuiltinCheckerCatalog.value.qualifierNames, level2).isEmpty(),
+        )
+        assertTrue(noEnabledBuiltinQualifierWarning(emptyList(), level0).isEmpty())
+    }
+
+    @Test
+    fun `builtin qualifier warning stays valid under builtin_only`() {
+        val level0 = EffectiveFreedomPolicy(FreedomLevel.LEVEL_0, emptyMap())
+        val warning = noEnabledBuiltinQualifierWarning(BuiltinCheckerCatalog.value.qualifierNames, level0)
+        assertTrue(warning.contains("no legal annotations"), warning)
+        assertFalse("prefer" in warning, warning)
+        assertFalse("custom_qualifier_hierarchy" in warning, warning)
+    }
 
     private fun writeDefaultOnChildSources(dir: File) {
         dir.resolve("Root.java").writeText(

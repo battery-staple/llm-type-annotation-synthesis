@@ -5,6 +5,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import pipeline.config.EffectiveFreedomPolicy
 import pipeline.config.FeatureCatalog
+import pipeline.config.FeatureLevel
 import pipeline.config.FreedomPolicy
 import pipeline.config.SynthesisSection
 
@@ -22,9 +23,11 @@ class ApplicationPromptTest {
             "custom_quals_jar_path" to ".agent-libs/custom-quals.jar",
             "production_globs" to "src/**",
             "test_globs" to "test/**",
-            "enabled_contract_names" to simpleAnnotationNames(enabledContracts),
-            "enabled_dependent_qualifier_names" to simpleAnnotationNames(enabledDependent),
-            "forbidden_annotation_names" to simpleAnnotationNames(forbiddenAnnotationNames(policy)),
+            // Mirror ApplicationStage's rendering: an empty annotation list is
+            // spelled "none" so the prompt never trails a bare colon with a period.
+            "enabled_contract_names" to simpleAnnotationNames(enabledContracts).ifEmpty { "none" },
+            "enabled_dependent_qualifier_names" to simpleAnnotationNames(enabledDependent).ifEmpty { "none" },
+            "forbidden_annotation_names" to simpleAnnotationNames(forbiddenAnnotationNames(policy)).ifEmpty { "none" },
         )
     }
 
@@ -145,6 +148,26 @@ class ApplicationPromptTest {
     }
 
     @Test
+    fun `lattice annotations are never forbidden while disabled features are`() {
+        FreedomLevel.entries.forEach { level ->
+            val forbidden = forbiddenAnnotationNames(EffectiveFreedomPolicy(level, emptyMap()))
+                .map { it.substringAfterLast('.') }
+                .toSet()
+            assertFalse("SubtypeOf" in forbidden, "@SubtypeOf must be allowed at $level")
+            assertFalse(
+                "DefaultQualifierInHierarchy" in forbidden,
+                "@DefaultQualifierInHierarchy must be allowed at $level",
+            )
+        }
+
+        val forbiddenAtL0 = forbiddenAnnotationNames(EffectiveFreedomPolicy(FreedomLevel.LEVEL_0, emptyMap()))
+            .map { "@" + it.substringAfterLast('.') }
+            .toSet()
+        assertTrue("@RequiresQualifier" in forbiddenAtL0)
+        assertTrue("@IntRange" in forbiddenAtL0)
+    }
+
+    @Test
     fun `empty qualifier set produces an explicit prompt warning`() {
         val warning = noEnabledQualifiersWarning(emptyList())
         assertTrue(warning.contains("no annotations for the selected checker"))
@@ -159,5 +182,52 @@ class ApplicationPromptTest {
         )
         assertTrue(rendered.contains("no annotations for the selected checker"))
         assertFalse(rendered.contains("{{"), "every placeholder must be replaced")
+    }
+
+    @Test
+    fun `required features above the ceiling stay legal because validators still need them`() {
+        // An override may raise a required capability above the ceiling, leaving
+        // policy.enabled(...) false. QualifierValidator still requires @SubtypeOf
+        // and @DefaultQualifierInHierarchy, so they must not be listed as forbidden.
+        val policy = EffectiveFreedomPolicy(
+            FreedomLevel.LEVEL_0,
+            mapOf("marker_lattice" to FeatureLevel.LEVEL_2),
+        )
+        assertFalse(policy.enabled("marker_lattice"))
+        assertTrue(policy.enabled("default_qualifier"))
+
+        val forbidden = forbiddenAnnotationNames(policy)
+            .map { it.substringAfterLast('.') }
+            .toSet()
+        assertFalse("SubtypeOf" in forbidden, "@SubtypeOf is required by the lattice validator")
+        assertFalse(
+            "DefaultQualifierInHierarchy" in forbidden,
+            "@DefaultQualifierInHierarchy is required by the lattice validator",
+        )
+    }
+
+    @Test
+    fun `empty annotation lists render as none instead of an empty value`() {
+        val l0 = render(false, EffectiveFreedomPolicy(FreedomLevel.LEVEL_0, emptyMap()))
+        // The template wraps "the only" onto the preceding line; collapse
+        // whitespace so the asserted sentence reads as it does to the agent.
+        val normalized = l0.replace(Regex("\\s+"), " ")
+        assertTrue(
+            normalized.contains("the only declaration-position annotations you may add are: none."),
+            "L0 enables no contracts, so the prompt must spell the empty list as 'none'",
+        )
+
+        val l2 = render(false, EffectiveFreedomPolicy(FreedomLevel.LEVEL_2, emptyMap()))
+        val forbiddenSection = l2.substringAfter(
+            "Do not add any of the following annotations under any name or package:",
+        )
+        assertTrue(
+            forbiddenSection.startsWith("\nnone."),
+            "an empty forbidden list must render as 'none': ${forbiddenSection.take(80)}",
+        )
+        assertFalse(
+            forbiddenSection.startsWith("\n."),
+            "the forbidden list must not render a bare colon followed by '.'",
+        )
     }
 }

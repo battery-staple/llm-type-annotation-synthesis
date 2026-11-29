@@ -80,7 +80,7 @@ class FreedomPolicyTest {
         assertFalse(policy.enabled("value_range_qualifiers"))
         assertFalse(policy.enabled("requires_qualifier"))
         assertTrue(policy.enabled("regex_qualifiers"))
-        assertTrue(policy.promptVariables().getValue("prohibited_features").contains("value_range_qualifiers"))
+        assertTrue(policy.promptVariables().getValue("capabilities_disabled").contains("value_range_qualifiers"))
     }
 
     @Test
@@ -94,7 +94,7 @@ class FreedomPolicyTest {
         assertTrue(policy.enabled("marker_lattice"))
         val variables = policy.promptVariables()
         assertFalse(variables.getValue("lattice_rules").contains("must also be the lattice root"))
-        assertTrue(variables.getValue("prohibited_features").contains("default_qualifier_must_be_root"))
+        assertTrue(variables.getValue("restrictions_lifted").contains("default_qualifier_must_be_root"))
     }
 
     @Test
@@ -155,7 +155,8 @@ class FreedomPolicyTest {
 
         assertEquals(
             setOf(
-                "freedom_level", "enabled_features", "prohibited_features", "lattice_rules",
+                "freedom_level", "capabilities_enabled", "capabilities_disabled",
+                "restrictions_enforced", "restrictions_lifted", "lattice_rules",
                 "contract_rules", "dependent_qualifier_rules", "source_shape_rule"
             ),
             level0.keys
@@ -163,6 +164,10 @@ class FreedomPolicyTest {
         assertEquals("level0", level0.getValue("freedom_level"))
         assertTrue(level0.getValue("lattice_rules").contains("@DefaultQualifierInHierarchy must also be the lattice root"))
         assertFalse(level1.getValue("lattice_rules").contains("must also be the lattice root"))
+        assertTrue(
+            level1.getValue("lattice_rules")
+                .contains("may be any qualifier in the lattice (root or child), not necessarily the root."),
+        )
         assertEquals("", level0.getValue("contract_rules"))
         assertTrue(level1.getValue("contract_rules").contains("@EnsuresQualifierIf"))
         assertEquals("", level1.getValue("dependent_qualifier_rules"))
@@ -173,6 +178,62 @@ class FreedomPolicyTest {
         assertFalse(level2.getValue("dependent_qualifier_rules").contains("@Range"))
         assertFalse(level2.getValue("dependent_qualifier_rules").contains("@Pattern"))
         assertTrue(level0.getValue("source_shape_rule").contains("annotation declarations"))
+    }
+
+    @Test
+    fun `lifted restrictions render relaxed rule text while enforced ones render strict text`() {
+        val level0 = EffectiveFreedomPolicy(FreedomLevel.LEVEL_0, emptyMap()).promptVariables()
+        assertTrue(level0.getValue("restrictions_enforced").contains("default_qualifier_must_be_root"))
+        assertTrue(level0.getValue("restrictions_enforced").contains("annotation_only_sources"))
+        assertEquals("", level0.getValue("restrictions_lifted"))
+        assertTrue(
+            level0.getValue("lattice_rules")
+                .contains("must also be the lattice root (the one declared @SubtypeOf({}))"),
+        )
+        assertTrue(level0.getValue("source_shape_rule").contains("contain only annotation declarations"))
+
+        // Both restrictions are lifted at their default levels from Level 1 on.
+        val level1 = EffectiveFreedomPolicy(FreedomLevel.LEVEL_1, emptyMap()).promptVariables()
+        assertTrue(level1.getValue("restrictions_lifted").contains("default_qualifier_must_be_root"))
+        assertFalse(level1.getValue("restrictions_enforced").contains("default_qualifier_must_be_root"))
+        assertTrue(
+            level1.getValue("lattice_rules")
+                .contains("may be any qualifier in the lattice (root or child), not necessarily the root."),
+        )
+        assertFalse(level1.getValue("lattice_rules").contains("must also be the lattice root"))
+
+        // A Level 2 ceiling that pins annotation_only_sources to Level 0 lifts it;
+        // the relaxed text must be stated positively instead of simply omitted.
+        val liftedSourceShape = EffectiveFreedomPolicy(
+            FreedomLevel.LEVEL_2,
+            mapOf("annotation_only_sources" to FeatureLevel.LEVEL_0),
+        ).promptVariables()
+        assertTrue(liftedSourceShape.getValue("restrictions_lifted").contains("annotation_only_sources"))
+        assertFalse(liftedSourceShape.getValue("restrictions_enforced").contains("annotation_only_sources"))
+        assertTrue(
+            liftedSourceShape.getValue("source_shape_rule").contains("Helper classes, interfaces, enums, records"),
+        )
+        assertTrue(
+            liftedSourceShape.getValue("source_shape_rule")
+                .contains("annotation-only sources are not required by this run's policy"),
+        )
+        assertFalse(liftedSourceShape.getValue("source_shape_rule").contains("contain only annotation declarations"))
+
+        // Pinning the root-default restriction to Level 1 re-enforces its strict text.
+        val enforcedRootDefault = EffectiveFreedomPolicy(
+            FreedomLevel.LEVEL_1,
+            mapOf("default_qualifier_must_be_root" to FeatureLevel.LEVEL_1),
+        ).promptVariables()
+        assertTrue(enforcedRootDefault.getValue("restrictions_enforced").contains("default_qualifier_must_be_root"))
+        assertFalse(enforcedRootDefault.getValue("restrictions_lifted").contains("default_qualifier_must_be_root"))
+        assertTrue(
+            enforcedRootDefault.getValue("lattice_rules")
+                .contains("must also be the lattice root (the one declared @SubtypeOf({}))"),
+        )
+        assertFalse(
+            enforcedRootDefault.getValue("lattice_rules")
+                .contains("may be any qualifier in the lattice (root or child)"),
+        )
     }
 
     @Test
