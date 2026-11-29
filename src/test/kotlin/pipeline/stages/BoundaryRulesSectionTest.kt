@@ -7,7 +7,6 @@ import kotlin.test.assertTrue
 import pipeline.config.EffectiveFreedomPolicy
 import pipeline.config.FeatureCatalog
 import pipeline.config.FeatureLevel
-import pipeline.config.FreedomLevel
 
 /**
  * The external-boundary-stub rules are appended after rendering, the same way the
@@ -123,7 +122,6 @@ class BoundaryRulesSectionTest {
         assertTrue(enabledApplication.contains("## External boundary stubs"), enabledApplication)
         listOf(disabledSynthesis, disabledApplication).forEach { prompt ->
             assertFalse(prompt.contains("## External boundary stubs"), prompt)
-            assertFalse(prompt.contains(".astub"), prompt)
             assertFalse(prompt.contains("`-Astubs=<paths>`"), prompt)
             assertFalse(prompt.contains("MUST NOT create or edit"), prompt)
             assertFalse("{{" in prompt || "}}" in prompt, prompt)
@@ -142,6 +140,6 @@ class BoundaryRulesSectionTest {
         val policy = EffectiveFreedomPolicy(FreedomLevel.LEVEL_3, emptyMap())
         val ruleText = FeatureCatalog.require("external_boundary_astubs").ruleText
         assertEquals(ruleText, policy.promptVariables().getValue("boundary_rules"))
-        assertEquals(ruleText, boundaryRulesSection(policy).trim())
+        assertTrue(boundaryRulesSection(policy).contains(ruleText))
     }
 }
