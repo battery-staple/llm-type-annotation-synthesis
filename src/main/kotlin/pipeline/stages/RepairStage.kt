@@ -36,6 +36,7 @@ import pipeline.util.Hashing
 import pipeline.util.PipelineJson
 import pipeline.validators.DiffAwareAstGuard
 import pipeline.validators.FilesystemGuard
+import pipeline.validators.RepairViolation
 
 private val logger = KotlinLogging.logger {}
 
@@ -485,6 +486,7 @@ class RepairStage(
             result.warningCount,
             result.diagnosticsLog.absolutePath,
             result.timedOut,
+            createdAt = java.time.Instant.now(),
         )
         checkerDiagnostics += result.diagnostics.map { diagnostic ->
             CheckerDiagnosticRecord(
@@ -912,21 +914,23 @@ internal fun appendRepairViolationEvents(
     out: MutableList<GuardrailEventRecord>,
     turnIndex: Int,
     guardType: String,
-    violations: List<*>,
+    violations: List<pipeline.validators.GuardrailViolationView>,
 ) {
     violations.forEach { violation ->
+        val effectiveGuardType =
+            (violation as? RepairViolation)?.guardType?.takeIf { it.isNotBlank() } ?: guardType
         out += GuardrailEventRecord(
             TelemetryIds.id(),
             ctx.runId,
             ctx.stepId,
             "repair",
             turnIndex,
-            guardType,
-            GuardrailViolationCategory.EXECUTABLE_EDIT,
+            effectiveGuardType,
+            violation.category,
             true,
-            null,
+            violation.filePath,
             violation.toString().take(2000),
-            violation.toString().take(4000),
+            violation.message.take(4000),
             sessionIndex = turnIndex,
         )
     }

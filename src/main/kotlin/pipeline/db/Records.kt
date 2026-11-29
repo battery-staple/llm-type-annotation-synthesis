@@ -1,5 +1,6 @@
 package pipeline.db
 
+import java.time.Instant
 import pipeline.stages.AgentTranscriptEvent
 import pipeline.stages.CheckerCategory
 import pipeline.stages.CommitClassification
@@ -177,7 +178,13 @@ data class CheckerRunRecord(
     val errorCount: Int,
     val warningCount: Int,
     val diagnosticsLogPath: String?,
-    val timedOut: Boolean = false
+    val timedOut: Boolean = false,
+    /**
+     * Wall-clock time of the checker invocation itself. Stage telemetry is
+     * flushed once at the end of a stage, so relying on the database default
+     * gave every repair attempt the same `created_at` (cmsx-00b0d381).
+     */
+    val createdAt: Instant? = null
 )
 
 data class CheckerDiagnosticRecord(
@@ -289,6 +296,10 @@ enum class DiscardCheck {
     COMPILE,
     TESTS,
     CHECKER,
+    /** The Checker rejected an annotation as an unparseable or misapplied declaration. */
+    DECLARATION_INVALID,
+    /** The placement reached none of the methods the defect-fix diff modified. */
+    COVERAGE,
     OTHER
 }
 

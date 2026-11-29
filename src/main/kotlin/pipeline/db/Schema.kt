@@ -587,6 +587,7 @@ SELECT
     r.status,
     CASE WHEN r.status = 'triage_only' THEN 'triage_only'
          WHEN r.status = 'unsupported' THEN 'unsupported'
+         WHEN r.status = 'invalid_annotation' THEN 'invalid_annotation'
          WHEN r.status IN ('success') AND r.completed_at IS NOT NULL THEN 'evaluated'
          WHEN r.status LIKE 'stopped_after_%' THEN 'not_evaluated'
          ELSE 'not_evaluated' END AS outcome_kind,
@@ -605,6 +606,9 @@ SELECT
         WHEN r.status = 'triage_only' THEN NULL
         -- Outside the supported envelope: excluded from evaluation metrics.
         WHEN r.status = 'unsupported' THEN NULL
+        -- Application produced an unparseable or misapplied declaration and
+        -- never reached verification, so this is a terminal outcome, not a verdict.
+        WHEN r.status = 'invalid_annotation' THEN NULL
         WHEN r.status <> 'success' OR r.completed_at IS NULL THEN 'verification_missing'
         WHEN fc.checker_run_id IS NULL
              OR fc.checker_invoked = 0

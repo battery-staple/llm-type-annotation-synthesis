@@ -6,11 +6,11 @@ import pipeline.stages.GuardrailViolationCategory
 import pipeline.stages.StageName
 
 data class GuardViolation(
-    val category: GuardrailViolationCategory,
-    val filePath: String?,
-    val message: String,
+    override val category: GuardrailViolationCategory,
+    override val filePath: String?,
+    override val message: String,
     val diffSnippet: String? = null
-)
+) : GuardrailViolationView
 
 data class PathAuditResult(
     val valid: Boolean,

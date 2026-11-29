@@ -23,6 +23,25 @@ import pipeline.ports.TestRunResult
 import pipeline.util.Git
 
 /**
+ * The stage first runs a clean C-1 baseline checker pass; these fakes answer
+ * that one call and keep failing the later stages they are meant to exercise.
+ */
+private fun cleanBaseline(worktreeDir: File): CheckerResult {
+    val log = File(worktreeDir.parentFile, ".pipeline-logs/baseline-${System.nanoTime()}.log")
+    log.parentFile.mkdirs()
+    log.writeText("")
+    return CheckerResult(
+        success = true,
+        exitCode = 0,
+        checkerInvoked = true,
+        errorCount = 0,
+        warningCount = 0,
+        diagnostics = emptyList(),
+        diagnosticsLog = log,
+    )
+}
+
+/**
  * Drives the application stage's internal re-prompt loop with agent sessions
  * that are killed by the timeout. Each attempt leaves a durable record with
  * its feedback, transcript and outcome even though the stage's worktree is
@@ -100,7 +119,7 @@ class ApplicationDiscardedAttemptTest {
         override suspend fun runChecker(
             worktreeDir: File, checkerHome: File, customQualsJar: File, processor: String,
             quals: List<Fqcn>, checkerCategory: CheckerCategory, guardrailsMode: GuardrailsMode
-        ): CheckerResult = error("runChecker must not run after a failed compile")
+        ): CheckerResult = cleanBaseline(worktreeDir)
     }
 
     private object UnusedBuildRunner : BuildRunner {
@@ -115,7 +134,7 @@ class ApplicationDiscardedAttemptTest {
         override suspend fun runChecker(
             worktreeDir: File, checkerHome: File, customQualsJar: File, processor: String,
             quals: List<Fqcn>, checkerCategory: CheckerCategory, guardrailsMode: GuardrailsMode
-        ): CheckerResult = error("runChecker must not run for a timed-out session with no edits")
+        ): CheckerResult = cleanBaseline(worktreeDir)
     }
 
     @Test

@@ -174,7 +174,7 @@ class GradleBuildRunner(
         val diagnosticsLog = File(logDir, "checker-${System.currentTimeMillis()}.log")
         runCatching { diagnosticsLog.writeText(output) }
 
-        val diagnostics = parseCheckerDiagnostics(output)
+        val diagnostics = parseCheckerDiagnostics(output, worktreeDir)
         val errorCount = diagnostics.count { it.severity == "error" }
         val warningCount = diagnostics.count { it.severity == "warning" }
         val hasBracketCategory = diagnostics.any { it.errorCategory.isNotBlank() }
@@ -435,7 +435,15 @@ internal fun parseTestXml(file: File): List<TestOutcome> {
 private val checkerLinePattern =
     Regex("""^(.+\.java):(\d+):\s*(error|warning):\s*(?:\[([^\]]+)\]\s*)?(.*)$""")
 
-internal fun parseCheckerDiagnostics(output: String): List<CheckerDiagnostic> {
+/**
+ * Parses Checker diagnostics into a worktree-relative form.
+ *
+ * [worktreeRoot] is optional so callers that only inspect an already-normalized
+ * log keep working, but checker runs must pass it: the same diagnostic is
+ * otherwise spelled with a different absolute path in every stage worktree,
+ * which silently defeats the C-1 baseline subtraction.
+ */
+internal fun parseCheckerDiagnostics(output: String, worktreeRoot: File? = null): List<CheckerDiagnostic> {
     val diagnostics = mutableListOf<CheckerDiagnostic>()
     output.lineSequence().forEach { rawLine ->
         val line = rawLine.trim()
@@ -443,7 +451,7 @@ internal fun parseCheckerDiagnostics(output: String): List<CheckerDiagnostic> {
         val (path, row, severity, category, message) = match.destructured
         diagnostics.add(
             CheckerDiagnostic(
-                filePath = path,
+                filePath = worktreeRelative(path, worktreeRoot),
                 lineNumber = row.toIntOrNull() ?: 0,
                 columnNumber = null,
                 severity = severity,
@@ -457,4 +465,21 @@ internal fun parseCheckerDiagnostics(output: String): List<CheckerDiagnostic> {
     return diagnostics.distinctBy {
         listOf(it.filePath, it.lineNumber, it.severity, it.errorCategory, it.message)
     }
+}
+
+/**
+ * Rewrites an absolute checker path relative to [root]. Relative paths and
+ * paths outside the root are left untouched; a mis-normalized path is worse
+ * than an absolute one because it would compare equal across unrelated files.
+ */
+private fun worktreeRelative(path: String, root: File?): String {
+    if (root == null) return path
+    val file = runCatching { File(path) }.getOrNull() ?: return path
+    if (!file.isAbsolute) return path
+    return runCatching {
+        val relative = file.canonicalFile.relativeTo(root.canonicalFile).invariantSeparatorsPath
+        // A path outside the worktree must not collide with a real relative
+        // path after normalization; keep its absolute form instead.
+        if (relative == ".." || relative.startsWith("../")) path else relative
+    }.getOrDefault(path)
 }

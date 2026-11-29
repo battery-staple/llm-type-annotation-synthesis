@@ -31,6 +31,8 @@ object ArtifactNames {
 
     const val CUSTOM_QUALS_JAR = "custom-quals.jar"
     const val PLACEMENT_GUIDE = "placement_guide.md"
+    /** Harness-derived members modified by the defect-fix production diff. */
+    const val COVERAGE_TARGETS = "coverage_targets.json"
     const val CUSTOM_QUALS_SRC_DIR = "custom_quals_src"
     const val SYNTHESIS_DECISION = "synthesis_decision.json"
     const val SYNTHESIS_TRANSCRIPT = "synthesis_transcript.json"
@@ -40,6 +42,14 @@ object ArtifactNames {
     const val AST_AUDIT = "ast_audit.json"
     const val INITIAL_CHECKER_ERRORS = "initial_checker_errors.log"
     const val APPLICATION_TRANSCRIPT = "application_transcript.json"
+
+    /** Checker output on pristine C-1, used to subtract pre-existing defects. */
+    const val APPLICATION_BASELINE_ERRORS = "application_baseline_checker_errors.log"
+
+    /** Durable proof that the application handoff passed the declaration gate. */
+    const val DECLARATION_VALIDITY = "declaration_validity.json"
+    /** Placement-coverage evidence for the accepted application attempt. */
+    const val COVERAGE_AUDIT = "coverage_audit.json"
 
     const val REPAIR_PATCH = "repair.patch"
     const val FINAL_CHECKER_ERRORS = "final_checker_errors.log"

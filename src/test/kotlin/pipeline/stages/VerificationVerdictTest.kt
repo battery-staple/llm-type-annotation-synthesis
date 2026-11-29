@@ -259,6 +259,51 @@ class VerificationVerdictTest {
     }
 
     @Test
+    fun `junit display-name parentheses do not defeat patch-test exclusion`() {
+        val patchTests = setOf(TestCoordinate(Fqcn("cms.www.ExportTest"), "rowsByStudent"))
+        val regression = TestCoordinate(Fqcn("cms.www.ExportTest"), "rowsByGroup")
+        val outcome = TestOutcome(
+            testClass = Fqcn("cms.www.ExportTest"),
+            testMethod = "rowsByStudent()",
+            status = TestStatus.FAILED,
+            durationMs = 1,
+            failureMessage = "order was wrong",
+        )
+
+        assertTrue(
+            VerificationStage.isSuiteExcluded(outcome, regression, regressionDisplayName = null, patchTests),
+            "a patch-added test reported as 'method()' must still be excluded",
+        )
+        assertEquals("rowsByStudent", VerificationStage.normalizeTestMethodName("rowsByStudent()"))
+        assertEquals("rowsByStudent", VerificationStage.normalizeTestMethodName("rowsByStudent(int)[1]"))
+    }
+
+    @Test
+    fun `all junit reports are merged so no failing suite is dropped`() {
+        val dir = Files.createTempDirectory("merge-junit").toFile()
+        try {
+            val passing = File(dir, "TEST-a.xml").apply {
+                writeText("""<testsuite name="A" tests="1"><testcase classname="A" name="ok"/></testsuite>""")
+            }
+            val failing = File(dir, "TEST-b.xml").apply {
+                writeText(
+                    """<testsuite name="B" tests="1"><testcase classname="B" name="bad">""" +
+                        """<failure message="expected true"/></testcase></testsuite>"""
+                )
+            }
+
+            val merged = mergeJUnitXmls(listOf(passing, failing))
+
+            assertTrue(merged.contains("<testsuites"), merged)
+            assertTrue(merged.contains("name=\"A\""), merged)
+            assertTrue(merged.contains("name=\"B\""), merged)
+            assertTrue(merged.contains("expected true"), merged)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun `never emits legacy regression introduced label`() {
         val verdict = VerificationStage.decideVerdict(
             checkerMissing = false,

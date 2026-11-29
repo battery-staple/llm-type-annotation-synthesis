@@ -140,10 +140,31 @@ data class SynthesisSection(
 }
 
 /** Application-stage settings. It has no other build-independent policy today. */
+/**
+ * How application treats a placement that misses every method the defect-fix
+ * diff modified.
+ *
+ * - OFF: no derivation, no artifact, no prompt section, and no gate. The
+ *   stage's prompt, cache key, and admission behavior match the pre-coverage
+ *   pipeline exactly.
+ * - WARN: derive and show the targets, record a miss in `coverage_audit.json`
+ *   and the log, but keep the tree.
+ * - ENFORCE: derive and show the targets, reject the attempt and re-prompt,
+ *   exactly like a malformed declaration.
+ */
+@Serializable
+enum class CoverageGateMode {
+    @SerialName("off") OFF,
+    @SerialName("warn") WARN,
+    @SerialName("enforce") ENFORCE
+}
+
 @Serializable
 data class ApplicationSection(
     /** Number of agent sessions (feedback rounds) inside one stage execution. */
-    @SerialName("retry_sessions") val retrySessions: Int = 3
+    @SerialName("retry_sessions") val retrySessions: Int = 3,
+    /** Whether a placement must reach a method touched by the defect diff. */
+    @SerialName("coverage_gate") val coverageGate: CoverageGateMode = CoverageGateMode.ENFORCE
 ) {
     init {
         require(retrySessions >= 1) { "application.retry_sessions must be at least 1" }

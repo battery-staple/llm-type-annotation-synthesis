@@ -6,6 +6,7 @@ import java.time.Instant
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
 import pipeline.cas.CasEngine
 import pipeline.config.CacheSection
@@ -46,11 +47,12 @@ class PipelineOrchestratorTest {
     private class RecordingDatabase : DatabasePort {
         val runs = mutableListOf<EvaluationRunRecord>()
         val steps = mutableListOf<StepTrajectoryRecord>()
+        val finished = mutableListOf<Pair<RunId, String>>()
         override suspend fun recordRunStart(run: EvaluationRunRecord) { runs += run }
         override suspend fun recordStep(step: StepTrajectoryRecord) { steps += step }
         override suspend fun recordStageTelemetry(projection: TelemetryProjection) = Unit
         override suspend fun recordVerdict(runId: RunId, verdict: EvalVerdict) = Unit
-        override suspend fun finishRun(runId: RunId, status: String) = Unit
+        override suspend fun finishRun(runId: RunId, status: String) { finished += runId to status }
         override suspend fun readVerdict(runId: RunId): EvalVerdict? = null
         override suspend fun updateCommit(update: CommitTriageUpdate) = Unit
         override suspend fun recordRetry(event: RetryEvent) = Unit
@@ -145,6 +147,35 @@ class PipelineOrchestratorTest {
             latencyMs = 12L
         ),
     )
+
+    @Test
+    fun `a terminal stage outcome closes the step and records invalid_annotation`() = runBlocking {
+        val root = Files.createTempDirectory("orchestrator-terminal-").toFile()
+        try {
+            val database = RecordingDatabase()
+            val ingestion = FakeStage<IngestionInput, IngestionWorktree>(StageName.INGESTION) { _, _ ->
+                throw pipeline.stages.StageTerminalException(
+                    pipeline.stages.StageTerminalException.INVALID_ANNOTATION,
+                    "application emitted a malformed declaration",
+                )
+            }
+            val triage = FakeStage<ManifestTriageInput, pipeline.stages.VerifiedSample>(StageName.TRIAGE) { _, _ ->
+                error("triage must not run after a terminal stage outcome")
+            }
+            val (orchestrator, entry) = fixture(root, database, ingestion, triage, stopAfter = null)
+            val outcome = orchestrator.runSingleSample(entry, 0)
+
+            assertEquals(listOf(outcome.runId to "invalid_annotation"), database.finished)
+            val step = database.steps.last { it.stepName == StageName.INGESTION.identifier }
+            assertEquals(false, step.success)
+            assertEquals("application emitted a malformed declaration", step.compilerDiagnostics)
+            assertNotNull(step.completedAt)
+            val summary = outcome.result.verificationSummaryFile.readText()
+            assertTrue(summary.contains("\"outcome_kind\": \"invalid_annotation\""), summary)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
 
     @Test
     fun `computed repo id is passed into RunContext and stored on the run`() = runBlocking {

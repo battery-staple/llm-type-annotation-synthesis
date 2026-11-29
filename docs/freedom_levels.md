@@ -328,6 +328,14 @@ Genuine contract diagnostics exit nonzero by design; the canary passes when all
 three categories are present and there is no crash, launcher error, timeout, or
 unstructured compile error.
 
+The canary proves the synthesized hierarchy *can* emit contract diagnostics. It
+does not prove that the application agent's contracts are parseable. That is a
+separate handoff invariant: after the application checker pass, declaration-level
+failures (for example `flowexpr.parse.error` from `expression = "result"`) are
+fed back to the application agent and, on exhaustion, end the run as
+`invalid_annotation` instead of entering repair. Satisfiability diagnostics stay
+repair-owned. See `deviations.md` 105.
+
 ### Polymorphism canary
 
 When `polymorphic_qualifiers` is enabled and the synthesized hierarchy contains

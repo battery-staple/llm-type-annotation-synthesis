@@ -282,6 +282,13 @@ class PipelineOrchestrator(
         block: suspend () -> PipelineRunOutcome
     ): PipelineRunOutcome = try {
         block()
+    } catch (terminal: StageTerminalException) {
+        logger.error(terminal) { "Run $runId terminated as ${terminal.status}" }
+        database.finishRun(runId, terminal.status)
+        PipelineRunOutcome(
+            runId,
+            incompleteResult(runId, terminal.message ?: terminal.status, outcomeKind = terminal.status),
+        )
     } catch (halt: StageHaltException) {
         logger.error(halt) { "Run $runId halted" }
         database.finishRun(runId, "failed")
@@ -431,7 +438,8 @@ class PipelineOrchestrator(
                 lattice,
                 annotated.annotationsPatch,
                 verificationWorktree,
-                config.verification.scope
+                config.verification.scope,
+                annotated.declarationValidityFile
             )
         )
 
@@ -641,18 +649,22 @@ class PipelineOrchestrator(
                     // drained count on this path too — telemetry exceptions must
                     // not mask the stage's own failure.
                     unmeteredSteps = StageUnmeteredSteps.drain(ctx.runId, stepId)
-                    if (unmeteredSteps > 0) {
+                    // Terminal outcomes must still close their step row: the run
+                    // is deliberately not `running`, so stale-run reconciliation
+                    // will never revisit it.
+                    if (unmeteredSteps > 0 || t is StageTerminalException) {
                         runCatching {
                             database.recordStep(
                                 StepTrajectoryRecord(
                                     stepId = stepId, runId = ctx.runId, stepNumber = stepNumber,
                                     attemptNumber = attempt, stepName = stage.stageName.identifier,
                                     casKey = cacheKey.toString(), cacheHit = false, success = false,
+                                    compilerDiagnostics = (t as? StageTerminalException)?.message,
                                     unmeteredSteps = unmeteredSteps,
                                     startedAt = started, completedAt = Instant.now().toString()
                                 )
                             )
-                        }.onFailure { logger.warn(it) { "Failed to persist unmetered steps for ${stage.stageName.identifier}" } }
+                        }.onFailure { logger.warn(it) { "Failed to persist terminal step for ${stage.stageName.identifier}" } }
                     }
                     throw t
                 } finally {
@@ -765,12 +777,18 @@ class PipelineOrchestrator(
         is SynthesizedLattice -> data.copy(
             customQualsJar = dir.resolve(pipeline.cas.ArtifactNames.CUSTOM_QUALS_JAR),
             placementGuideFile = dir.resolve(pipeline.cas.ArtifactNames.PLACEMENT_GUIDE),
-            customQualsSrcDir = dir.resolve(pipeline.cas.ArtifactNames.CUSTOM_QUALS_SRC_DIR)
+            customQualsSrcDir = dir.resolve(pipeline.cas.ArtifactNames.CUSTOM_QUALS_SRC_DIR),
+            coverageTargetsFile = data.coverageTargetsFile?.let {
+                dir.resolve(pipeline.cas.ArtifactNames.COVERAGE_TARGETS)
+            }
         ) as T
         is AnnotatedRepo -> data.copy(
             annotationsPatch = dir.resolve(pipeline.cas.ArtifactNames.ANNOTATIONS_PATCH),
             astAuditFile = dir.resolve(pipeline.cas.ArtifactNames.AST_AUDIT),
-            initialCheckerErrorsLog = dir.resolve(pipeline.cas.ArtifactNames.INITIAL_CHECKER_ERRORS)
+            initialCheckerErrorsLog = dir.resolve(pipeline.cas.ArtifactNames.INITIAL_CHECKER_ERRORS),
+            declarationValidityFile = data.declarationValidityFile?.let {
+                dir.resolve(pipeline.cas.ArtifactNames.DECLARATION_VALIDITY)
+            }
         ) as T
         is RepairResult -> data.copy(
             repairPatch = dir.resolve(pipeline.cas.ArtifactNames.REPAIR_PATCH),
@@ -822,11 +840,16 @@ class PipelineOrchestrator(
     private fun readConfigText(): String =
         runCatching { config.sourceFile.readText() }.getOrDefault("")
 
-    private fun incompleteResult(runId: RunId, message: String): VerificationResult {
+    private fun incompleteResult(
+        runId: RunId,
+        message: String,
+        outcomeKind: String = "verification_missing",
+    ): VerificationResult {
         val summary = File(".worktrees/run_$runId/incomplete_summary.json")
         val json = buildJsonObject {
             put("run_id", JsonPrimitive(runId.value))
             put("verdict", JsonPrimitive(EvalVerdict.VERIFICATION_MISSING.name.lowercase()))
+            put("outcome_kind", JsonPrimitive(outcomeKind))
             put("message", JsonPrimitive(message))
             put("limit_skipped", JsonPrimitive(message.contains("downstream limit")))
             put("triage_only", JsonPrimitive(message.contains("downstream limit")))

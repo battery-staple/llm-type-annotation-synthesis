@@ -106,6 +106,13 @@ synthesis:
 # edits are reset and the next session re-applies annotations from clean C-1.
 application:
   retry_sessions: 3
+  # Coverage gate over the members the defect-fix production diff modified.
+  # "enforce" reveals the targets and rejects a placement that reaches none of
+  # them (the failure mode behind cmsx-00b0d381); "warn" reveals the targets
+  # and records a miss while keeping the tree; "off" performs no derivation,
+  # hides the targets, writes no audit, and imposes no constraint — the
+  # application prompt and cache key match the pre-coverage pipeline.
+  coverage_gate: "enforce"
 
 checker:
   processor: "org.checkerframework.common.subtyping.SubtypingChecker"

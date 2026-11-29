@@ -43,11 +43,11 @@ import pipeline.stages.SynthesizedLattice
 import pipeline.util.Git
 
 data class AstViolation(
-    val category: GuardrailViolationCategory,
-    val filePath: String?,
+    override val category: GuardrailViolationCategory,
+    override val filePath: String?,
     val line: Int?,
-    val message: String
-)
+    override val message: String
+) : GuardrailViolationView
 
 data class AstAuditResult(
     val valid: Boolean,

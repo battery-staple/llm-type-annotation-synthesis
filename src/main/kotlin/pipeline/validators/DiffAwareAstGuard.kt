@@ -35,12 +35,12 @@ import pipeline.stages.LocalAnnotationPolicy
 import pipeline.util.Git
 
 data class RepairViolation(
-    val category: GuardrailViolationCategory,
+    override val category: GuardrailViolationCategory,
     val guardType: String,
-    val filePath: String?,
+    override val filePath: String?,
     val line: Int?,
-    val message: String
-)
+    override val message: String
+) : GuardrailViolationView
 
 data class RepairAuditResult(
     val valid: Boolean,

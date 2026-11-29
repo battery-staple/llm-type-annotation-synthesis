@@ -47,7 +47,9 @@ Any contributor or autonomous agent working in this repository should adhere to 
           │
           ▼
    [Step 4: Placement]  ─── OpenCode agent applies annotations from placement_guide.md;
-                            JavaParser AST gate guarantees zero executable code changes
+                            JavaParser AST gate guarantees zero executable code changes;
+                            coverage gate requires the placement to reach a method the
+                            defect-fix diff modified
           │
           ▼
    [Step 5: Repair]     ─── Blind OpenCode Fixer agent resolves type errors in method bodies;

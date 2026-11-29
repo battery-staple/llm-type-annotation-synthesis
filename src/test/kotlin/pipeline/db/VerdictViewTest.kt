@@ -236,6 +236,23 @@ class VerdictViewTest {
     }
 
     @Test
+    fun `invalid annotation is a terminal outcome with no verdict`() = withDb { db ->
+        val runId = RunId("run-invalid-annotation")
+        db.recordRunStart(runRecord(runId, VerificationScope.FULL_SUITE))
+        db.finishRun(runId, "invalid_annotation")
+        assertEquals(null, db.readVerdict(runId))
+        db.connectionForReads().prepareStatement(
+            "SELECT outcome_kind FROM v_evaluation_verdicts WHERE run_id=?"
+        ).use { statement ->
+            statement.setString(1, runId.value)
+            statement.executeQuery().use { rs ->
+                assertTrue(rs.next())
+                assertEquals("invalid_annotation", rs.getString(1))
+            }
+        }
+    }
+
+    @Test
     fun `absent regression evidence is verification missing`() = withDb { db ->
         val runId = RunId("run-reg-missing")
         seedRun(db, runId, VerificationScope.REGRESSION_ONLY, checkerErrors = 0, regStatus = null, suiteStatuses = null)

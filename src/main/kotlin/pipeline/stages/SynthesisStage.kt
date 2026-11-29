@@ -20,6 +20,7 @@ import pipeline.cas.CacheKeys
 import pipeline.cas.CasEngine
 import pipeline.cas.StageArtifactWriter
 import pipeline.cas.createJarFromDirectory
+import pipeline.config.CoverageGateMode
 import pipeline.config.EffectiveFreedomPolicy
 import pipeline.config.GuardTemplateCatalog
 import pipeline.db.CompilationEventRecord
@@ -33,6 +34,8 @@ import pipeline.ports.JavacCompiler
 import pipeline.util.FileOps
 import pipeline.util.Hashing
 import pipeline.util.PipelineJson
+import pipeline.validators.CoverageTargetsFile
+import pipeline.validators.PlacementCoverage
 
 private val logger = KotlinLogging.logger {}
 
@@ -130,9 +133,21 @@ class SynthesisStage(
             "agent_timeout_ms" to ctx.config.agent.timeoutMs,
             "internet_access" to ctx.config.repair.internetAccess,
             "retry_sessions_synthesis" to ctx.config.synthesis.retrySessions,
-        )
+        ) + coverageCacheSlice(ctx)
         return CacheKeys.compute(ctx, stageName, stageInput, emptyList(), configSlice, template, includeSampleIdentity = !isDeterministic)
     }
+
+    /**
+     * Coverage-aware cache slice. When the gate is off the slice is empty, so
+     * the synthesis key is exactly the pre-coverage key; an off run neither
+     * derives targets nor forks an otherwise identical bundle.
+     */
+    private fun coverageCacheSlice(ctx: RunContext): Map<String, Any> =
+        if (ctx.config.application.coverageGate == CoverageGateMode.OFF) {
+            emptyMap()
+        } else {
+            mapOf("coverage_targets_version" to CoverageTargetsFile.CURRENT_VERSION)
+        }
 
     override suspend fun execute(ctx: RunContext, input: SynthesisInput): StageResult<SynthesizedLattice> {
         val state = SynthesisTelemetryState()
@@ -196,6 +211,25 @@ class SynthesisStage(
         }
 
         val bug = input.bugContext
+        // Deterministic, harness-owned coverage targets: the members the
+        // defect-fix diff modified. Application uses them to reject an
+        // off-target placement; repair never sees them.
+        val coverageMode = ctx.config.application.coverageGate
+        val coverageTargets = if (coverageMode == CoverageGateMode.OFF) {
+            emptyList()
+        } else {
+            runCatching {
+                PlacementCoverage.deriveTargets(bug.commitDiff) { path ->
+                    val read = pipeline.util.Git.run(ctx.repoDir, "show", "${bug.parentHash.hash}:$path")
+                    if (read.exitCode == 0) read.stdout else null
+                }
+            }.onFailure {
+                logger.warn { "coverage target derivation failed: ${it.message}" }
+            }.getOrDefault(emptyList())
+        }
+        if (coverageMode != CoverageGateMode.OFF) {
+            logger.info { "synthesis coverage targets derived: ${coverageTargets.size}" }
+        }
         val builtinChecker = BuiltinCheckerCatalog.require(ctx.config.synthesis.builtinChecker)
         val policy = ctx.config.effectiveFreedomPolicy()
         val policyVars = policy.promptVariables()
@@ -390,6 +424,20 @@ class SynthesisStage(
         }
         writer.registerDirectory(ArtifactNames.CUSTOM_QUALS_SRC_DIR)
         val stagedGuide = writer.copyIn(ArtifactNames.PLACEMENT_GUIDE, guideFile)
+        val stagedCoverageTargets = if (coverageMode == CoverageGateMode.OFF) {
+            null
+        } else {
+            writer.writeText(
+                ArtifactNames.COVERAGE_TARGETS,
+                PipelineJson.json.encodeToString(
+                    CoverageTargetsFile.serializer(),
+                    CoverageTargetsFile(
+                        version = CoverageTargetsFile.CURRENT_VERSION,
+                        targets = coverageTargets,
+                    ),
+                ),
+            )
+        }
         writer.copyIn(ArtifactNames.SYNTHESIS_DECISION, workspace.resolve(SynthesisDecision.FILE_NAME))
         writer.register(ArtifactNames.CUSTOM_QUALS_JAR, stagingJar)
 
@@ -414,6 +462,9 @@ class SynthesisStage(
                     put("agent_steps", JsonPrimitive(stepsTaken))
                     put("qualifiers_count", JsonPrimitive(qualifierNames.size))
                     put("helpers_count", JsonPrimitive(helpersCount))
+                    if (coverageMode != CoverageGateMode.OFF) {
+                        put("coverage_targets_count", JsonPrimitive(coverageTargets.size))
+                    }
                     if (policy.enabled("certified_guard_templates")) {
                         put("template_helpers_count", JsonPrimitive(templateHelpersCount))
                         put("guard_template_digest", JsonPrimitive(GuardTemplateCatalog.digest()))
@@ -449,6 +500,9 @@ class SynthesisStage(
                     )
                     put("qualifiers_count", JsonPrimitive(qualifierNames.size))
                     put("helpers_count", JsonPrimitive(helpersCount))
+                    if (coverageMode != CoverageGateMode.OFF) {
+                        put("coverage_targets_count", JsonPrimitive(coverageTargets.size))
+                    }
                     if (policy.enabled("certified_guard_templates")) {
                         put("template_helpers_count", JsonPrimitive(templateHelpersCount))
                         put("guard_template_digest", JsonPrimitive(GuardTemplateCatalog.digest()))
@@ -523,6 +577,8 @@ class SynthesisStage(
                 helpersCount = helpersCount,
                 policyRuleCount = guide.totalRules,
                 ruleCountsByCategory = guide.countsByCategory,
+                coverageTargetsFile = stagedCoverageTargets,
+                coverageTargets = coverageTargets,
             ),
             key,
             manifest,
@@ -904,6 +960,16 @@ class SynthesisStage(
             val ruleCounts = meta["rule_counts_by_category"]?.jsonObject?.entries?.associate { (name, value) ->
                 RuleCategory.valueOf(name.uppercase()) to value.jsonPrimitive.content.toInt()
             } ?: emptyMap()
+            val coverageFile = bundleDir.resolve(ArtifactNames.COVERAGE_TARGETS).takeIf { it.isFile }
+            val coverageTargets = coverageFile?.let { file ->
+                runCatching {
+                    val decoded = PipelineJson.json.decodeFromString(
+                        CoverageTargetsFile.serializer(),
+                        file.readText(),
+                    )
+                    if (decoded.version == CoverageTargetsFile.CURRENT_VERSION) decoded.targets else emptyList()
+                }.getOrDefault(emptyList())
+            } ?: emptyList()
             SynthesizedLattice(
                 jar,
                 guide,
@@ -915,6 +981,8 @@ class SynthesisStage(
                 helpersCount = meta["helpers_count"]?.jsonPrimitive?.content?.toInt() ?: 0,
                 policyRuleCount = meta["policy_rule_count"]?.jsonPrimitive?.content?.toInt() ?: 0,
                 ruleCountsByCategory = ruleCounts,
+                coverageTargetsFile = coverageFile,
+                coverageTargets = coverageTargets,
             )
         }.getOrNull()
     }

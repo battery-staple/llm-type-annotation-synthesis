@@ -489,7 +489,9 @@ features; they describe an earlier draft and remain historical context.
     `prompt.tell_non_triviality_error` measures. The prompt no longer asks the
     agent to set up a classpath, and it states the non-triviality requirement
     only when that flag is true (previously it always did, so the flag had no
-    effect).
+    effect). The stage does feed back the declaration-validity defects described
+    in deviation 105; those are annotation-shape failures, not the
+    non-triviality signal, and the feedback contains no aggregate error count.
 66. **Agent workspaces are one-commit Git repositories without project history,
     and they never contain agent instruction files.** After the sanitized
     export, application and repair workspaces get a synthetic one-commit `.git`,
@@ -776,3 +778,65 @@ features; they describe an earlier draft and remain historical context.
     ripgrep (OpenCode's search tools), tinyproxy, the model catalog, and the
     agent config. The new image ID changes every Docker-mode cache key, so no
     Phase 1 Docker bundle is reused by a run whose agents ran in containers.
+105. **Application must hand off a declaration-admissible tree or terminate.**
+    After the application checker pass, the stage classifies the Checker's own
+    diagnostics by message key. A pinned set of declaration-level failures
+    (`flowexpr.parse.*`, `expression.unparsable*`, `expression.parameter.name*`,
+    `contracts.*.override`, `contracts.*.methodref`,
+    `contracts.conditional.postcondition.returntype`, `annotations.on.use`,
+    `type.invalid`, ...) can only be fixed by editing an annotation or a
+    declaration, which blind repair is forbidden to do. Such a diagnostic makes
+    the attempt fail, is fed back to the application agent with the offending
+    `file:line` and Checker message, and causes another attempt. On exhaustion
+    the run ends with `evaluation_runs.status='invalid_annotation'` (a terminal
+    outcome with a NULL verdict, like `triage_only`/`unsupported`) rather than
+    entering repair. Satisfiability keys (`contracts.precondition`,
+    `contracts.postcondition`, `contracts.conditional.postcondition`, `return`,
+    argument/assignment errors) stay repair-owned; the classifier is not a
+    statement about correctness. The stage also runs the checker once on
+    pristine C-1, stores that log and a normalized baseline as artifacts, and
+    subtracts the baseline as a multiset, so a repository's pre-existing defects
+    are never attributed to the agent. Checker paths are normalized to
+    worktree-relative form for that comparison. The key table is pinned to
+    Checker Framework 3.42.0 and a unit test asserts every key still exists in
+    the vendored `messages.properties`. Verification re-applies the same
+    predicate to the final tree, so a cached or restored patch produced before
+    this gate cannot be reported as a repair failure.
+106. **Application rejects placements that never reach the defect flow.**
+    A placement can be checker-clean and still encode the wrong API. In
+    `cmsx-00b0d381` the synthesis idea (two ordering disciplines) was right,
+    but application annotated the grading-page flow and explicitly skipped
+    `TransactionHandler.getGradeables`, where the fix lives; repair then spent
+    four sessions on type plumbing while the runtime tests kept failing. The
+    synthesis stage now derives, from the production diff only, the methods
+    whose bodies the fix commit *modified* (pure additions and deletions are
+    excluded, so annotating a comparator the fix deletes does not count), and
+    writes them to `coverage_targets.json`. Application sees the list and must
+    place a qualifier on at least one target; `application.coverage_gate`
+    selects `enforce` (default), `warn`, or `off`. The accepted attempt writes
+    `coverage_audit.json`. Repair never receives the targets, so fixer
+    blindness is unchanged.
+107. **An override-contract error is a declaration error, not a repair
+    target.** `override.param`, `override.return`, and `override.receiver`
+    were missing from the declaration-admissibility classifier even though the
+    comment described exactly that case. A placement that puts a child
+    qualifier on an override's parameter (for example
+    `compare(@CanonicalOrder Group, @CanonicalOrder Group)` when the
+    supertype's parameter defaults to the root) therefore reached repair, whose
+    only legal edit — the parameter annotation — is frozen by the signature
+    guard. The keys are now pinned, and `CLASSIFIER_REV` moved to
+    `checker-3.42.0-v2` so bundles admitted under v1 are not reused. Baseline
+    subtraction keeps a repository's pre-existing override defects out of the
+    gate.
+108. **Verification artifacts and telemetry no longer hide failures.**
+    `snapshotXml` copied only the largest JUnit XML, so a full-suite run could
+    report `suite_failed=1` while the bundled `suite_results.xml` contained a
+    passing class. All reports from an invocation are now merged into one
+    `<testsuites>` document, and `verification_summary.json` names the failing
+    tests (`regression_failed_tests`, `suite_failed_tests`,
+    `suite_excluded_test_failures`). Patch-test matching normalizes JUnit's
+    `method()`/`method(args)[n]` display names, so a benchmark-added test is
+    no longer counted as a pre-existing suite failure. Guardrail events record
+    the violation's real category and file path instead of a hardcoded
+    `EXECUTABLE_EDIT`/null, and repair checker rows carry the invocation time
+    instead of the stage's final telemetry-flush timestamp.

@@ -362,6 +362,22 @@ interface PipelineStage<in TIn, TOut> {
  */
 class StageHaltException(message: String, cause: Throwable? = null) : RuntimeException(message, cause)
 
+/**
+ * A deterministic, non-retryable terminal outcome that is not a verification
+ * verdict. The orchestrator records [status] on `evaluation_runs` (for example
+ * `invalid_annotation`) so the sample stays queryable without pretending that
+ * verification ran and failed.
+ */
+class StageTerminalException(
+    val status: String,
+    message: String,
+    cause: Throwable? = null,
+) : RuntimeException(message, cause) {
+    companion object {
+        const val INVALID_ANNOTATION = "invalid_annotation"
+    }
+}
+
 // --- Typed Stage Inputs and Outputs ---
 
 data class IngestionInput(val benchmarkId: BenchmarkId, val repoUrl: String, val commitHash: CommitHash, val parentHash: CommitHash, val mirror: File? = null)
@@ -582,7 +598,13 @@ data class SynthesizedLattice(
     val checkerCategory: CheckerCategory,
     val helpersCount: Int = 0,
     val policyRuleCount: Int = 0,
-    val ruleCountsByCategory: Map<RuleCategory, Int> = emptyMap()
+    val ruleCountsByCategory: Map<RuleCategory, Int> = emptyMap(),
+    /**
+     * Harness-derived members the defect-fix diff modified. Application uses
+     * them as a coverage gate; repair never sees them.
+     */
+    val coverageTargetsFile: File? = null,
+    val coverageTargets: List<pipeline.validators.CoverageTarget> = emptyList()
 )
 
 data class ApplicationTarget(
@@ -597,7 +619,12 @@ data class AnnotatedRepo(
     val astAuditFile: File,
     val initialCheckerErrorsLog: File,
     val checkerErrorCount: Int,
-    val isTrivial: Boolean
+    val isTrivial: Boolean,
+    /**
+     * Durable declaration-validity evidence produced by the application gate.
+     * Null only for legacy/test values; production paths always set it.
+     */
+    val declarationValidityFile: File? = null,
 )
 
 data class BlindRepairTarget(
@@ -636,7 +663,13 @@ data class VerificationInput(
     val lattice: SynthesizedLattice,
     val annotationsPatch: File, // Applied before repair.patch
     val worktreeDir: File, // Fresh C-1 worktree owned by this stage
-    val verificationScope: VerificationScope = VerificationScope.FULL_SUITE
+    val verificationScope: VerificationScope = VerificationScope.FULL_SUITE,
+    /**
+     * Application handoff evidence, used to subtract the C-1 baseline from the
+     * final checker run. Null means the evidence is unavailable; verification
+     * then cannot classify declaration defects.
+     */
+    val declarationValidityFile: File? = null,
 )
 
 enum class EvalVerdict {

@@ -13,6 +13,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import pipeline.cas.ArtifactNames
 import pipeline.cas.CacheKeys
+import pipeline.config.CoverageGateMode
 import pipeline.config.EffectiveFreedomPolicy
 import pipeline.config.FeatureCatalog
 import pipeline.cas.CasEngine
@@ -33,13 +34,20 @@ import pipeline.ports.BuildRunner
 import pipeline.ports.DatabasePort
 import pipeline.ports.TestStatus
 import pipeline.runners.BuildMetrics
+import pipeline.runners.CheckerDiagnosticKey
+import pipeline.runners.DeclarationValidity
+import pipeline.runners.DeclarationValidityEvidence
 import pipeline.runners.qualifiedTask
 import pipeline.util.FileOps
 import pipeline.util.Git
 import pipeline.util.Hashing
 import pipeline.util.PipelineJson
 import pipeline.validators.AstGuard
+import pipeline.validators.CoverageEvaluation
+import pipeline.validators.CoverageTarget
 import pipeline.validators.FilesystemGuard
+import pipeline.validators.GuardrailViolationView
+import pipeline.validators.PlacementCoverage
 
 private val logger = KotlinLogging.logger {}
 
@@ -59,6 +67,7 @@ class ApplicationStage(
         val lattice = input.lattice
         val template = runCatching { PromptTemplates.load("application.md") }.getOrDefault("")
         val policy = ctx.config.effectiveFreedomPolicy()
+        val coverageMode = ctx.config.application.coverageGate
         val stageInput = mapOf(
             "parent" to input.target.parentHash.toString(),
             "lattice_jar_sha" to fileShaOrMissing(lattice.customQualsJar),
@@ -66,7 +75,16 @@ class ApplicationStage(
             "qualifiers" to lattice.qualifierClassNames.map { it.value }.sorted(),
             "processor" to lattice.processor,
             "checker_category" to checkerCategoryName(lattice.checkerCategory),
-        )
+        ) + if (coverageMode == CoverageGateMode.OFF) {
+            // Off is the pre-coverage pipeline: no target hash, no mode, so an
+            // existing application bundle remains reusable and the stage is
+            // byte-for-byte the behavior it had before the gate existed.
+            emptyMap()
+        } else {
+            mapOf(
+                "coverage_targets_sha" to (lattice.coverageTargetsFile?.let { fileShaOrMissing(it) } ?: "missing"),
+            )
+        }
         val configSlice = buildStageRetryConfig(ctx) + mapOf(
             "model_application" to ctx.config.model.applicationModel,
             "agent_steps_application" to ctx.config.agent.steps.application,
@@ -82,7 +100,15 @@ class ApplicationStage(
             "retry_sessions_application" to ctx.config.application.retrySessions,
             "freedom_policy" to policy.fingerprint(),
             "dependent_qualifiers" to BuiltinCheckerCatalog.enabledDependentQualifierNames(policy).sorted(),
-        )
+            // The handoff gate changes which patches are admissible. A bundle
+            // produced before the gate must never be restored as if it passed.
+            "declaration_gate_version" to DeclarationValidity.GATE_VERSION,
+            "declaration_classifier_rev" to DeclarationValidity.CLASSIFIER_REV,
+        ) + if (coverageMode == CoverageGateMode.OFF) {
+            emptyMap()
+        } else {
+            mapOf("coverage_gate" to coverageMode.name.lowercase())
+        }
         return CacheKeys.compute(ctx, stageName, stageInput, emptyList(), configSlice, template, includeSampleIdentity = !isDeterministic)
     }
 
@@ -129,6 +155,36 @@ class ApplicationStage(
         val workspace = ctx.agentWorkspaceDir.resolve("application_${ctx.runId}")
         prepareWorkspace(worktree, workspace, lattice, ctx, agentRunner.layout)
 
+        // Establish the declaration-defect baseline on pristine C-1 before any
+        // agent edit. Without it, a repository that already contains a malformed
+        // contract would be misattributed to the agent, and the reverse mistake
+        // (subtracting with stage-absolute paths) would silently disable the gate.
+        val metrics = BuildMetrics(ctx, buildRunner)
+        val baselineChecker = metrics.checker(
+            "application baseline",
+            worktree,
+            File(ctx.config.environment.checkerFrameworkHome),
+            lattice.customQualsJar,
+            lattice.processor,
+            lattice.qualifierClassNames,
+            lattice.checkerCategory,
+            ctx.config.guardrails.mode,
+        )
+        if (!baselineChecker.checkerInvoked || !baselineChecker.success) {
+            return StageResult.TransientFailure(
+                RuntimeException(
+                    "application baseline checker did not complete on pristine C-1 " +
+                        "(invoked=${baselineChecker.checkerInvoked}, success=${baselineChecker.success}); " +
+                        "cannot distinguish pre-existing declaration defects from agent output",
+                ),
+                0,
+                emptyList(),
+            )
+        }
+        val baselineMalformed = DeclarationValidity.malformed(baselineChecker.diagnostics, worktree)
+        val baselineFingerprint = DeclarationValidity.fingerprint(baselineMalformed)
+        writer.copyIn(ArtifactNames.APPLICATION_BASELINE_ERRORS, baselineChecker.diagnosticsLog)
+
         val policy = ctx.config.effectiveFreedomPolicy()
         val builtin = builtinCheckerOf(lattice)
         val basePrompt = applicationPrompt(template, lattice, ctx)
@@ -142,9 +198,22 @@ class ApplicationStage(
         var attempt = 0
         var accepted = false
         var successChanged: List<ChangedPath> = emptyList()
+        // Non-empty only when the most recent attempt was rejected for a
+        // malformed declaration. Exhaustion then terminates the run as
+        // `invalid_annotation` instead of pumping the tree into blind repair.
+        var lastMalformed: List<CheckerDiagnosticKey> = emptyList()
+        var lastCoverageEvaluation: CoverageEvaluation? = null
+        // The same simple-name set feeds the placement scanner, the coverage
+        // gate, and the prompt.
+        val qualifierSimpleNames = if (builtin != null) {
+            builtin.qualifierNames.map { it.substringAfterLast('.') }.toSet()
+        } else {
+            lattice.qualifierClassNames.map { it.simpleName }.toSet()
+        }
         val timeoutSeconds = ctx.config.agent.timeoutMs / 1000
         while (attempt < ctx.config.application.retrySessions && !accepted) {
             attempt++
+            lastMalformed = emptyList()
             val attemptStartedMs = System.currentTimeMillis()
             val effectivePrompt = if (feedback.isEmpty()) {
                 basePrompt
@@ -223,7 +292,43 @@ class ApplicationStage(
                 prepareWorkspace(worktree, workspace, lattice, ctx, agentRunner.layout)
                 continue
             }
-            val metrics = BuildMetrics(ctx, buildRunner)
+            // Coverage gate: the placement must reach a method the defect diff
+            // modified. It runs before Gradle because an off-target placement
+            // cannot be rescued by compiling it.
+            val coverageMode = ctx.config.application.coverageGate
+            val coverage = if (lattice.coverageTargets.isNotEmpty() && coverageMode != CoverageGateMode.OFF) {
+                PlacementCoverage.evaluate(
+                    worktree,
+                    changed.map { it.path },
+                    lattice.coverageTargets,
+                    qualifierSimpleNames,
+                )
+            } else {
+                null
+            }
+            lastCoverageEvaluation = coverage
+            if (coverage != null && !coverage.passed) {
+                val uncovered = coverage.uncovered.take(10).joinToString("\n") { "- ${it.display}" }
+                if (coverageMode == CoverageGateMode.ENFORCE) {
+                    feedback = "The placement did not annotate any method the defect-fix diff modified. " +
+                        "The tree was reset to clean C-1; re-apply the placement guide so at least one " +
+                        "of these members carries a qualifier:\n$uncovered"
+                    DiscardedAttemptRecorder.record(
+                        ctx, StageName.APPLICATION, attempt, attemptStartedMs, effectivePrompt,
+                        runResult.transcript, runResult, ctx.config.agent.steps.application,
+                        DiscardCheck.COVERAGE, feedback,
+                        patch = DiscardedAttemptRecorder.patchOrNull(worktree),
+                        diagnostics = coverage.targets.joinToString("\n") { it.display },
+                    )
+                    resetWorktree(worktree)
+                    prepareWorkspace(worktree, workspace, lattice, ctx, agentRunner.layout)
+                    continue
+                }
+                logger.warn {
+                    "application coverage gate (${coverageMode.name.lowercase()}): " +
+                        "${coverage.uncovered.size}/${coverage.targets.size} defect-flow targets uncovered"
+                }
+            }
             val compile = metrics.compile("application compile", worktree, lattice.toCheckerConfig())
             if (!compile.success) {
                 feedback = "Compilation of the annotated tree failed:\n" + compile.output.take(8000)
@@ -334,6 +439,7 @@ class ApplicationStage(
                 checker.warningCount,
                 checker.diagnosticsLog.absolutePath,
                 checker.timedOut,
+                createdAt = java.time.Instant.now(),
             )
             checkerDiagnostics += checker.diagnostics.map { diagnostic ->
                 CheckerDiagnosticRecord(
@@ -370,6 +476,26 @@ class ApplicationStage(
                 prepareWorkspace(worktree, workspace, lattice, ctx, agentRunner.layout)
                 continue
             }
+            // Declaration admissibility gate. The Checker is the oracle: an
+            // annotation whose expression it cannot parse (or whose placement
+            // it rejects) is Application's defect, not a body repair target.
+            val malformed = DeclarationValidity.newMalformed(checker.diagnostics, worktree, baselineMalformed)
+            if (malformed.isNotEmpty()) {
+                lastMalformed = malformed
+                feedback = DeclarationValidity.feedback(malformed)
+                DiscardedAttemptRecorder.record(
+                    ctx, StageName.APPLICATION, attempt, attemptStartedMs, effectivePrompt,
+                    runResult.transcript, runResult, ctx.config.agent.steps.application,
+                    DiscardCheck.DECLARATION_INVALID, feedback,
+                    patch = DiscardedAttemptRecorder.patchOrNull(worktree),
+                    diagnostics = malformed.joinToString("\n") {
+                        "${it.filePath}:${it.lineNumber} [${it.errorCategory}] ${it.message}"
+                    },
+                )
+                resetWorktree(worktree)
+                prepareWorkspace(worktree, workspace, lattice, ctx, agentRunner.layout)
+                continue
+            }
             if (checker.errorCount == 0) {
                 val haltMessage = "trivial application: selected checker reported zero errors"
                 DiscardedAttemptRecorder.record(
@@ -385,6 +511,15 @@ class ApplicationStage(
             accepted = true
         }
         if (!accepted) {
+            if (lastMalformed.isNotEmpty()) {
+                throw StageTerminalException(
+                    StageTerminalException.INVALID_ANNOTATION,
+                    "application emitted malformed declaration annotations after $attempt session(s): " +
+                        lastMalformed.take(10).joinToString("; ") {
+                            "${it.filePath}:${it.lineNumber} [${it.errorCategory}] ${it.message}"
+                        },
+                )
+            }
             return StageResult.TransientFailure(
                 RuntimeException("application failed after $attempt agent sessions: ${feedback.take(2000)}"),
                 stepsTaken,
@@ -395,6 +530,18 @@ class ApplicationStage(
         val patchFile = PatchManager(worktree).writePatch(stagingDir.resolve(ArtifactNames.ANNOTATIONS_PATCH))
         writer.register(ArtifactNames.ANNOTATIONS_PATCH, patchFile)
         val lastChecker = checkerRuns.last()
+        val declarationEvidence = DeclarationValidityEvidence(
+            gateVersion = DeclarationValidity.GATE_VERSION,
+            classifierRev = DeclarationValidity.CLASSIFIER_REV,
+            admissible = true,
+            baselineFingerprint = baselineFingerprint,
+            baselineMalformedKeys = baselineMalformed,
+            malformedKeys = emptyList(),
+        )
+        val declarationValidityFile = writer.writeText(
+            ArtifactNames.DECLARATION_VALIDITY,
+            PipelineJson.json.encodeToString(DeclarationValidityEvidence.serializer(), declarationEvidence),
+        )
         val auditJson = buildJsonObject {
             put("valid", JsonPrimitive(true))
             put(
@@ -403,6 +550,11 @@ class ApplicationStage(
             )
             put("violations", JsonArray(emptyList<JsonPrimitive>()))
             put("checker_error_count", JsonPrimitive(lastChecker.errorCount))
+            put("declaration_admissible", JsonPrimitive(true))
+            put("declaration_gate_version", JsonPrimitive(DeclarationValidity.GATE_VERSION))
+            put("declaration_classifier_rev", JsonPrimitive(DeclarationValidity.CLASSIFIER_REV))
+            put("baseline_malformed_declarations", JsonPrimitive(baselineMalformed.size))
+            put("malformed_declarations", JsonPrimitive(0))
             put(
                 "checker_run",
                 buildJsonObject {
@@ -426,13 +578,26 @@ class ApplicationStage(
             ArtifactNames.APPLICATION_TRANSCRIPT,
             PipelineJson.json.encodeToString(ListSerializer(AgentTranscriptEvent.serializer()), fullTranscript),
         )
+        if (ctx.config.application.coverageGate != CoverageGateMode.OFF) {
+            val coverageAuditFile = writer.writeJson(
+                ArtifactNames.COVERAGE_AUDIT,
+                buildJsonObject {
+                    put("gate", JsonPrimitive(ctx.config.application.coverageGate.name.lowercase()))
+                    put("attempt", JsonPrimitive(attempt))
+                    put("evaluated", JsonPrimitive(lastCoverageEvaluation != null))
+                    put("targets", coverageTargetsJson(lattice.coverageTargets))
+                    put("covered", coverageTargetsJson(lastCoverageEvaluation?.covered ?: emptyList()))
+                    put("uncovered", coverageTargetsJson(lastCoverageEvaluation?.uncovered ?: emptyList()))
+                },
+            )
+            logger.info {
+                "application coverage audit: targets=${lattice.coverageTargets.size} " +
+                    "covered=${lastCoverageEvaluation?.covered?.size ?: 0} " +
+                    "evaluated=${lastCoverageEvaluation != null} file=${coverageAuditFile.name}"
+            }
+        }
         val manifest = writer.buildManifest(key)
 
-        val qualifierSimpleNames = if (builtin != null) {
-            builtin.qualifierNames.map { it.substringAfterLast('.') }.toSet()
-        } else {
-            lattice.qualifierClassNames.map { it.simpleName }.toSet()
-        }
         val projection = TelemetryProjection(
             agentTurns = AgentTelemetry.turns(ctx, StageName.APPLICATION, fullTranscript),
             annotationPlacements = AnnotationScanner.scan(worktree, qualifierSimpleNames).map { placement ->
@@ -457,7 +622,7 @@ class ApplicationStage(
 
         logger.info {
             "application complete: files=${successChanged.size} initial_errors=${lastChecker.errorCount} " +
-                "transcript=${transcriptFile.name} attempts=$attempt"
+                "baseline_malformed=${baselineMalformed.size} transcript=${transcriptFile.name} attempts=$attempt"
         }
         return StageResult.Success(
             AnnotatedRepo(
@@ -466,6 +631,7 @@ class ApplicationStage(
                 initialLog,
                 lastChecker.errorCount,
                 isTrivial = false,
+                declarationValidityFile = declarationValidityFile,
             ),
             key,
             manifest,
@@ -477,11 +643,26 @@ class ApplicationStage(
         val patch = bundleDir.resolve(ArtifactNames.ANNOTATIONS_PATCH)
         val audit = bundleDir.resolve(ArtifactNames.AST_AUDIT)
         val log = bundleDir.resolve(ArtifactNames.INITIAL_CHECKER_ERRORS)
-        if (!patch.isFile || !audit.isFile || !log.isFile) return null
+        val validity = bundleDir.resolve(ArtifactNames.DECLARATION_VALIDITY)
+        if (!patch.isFile || !audit.isFile || !log.isFile || !validity.isFile) return null
+        val evidence = runCatching {
+            PipelineJson.json.decodeFromString(DeclarationValidityEvidence.serializer(), validity.readText())
+        }.getOrNull() ?: return null
+        // A bundle without matching handoff evidence must never be restored:
+        // it may predate the gate, or come from a different classifier revision.
+        if (!evidence.admissible ||
+            evidence.gateVersion != DeclarationValidity.GATE_VERSION ||
+            evidence.classifierRev != DeclarationValidity.CLASSIFIER_REV
+        ) {
+            return null
+        }
         return runCatching {
             val errorCount = PipelineJson.json.parseToJsonElement(audit.readText())
                 .jsonObject.getValue("checker_error_count").jsonPrimitive.content.toInt()
-            AnnotatedRepo(patch, audit, log, errorCount, isTrivial = false)
+            AnnotatedRepo(
+                patch, audit, log, errorCount, isTrivial = false,
+                declarationValidityFile = validity,
+            )
         }.getOrNull()
     }
 
@@ -584,8 +765,40 @@ internal fun applicationPrompt(template: String, lattice: SynthesizedLattice, ct
             "forbidden_annotation_names" to simpleAnnotationNames(forbiddenAnnotationNames(policy)).ifEmpty { "none" },
             "polymorphic_rules" to freedomVars.getValue("polymorphic_rules"),
         ) + applicationMutationRules(policy),
-    ) + polymorphicRulesSection(policy) + guardTemplateRulesSection(policy) + boundaryRulesSection(policy)
+    ) + polymorphicRulesSection(policy) + guardTemplateRulesSection(policy) + boundaryRulesSection(policy) +
+        coverageTargetsSection(lattice.coverageTargets, ctx.config.application.coverageGate)
 }
+
+/**
+ * Application is not the blind fixer, so it may see which members the defect
+ * diff modified. Repair never receives this text. The section is omitted when
+ * the gate is off or no targets could be derived.
+ */
+internal fun coverageTargetsSection(targets: List<CoverageTarget>, mode: CoverageGateMode): String {
+    if (mode == CoverageGateMode.OFF || targets.isEmpty()) return ""
+    val enforcement = if (mode == CoverageGateMode.ENFORCE) {
+        "At least one of them must receive a qualifier; otherwise the harness\n" +
+            "rejects the placement and resets the tree."
+    } else {
+        "A miss is recorded in the coverage audit but does not reset the tree."
+    }
+    val list = targets.take(12).joinToString("\n") { "- `${it.display}`" }
+    return "\n\n## Defect-flow coverage targets\n\n" +
+        "The harness derived these members from the defect's production diff. " +
+        enforcement + "\n\n" + list + "\n"
+}
+
+internal fun coverageTargetsJson(targets: List<CoverageTarget>): JsonArray =
+    JsonArray(
+        targets.map { target ->
+            buildJsonObject {
+                put("file", JsonPrimitive(target.filePath))
+                put("type", JsonPrimitive(target.typeName))
+                put("member", JsonPrimitive(target.memberName))
+                put("parameter_count", JsonPrimitive(target.parameterCount))
+            }
+        }
+    )
 
 /**
  * The application prompt states the non-triviality requirement only when
@@ -681,13 +894,13 @@ internal fun writeRunCompileScript(
     helper.setExecutable(true)
 }
 
-/** Records one guardrail event per violation; violations are treated opaquely as text. */
+/** Records one guardrail event per violation with its real category and location. */
 internal fun appendViolationEvents(
     ctx: RunContext,
     out: MutableList<GuardrailEventRecord>,
     turnIndex: Int,
     guardType: String,
-    violations: List<*>,
+    violations: List<GuardrailViolationView>,
 ) {
     violations.forEach { violation ->
         out += GuardrailEventRecord(
@@ -697,11 +910,11 @@ internal fun appendViolationEvents(
             "application",
             turnIndex,
             guardType,
-            GuardrailViolationCategory.EXECUTABLE_EDIT,
+            violation.category,
             true,
-            null,
+            violation.filePath,
             violation.toString().take(2000),
-            violation.toString().take(4000),
+            violation.message.take(4000),
             sessionIndex = turnIndex,
         )
     }

@@ -1,9 +1,17 @@
 package pipeline.stages
 
 import java.io.File
+import java.io.StringWriter
+import javax.xml.parsers.DocumentBuilderFactory
+import javax.xml.transform.OutputKeys
+import javax.xml.transform.TransformerFactory
+import javax.xml.transform.dom.DOMSource
+import javax.xml.transform.stream.StreamResult
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import org.w3c.dom.Element
 import mu.KotlinLogging
 import pipeline.cas.ArtifactNames
 import pipeline.cas.CacheKeys
@@ -16,6 +24,8 @@ import pipeline.db.TestExecutionRecord
 import pipeline.db.TestRunRecord
 import pipeline.ports.BuildRunner
 import pipeline.runners.BuildMetrics
+import pipeline.runners.DeclarationValidity
+import pipeline.runners.DeclarationValidityEvidence
 import pipeline.ports.CheckerResult
 import pipeline.ports.TestOutcome
 import pipeline.ports.TestRunResult
@@ -66,6 +76,7 @@ class VerificationStage(private val buildRunner: BuildRunner) : PipelineStage<Ve
                 if (file != null && file.isFile && file.length() > 0L) contentHashOrMissing(file) else "missing"
             },
             "verification_scope" to input.verificationScope.name.lowercase(),
+            "declaration_validity" to contentHashOrMissing(input.declarationValidityFile),
         )
         val configSlice = buildConfigSlice(ctx.build) + buildTimeoutConfig(ctx) + buildStageRetryConfig(ctx) + mapOf(
             "verification_scope" to ctx.config.verification.scope.name.lowercase(),
@@ -153,12 +164,49 @@ class VerificationStage(private val buildRunner: BuildRunner) : PipelineStage<Ve
         val checkerMissing = !checker.checkerInvoked || !checker.success
         val remainingCheckerErrors: Int? = if (checkerMissing) null else checker.errorCount
 
+        // Defense in depth: re-apply the application handoff predicate to the
+        // final tree. A cached/restored patch produced before the gate existed,
+        // or a patch that bypassed it, must not be reported as a repair failure.
+        val validityEvidence = input.declarationValidityFile?.let { file ->
+            runCatching {
+                PipelineJson.json.decodeFromString(DeclarationValidityEvidence.serializer(), file.readText())
+            }.getOrNull()
+        }
+        if (input.declarationValidityFile != null && validityEvidence == null) return StageResult.TransientFailure(
+            RuntimeException("declaration validity evidence unreadable: ${input.declarationValidityFile.absolutePath}"),
+            0,
+            emptyList(),
+        )
+        if (validityEvidence != null &&
+            (validityEvidence.gateVersion != DeclarationValidity.GATE_VERSION ||
+                validityEvidence.classifierRev != DeclarationValidity.CLASSIFIER_REV)
+        ) {
+            throw StageHaltException("declaration validity evidence version mismatch")
+        }
+        if (!checkerMissing && validityEvidence != null) {
+            val newMalformed = DeclarationValidity.newMalformed(
+                checker.diagnostics, worktree, validityEvidence.baselineMalformedKeys,
+            )
+            if (newMalformed.isNotEmpty()) {
+                throw StageTerminalException(
+                    StageTerminalException.INVALID_ANNOTATION,
+                    "final tree contains ${newMalformed.size} malformed declaration annotation(s): " +
+                        newMalformed.take(10).joinToString("; ") {
+                            "${it.filePath}:${it.lineNumber} [${it.errorCategory}] ${it.message}"
+                        },
+                )
+            }
+        }
+
         // c. Run T_reg on the tree assembled above.
         var regPassed = false
         var regEvidenceMissing = true
         var regLinkageError = false
         var regResult: TestRunResult? = null
         var regXmlName: String? = null
+        var regFailedOutcomes: List<TestOutcome> = emptyList()
+        var suiteFailedOutcomes: List<TestOutcome> = emptyList()
+        var suiteExcludedFailedOutcomes: List<TestOutcome> = emptyList()
         if (testPatchOk) {
             log.info { "Verification: running T_reg ${input.sample.regressionTest}" }
             val result = metrics.tests("regression test", worktree, testFilter = input.sample.regressionTest, checker = input.lattice.toCheckerConfig())
@@ -171,7 +219,7 @@ class VerificationStage(private val buildRunner: BuildRunner) : PipelineStage<Ve
             // (the test never actually ran) remain incomplete.
             regLinkageError = TestPatchSupport.hasLinkageFailure(result)
             regEvidenceMissing = regressionEvidenceMissing(result) || regLinkageError
-            regXmlName = snapshotXml(writer, result, ArtifactNames.TEST_RESULTS_XML, input.sample.regressionTest.testClass.value)
+            regXmlName = snapshotXmls(writer, result, ArtifactNames.TEST_RESULTS_XML)
             recordTestTelemetry(
                 ctx,
                 input,
@@ -184,6 +232,9 @@ class VerificationStage(private val buildRunner: BuildRunner) : PipelineStage<Ve
             if (result.timedOut) return StageResult.TransientFailure(
                 RuntimeException("Verification regression test timed out"), 0, emptyList()
             )
+            regFailedOutcomes = result.outcomes.filter {
+                it.status == TestStatus.FAILED || it.status == TestStatus.ERROR
+            }
             log.info { "Verification: T_reg passed=$regPassed evidenceMissing=$regEvidenceMissing outcomes=${result.outcomes.size}" }
         } else {
             // Record the missing-evidence run shape with zero counts for forensics.
@@ -217,22 +268,24 @@ class VerificationStage(private val buildRunner: BuildRunner) : PipelineStage<Ve
             // a failing one must not turn TYPE_SUCCESS_RUNTIME_FAIL into
             // SUITE_FAILURE.
             val patchTests = testsAddedByPatch(input.sample.testPatchFile)
+            val excludedSuiteOutcomes = suiteResult.outcomes.filter {
+                isSuiteExcluded(it, input.sample.regressionTest, regressionDisplayName, patchTests)
+            }
             val filtered = suiteResult.outcomes.filterNot {
-                val isPatched = TestCoordinate(it.testClass, it.testMethod) in patchTests
-                isPatched || (
-                    it.testClass == input.sample.regressionTest.testClass &&
-                        (
-                            it.testMethod == input.sample.regressionTest.testMethod ||
-                                (regressionDisplayName != null && it.testMethod == regressionDisplayName)
-                            )
-                    )
+                isSuiteExcluded(it, input.sample.regressionTest, regressionDisplayName, patchTests)
+            }
+            suiteFailedOutcomes = filtered.filter {
+                it.status == TestStatus.FAILED || it.status == TestStatus.ERROR
+            }
+            suiteExcludedFailedOutcomes = excludedSuiteOutcomes.filter {
+                it.status == TestStatus.FAILED || it.status == TestStatus.ERROR
             }
             suiteExecuted = filtered.count { it.status != TestStatus.SKIPPED }
             suiteFailed = filtered.count { it.status == TestStatus.FAILED || it.status == TestStatus.ERROR }
-            // Apply the same evidence rule as T_reg, using raw outcomes to
-            // retain failures from the excluded regression test as evidence.
-            // A linkage marker in a patch-added test is not evidence about the
-            // pre-existing suite, so screen the filtered outcomes only.
+            // Apply the same evidence rule as T_reg, but only to the filtered
+            // outcomes: patch-added tests are excluded from the pre-existing
+            // suite by design (requirement 7), so a marker in one of them must
+            // not demote the whole suite to missing evidence.
             suiteLinkageError = TestPatchSupport.hasLinkageFailure(filtered)
             suiteReportMissing = suiteEvidenceMissing(
                 suiteResult,
@@ -240,7 +293,7 @@ class VerificationStage(private val buildRunner: BuildRunner) : PipelineStage<Ve
                 regressionTestFailed = !regPassed
             ) || suiteLinkageError
             suitePassed = if (suiteReportMissing || suiteExecuted == 0) null else suiteFailed == 0
-            suiteXmlName = snapshotXml(writer, suiteResult, ArtifactNames.SUITE_RESULTS_XML, preferredClass = null)
+            suiteXmlName = snapshotXmls(writer, suiteResult, ArtifactNames.SUITE_RESULTS_XML)
             // Record telemetry on the filtered (non-regression) outcomes; T_reg
             // is excluded from the pre-existing-suite counts entirely.
             val removedRegression = suiteResult.outcomes.size - filtered.size
@@ -311,8 +364,14 @@ class VerificationStage(private val buildRunner: BuildRunner) : PipelineStage<Ve
             put("regression_passed_count", JsonPrimitive(regCounts?.first ?: 0))
             put("regression_failed_count", JsonPrimitive(regCounts?.second ?: 0))
             put("regression_skipped_count", JsonPrimitive(regCounts?.third ?: 0))
+            put("regression_failed_tests", failedTestsJson(regFailedOutcomes))
             put("suite_executed", JsonPrimitive(suiteExecuted))
             put("suite_failed", JsonPrimitive(suiteFailed))
+            put("suite_failed_tests", failedTestsJson(suiteFailedOutcomes))
+            // Benchmark tests added by the fix commit that failed in the full
+            // suite. They are excluded from `suiteFailed` by design, but their
+            // names are the most direct evidence that the bug is not fixed.
+            put("suite_excluded_test_failures", failedTestsJson(suiteExcludedFailedOutcomes))
             put("regression_xml", JsonPrimitive(regXmlName ?: ""))
             if (suiteXmlName != null) put("suite_xml", JsonPrimitive(suiteXmlName))
             put("diagnostics_log", JsonPrimitive(ArtifactNames.FINAL_CHECKER_ERRORS))
@@ -410,27 +469,30 @@ class VerificationStage(private val buildRunner: BuildRunner) : PipelineStage<Ve
      * XML prefers the largest report. With none, writes a wrapper file so the
      * artifact name still exists and the missing evidence is explicit.
      */
-    private fun snapshotXml(
+    /**
+     * Snapshots every JUnit XML produced by one invocation.
+     *
+     * Copying only the largest file silently dropped small suites — a full-suite
+     * run could report `suite_failed=1` while the bundled XML contained only a
+     * passing class (cmsx-00b0d381). Multiple reports are merged into one
+     * `<testsuites>` document; a single report is copied byte-for-byte.
+     */
+    private fun snapshotXmls(
         writer: StageArtifactWriter,
         result: TestRunResult,
         artifactName: String,
-        preferredClass: String?
     ): String {
         val candidates = result.xmlPaths.filter { it.isFile }
-        val chosen = when {
-            candidates.isEmpty() -> null
-            candidates.size == 1 -> candidates.first()
-            preferredClass != null -> candidates.firstOrNull {
-                it.name.contains(preferredClass.substringAfterLast('.')) ||
-                    runCatching { it.readText().contains(preferredClass) }.getOrDefault(false)
-            } ?: candidates.first()
-            else -> candidates.maxByOrNull { it.length() }
+        if (candidates.isEmpty()) {
+            return writer.writeText(
+                artifactName,
+                "<missing>no JUnit XML produced by this invocation</missing>"
+            ).name
         }
-        return if (chosen != null) {
-            writer.copyIn(artifactName, chosen).name
-        } else {
-            writer.writeText(artifactName, "<missing>no JUnit XML produced by this invocation</missing>").name
+        if (candidates.size == 1) {
+            return writer.copyIn(artifactName, candidates.first()).name
         }
+        return writer.writeText(artifactName, mergeJUnitXmls(candidates)).name
     }
 
     private suspend fun recordCheckerTelemetry(
@@ -455,7 +517,8 @@ class VerificationStage(private val buildRunner: BuildRunner) : PipelineStage<Ve
             errorCount = checker.errorCount,
             warningCount = checker.warningCount,
             diagnosticsLogPath = diagnosticsLogPath,
-            timedOut = checker.timedOut
+            timedOut = checker.timedOut,
+            createdAt = java.time.Instant.now(),
         )
         val checkerName = input.lattice.processor.substringAfterLast('.')
         val diagnostics = checker.diagnostics.map { diagnostic ->
@@ -605,6 +668,53 @@ class VerificationStage(private val buildRunner: BuildRunner) : PipelineStage<Ve
          * type-only fix is reported as TYPE_SUCCESS_RUNTIME_FAIL rather than
          * SUITE_FAILURE.
          */
+        /**
+         * JUnit 5 reports parameterless tests as `name()` and parameterized
+         * invocations as `name(...)[1]`, while a test patch declares the bare
+         * method name. Normalizing both sides is what keeps a patch-added
+         * benchmark test from being counted as a pre-existing suite failure
+         * (cmsx-00b0d381: `rowsByStudent_returnsRowsOrderedByNetId()`).
+         */
+        internal fun normalizeTestMethodName(raw: String): String {
+            val trimmed = raw.trim()
+            // JUnit's default display name is `method()` or `method(args)[n]`.
+            // Only strip that shape: a custom @DisplayName such as
+            // "rows grouped by (netid)" must survive unchanged.
+            val invocation = Regex("""^([A-Za-z_$][\w$]*)\(.*\)(?:\[\d+])?$""").find(trimmed)
+            if (invocation != null) return invocation.groupValues[1]
+            val indexed = Regex("""^([A-Za-z_$][\w$]*)\[\d+]$""").find(trimmed)
+            return indexed?.groupValues?.get(1) ?: trimmed
+        }
+
+        internal fun isSuiteExcluded(
+            outcome: TestOutcome,
+            regression: TestCoordinate,
+            regressionDisplayName: String?,
+            patchTests: Set<TestCoordinate>,
+        ): Boolean {
+            val normalized = normalizeTestMethodName(outcome.testMethod)
+            val isPatched = TestCoordinate(outcome.testClass, normalized) in patchTests
+            val isRegression = outcome.testClass == regression.testClass &&
+                (
+                    normalized == normalizeTestMethodName(regression.testMethod) ||
+                        (regressionDisplayName != null &&
+                            normalized == normalizeTestMethodName(regressionDisplayName))
+                    )
+            return isPatched || isRegression
+        }
+
+        internal fun failedTestsJson(outcomes: List<TestOutcome>): JsonArray =
+            JsonArray(
+                outcomes.map { outcome ->
+                    buildJsonObject {
+                        put("class", JsonPrimitive(outcome.testClass.value))
+                        put("method", JsonPrimitive(outcome.testMethod))
+                        put("status", JsonPrimitive(outcome.status.name.lowercase()))
+                        put("message", JsonPrimitive(outcome.failureMessage?.take(500) ?: ""))
+                    }
+                }
+            )
+
         internal fun testsAddedByPatch(patchFile: File): Set<TestCoordinate> {
             if (!patchFile.isFile) return emptySet()
             val tests = linkedSetOf<TestCoordinate>()
@@ -687,4 +797,52 @@ class VerificationStage(private val buildRunner: BuildRunner) : PipelineStage<Ve
             else -> EvalVerdict.VERIFICATION_MISSING
         }
     }
+}
+
+/**
+ * Merges JUnit reports into one `<testsuites>` document.
+ *
+ * Kept top-level so the artifact policy is testable without constructing a
+ * stage: the previous single-largest-file snapshot silently dropped failures
+ * from smaller suites.
+ */
+internal fun mergeJUnitXmls(files: List<File>): String {
+    val factory = DocumentBuilderFactory.newInstance().apply {
+        isNamespaceAware = false
+        runCatching { setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) }
+        runCatching { setFeature("http://xml.org/sax/features/external-general-entities", false) }
+        runCatching { setFeature("http://xml.org/sax/features/external-parameter-entities", false) }
+    }
+    val builder = factory.newDocumentBuilder()
+    val doc = builder.newDocument()
+    val root = doc.createElement("testsuites")
+    doc.appendChild(root)
+    files.forEach { file ->
+        val parsed = runCatching { builder.parse(file) }.getOrNull() ?: return@forEach
+        val parsedRoot = parsed.documentElement ?: return@forEach
+        when (parsedRoot.tagName) {
+            "testsuite" -> root.appendChild(doc.importNode(parsedRoot, true))
+            "testsuites" -> {
+                val children = parsedRoot.childNodes
+                for (i in 0 until children.length) {
+                    val child = children.item(i)
+                    if (child is Element && child.tagName == "testsuite") {
+                        root.appendChild(doc.importNode(child, true))
+                    }
+                }
+            }
+        }
+    }
+    // Never replace a readable report with an empty document: if every
+    // candidate was malformed, keep the largest file as the best evidence.
+    if (!root.hasChildNodes()) {
+        return files.maxByOrNull { it.length() }?.let { runCatching { it.readText() }.getOrNull() }
+            ?: "<testsuites/>"
+    }
+    val transformer = TransformerFactory.newInstance().newTransformer()
+    transformer.setOutputProperty(OutputKeys.OMIT_XML_DECLARATION, "no")
+    transformer.setOutputProperty(OutputKeys.INDENT, "no")
+    val out = StringWriter()
+    transformer.transform(DOMSource(doc), StreamResult(out))
+    return out.toString()
 }

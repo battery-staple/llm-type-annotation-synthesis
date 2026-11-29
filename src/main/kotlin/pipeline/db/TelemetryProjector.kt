@@ -2,8 +2,14 @@ package pipeline.db
 
 import java.sql.Connection
 import java.sql.Types
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
 
 object TelemetryProjector {
+    /** Matches SQLite's `CURRENT_TIMESTAMP` shape (`YYYY-MM-DD HH:MM:SS`, UTC). */
+    private val CHECKER_RUN_TIMESTAMP: DateTimeFormatter =
+        DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
+
     fun project(connection: Connection, p: TelemetryProjection) {
         insertSynthesisRun(connection, p.synthesisRun)
         p.qualifiers.forEach { insertQualifier(connection, it) }
@@ -171,8 +177,9 @@ object TelemetryProjector {
         c.prepareStatement(
             """INSERT OR REPLACE INTO checker_runs
                (checker_run_id, run_id, step_id, stage, attempt_number, processor, checker_category,
-                quals, exit_code, success, checker_invoked, error_count, warning_count, diagnostics_log_path, timed_out)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"""
+                quals, exit_code, success, checker_invoked, error_count, warning_count, diagnostics_log_path, timed_out,
+                created_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,COALESCE(?, CURRENT_TIMESTAMP))"""
         ).use { s ->
             s.setString(1, r.checkerRunId)
             s.setString(2, r.runId.value)
@@ -189,6 +196,11 @@ object TelemetryProjector {
             s.setInt(13, r.warningCount)
             s.setString(14, r.diagnosticsLogPath)
             s.setInt(15, if (r.timedOut) 1 else 0)
+            if (r.createdAt == null) {
+                s.setNull(16, Types.VARCHAR)
+            } else {
+                s.setString(16, CHECKER_RUN_TIMESTAMP.format(r.createdAt.atOffset(ZoneOffset.UTC)))
+            }
             s.executeUpdate()
         }
     }
