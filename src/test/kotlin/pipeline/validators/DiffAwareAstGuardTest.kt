@@ -5,6 +5,7 @@ import kotlin.test.Test
 import kotlin.test.assertTrue
 import pipeline.cas.ChangedPath
 import pipeline.stages.CastPolicy
+import pipeline.stages.DeclarationAnnotationPolicy
 import pipeline.stages.GuardrailViolationCategory
 import pipeline.stages.LocalAnnotationPolicy
 
@@ -509,6 +510,121 @@ class DiffAwareAstGuardTest {
         assertTrue(
             addedResult.violations.any { it.category == GuardrailViolationCategory.SIGNATURE_TAMPERING },
             "expected SIGNATURE_TAMPERING, got: ${addedResult.violations}"
+        )
+    }
+
+    // --- Application-added declaration-annotation policy ---
+
+    private val cleanDeclFoo = """
+        package com.example;
+
+        public class Foo {
+            private String name;
+
+            public String greet(String name) {
+                return "hello " + name;
+            }
+        }
+    """.trimIndent()
+
+    private val annotatedDeclFoo = """
+        package com.example;
+
+        public class Foo {
+            @authorized
+            private String name;
+
+            public String greet(@authorized String name) {
+                return "hello " + name;
+            }
+        }
+    """.trimIndent()
+
+    /** Commits clean C-1 first, then the annotated baseline, so HEAD^ is the clean tree. */
+    private fun annotatedRepo(clean: String, annotated: String): File {
+        val dir = GitRepos.tempDir("diffaware-declaration")
+        GitRepos.init(dir, mapOf(fooPath to clean))
+        dir.resolve(fooPath).writeText(annotated)
+        GitRepos.runGit(dir, "add", "-A")
+        // Keep HEAD^ available even when the clean and annotated trees are
+        // identical (the clean-C-1 annotation-removal test).
+        GitRepos.runGit(dir, "commit", "--allow-empty", "--no-gpg-sign", "-q", "-m", "annotated baseline")
+        return dir
+    }
+
+    @Test
+    fun `application-added policy allows removing application annotations but frozen rejects it`() {
+        val dir = annotatedRepo(cleanDeclFoo, annotatedDeclFoo)
+        modify(dir, fooPath, cleanDeclFoo)
+
+        val applicationAdded = DiffAwareAstGuard.validate(
+            dir, mainChange(dir), "HEAD", LocalAnnotationPolicy.FROZEN,
+            declarationAnnotationPolicy = DeclarationAnnotationPolicy.APPLICATION_ADDED,
+        )
+        assertTrue(
+            applicationAdded.valid,
+            "removing application-added declaration annotations must pass: ${applicationAdded.violations}"
+        )
+        assertTrue(
+            applicationAdded.auditJson.contains("\"declaration_annotation_policy\":\"application_added\""),
+            "audit JSON must record the effective declaration-annotation policy: ${applicationAdded.auditJson}"
+        )
+
+        val frozenDir = annotatedRepo(cleanDeclFoo, annotatedDeclFoo)
+        modify(frozenDir, fooPath, cleanDeclFoo)
+        val frozen = DiffAwareAstGuard.validate(
+            frozenDir, mainChange(frozenDir), "HEAD", LocalAnnotationPolicy.FROZEN,
+        )
+        assertTrue(!frozen.valid, "frozen policy must reject removing a declaration annotation")
+        assertTrue(
+            frozen.violations.any { it.category == GuardrailViolationCategory.SIGNATURE_TAMPERING },
+            "expected SIGNATURE_TAMPERING, got: ${frozen.violations}"
+        )
+        assertTrue(
+            frozen.auditJson.contains("\"declaration_annotation_policy\":\"frozen\""),
+            "audit JSON must record the frozen default: ${frozen.auditJson}"
+        )
+    }
+
+    @Test
+    fun `removing an annotation present in clean C-1 is rejected under both policies`() {
+        val cleanWithDeprecated = cleanDeclFoo.replace(
+            "private String name;", "@Deprecated\n    private String name;"
+        )
+        val modified = cleanDeclFoo
+
+        DeclarationAnnotationPolicy.entries.forEach { policy ->
+            val dir = annotatedRepo(cleanWithDeprecated, cleanWithDeprecated)
+            modify(dir, fooPath, modified)
+
+            val result = DiffAwareAstGuard.validate(
+                dir, mainChange(dir), "HEAD", LocalAnnotationPolicy.FROZEN,
+                declarationAnnotationPolicy = policy,
+            )
+            assertTrue(!result.valid, "clean C-1 annotation removal must be rejected under $policy")
+            assertTrue(
+                result.violations.any { it.category == GuardrailViolationCategory.SIGNATURE_TAMPERING },
+                "expected SIGNATURE_TAMPERING under $policy, got: ${result.violations}"
+            )
+        }
+    }
+
+    @Test
+    fun `adding a declaration-annotation name application never used is rejected`() {
+        val dir = annotatedRepo(cleanDeclFoo, annotatedDeclFoo)
+        modify(dir, fooPath, annotatedDeclFoo.replace(
+            "private String name;", "@brandNew\n    private String name;"
+        ))
+
+        val result = DiffAwareAstGuard.validate(
+            dir, mainChange(dir), "HEAD", LocalAnnotationPolicy.FROZEN,
+            declarationAnnotationPolicy = DeclarationAnnotationPolicy.APPLICATION_ADDED,
+        )
+
+        assertTrue(!result.valid, "a brand-new declaration-annotation name must be rejected")
+        assertTrue(
+            result.violations.any { it.category == GuardrailViolationCategory.SIGNATURE_TAMPERING },
+            "expected SIGNATURE_TAMPERING, got: ${result.violations}"
         )
     }
 }

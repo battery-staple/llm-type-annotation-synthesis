@@ -60,7 +60,8 @@ class RepairStage(
         // template: an edit to either must fork the repair cache.
         val promptContent = template +
             repairLocalVariableRule(ctx.config.repair.localVariableAnnotations) +
-            repairCastRule(ctx.config.repair.castPolicy)
+            repairCastRule(ctx.config.repair.castPolicy) +
+            repairDeclarationAnnotationRule(ctx.config.repair.declarationAnnotations)
         val stageInput = mapOf(
             "parent" to input.target.parentHash.toString(),
             "annotations_patch_sha" to fileShaOrMissing(input.annotationsPatch),
@@ -80,6 +81,7 @@ class RepairStage(
             "max_checker_invocations" to ctx.config.agent.maxCheckerInvocations,
             "local_variable_annotations" to ctx.config.repair.localVariableAnnotations.name.lowercase(),
             "cast_policy" to ctx.config.repair.castPolicy.name.lowercase(),
+            "declaration_annotations" to ctx.config.repair.declarationAnnotations.name.lowercase(),
             "guardrails_mode" to ctx.config.guardrails.mode.name.lowercase(),
             "production_roots" to ctx.productionRoots.sorted(),
             "test_roots" to ctx.testRoots.sorted(),
@@ -246,7 +248,9 @@ class RepairStage(
                 ctx.config.repair.localVariableAnnotations,
                 ctx.productionRoots,
                 ctx.testRoots,
-                ctx.config.repair.castPolicy
+                ctx.config.repair.castPolicy,
+                declarationAnnotationPolicy = ctx.config.repair.declarationAnnotations,
+                cleanRef = "HEAD^"
             )
             lastAuditValid = pathAudit.valid && repairAudit.valid
             lastAuditViolations = violationTexts(pathAudit.violations) + violationTexts(repairAudit.violations)
@@ -366,6 +370,10 @@ class RepairStage(
                 JsonPrimitive(ctx.config.repair.localVariableAnnotations.name.lowercase()),
             )
             put("cast_policy", JsonPrimitive(ctx.config.repair.castPolicy.name.lowercase()))
+            put(
+                "declaration_annotations",
+                JsonPrimitive(ctx.config.repair.declarationAnnotations.name.lowercase()),
+            )
             put(
                 "guard_types",
                 JsonArray(lastAuditGuardTypes.map { JsonPrimitive(it) }),
@@ -780,8 +788,13 @@ internal fun writeRunCheckerScript(
     checker: CheckerConfig,
     ctx: RunContext,
     layout: AgentLayout = AgentLayout.HOST,
+    counterSubdir: String = "",
 ) {
     val max = ctx.config.agent.maxCheckerInvocations
+    // Application and repair run separate agent sessions with independent
+    // budgets; a shared counter would let application self-checks consume every
+    // invocation repair is allowed to make.
+    val counterDir = if (counterSubdir.isBlank()) layout.counterDir else "${layout.counterDir}/$counterSubdir"
     val script = workspace.resolve("run-checker.sh")
     script.writeText(
         """
@@ -789,7 +802,7 @@ internal fun writeRunCheckerScript(
         # Agent-side selected-checker entrypoint (budget-enforced). Not part of the audited diff.
         set -u
         SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-        COUNT_DIR="${layout.counterDir}"
+        COUNT_DIR="$counterDir"
         MAX=$max
         mkdir -p "${'$'}COUNT_DIR"
         COUNT_FILE="${'$'}COUNT_DIR/count"
@@ -848,6 +861,7 @@ internal fun repairPromptValues(
     "max_checker_invocations" to config.agent.maxCheckerInvocations.toString(),
     "local_variable_rule" to repairLocalVariableRule(config.repair.localVariableAnnotations),
     "cast_rule" to repairCastRule(config.repair.castPolicy),
+    "declaration_annotation_rule" to repairDeclarationAnnotationRule(config.repair.declarationAnnotations),
     "production_roots" to pipeline.validators.SourceRoots.display(productionRoots),
     "production_globs" to pipeline.validators.SourceRoots.displayGlobs(productionRoots),
 )
@@ -870,6 +884,21 @@ internal fun repairLocalVariableRule(policy: LocalAnnotationPolicy): String = wh
             "  rewrite type-use qualifiers on local-variable types inside method bodies;\n" +
             "  declarations, signatures, fields, and headers stay frozen. Qualifiers on\n" +
             "  cast expressions inside method bodies are governed by the cast rule below."
+}
+
+/** Whole clause injected into the repair prompt for the configured declaration-annotation policy. */
+internal fun repairDeclarationAnnotationRule(policy: DeclarationAnnotationPolicy): String = when (policy) {
+    DeclarationAnnotationPolicy.FROZEN ->
+        "- Declaration annotations are frozen: NEVER add, remove, move, or rewrite an\n" +
+            "  annotation on a declaration (type, method, constructor, field, parameter, or\n" +
+            "  type parameter), including type-use annotations written there."
+    DeclarationAnnotationPolicy.APPLICATION_ADDED ->
+        "- You MAY remove or rewrite a declaration annotation that application added.\n" +
+            "  NEVER remove or change an annotation that was already present in clean C-1:\n" +
+            "  those annotations stay frozen. Do not add a declaration-annotation name\n" +
+            "  application did not already use. If a contract is false, remove or correct\n" +
+            "  it rather than adding casts or code to satisfy it. `@SuppressWarnings` and\n" +
+            "  other suppressions remain forbidden."
 }
 
 /** Whole clause injected into the repair prompt for the configured cast policy. */

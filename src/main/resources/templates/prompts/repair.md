@@ -44,13 +44,15 @@ Qualifiers in play: {{qualifier_names}}
 Qualifier jar: {{custom_quals_jar_path}}
 Maximum checker runs: {{max_checker_invocations}}
 
-## The annotated baseline is frozen
+## The annotated baseline is frozen, with policy exceptions
 
-The tree you start from is the current annotation set. Every declaration in it
-is immutable. You may change **only statements and expressions inside method
-bodies**.
+The tree you start from is the current annotation set. Declarations are frozen
+unless one of the policies below explicitly allows an edit. You may change
+**only statements and expressions inside method bodies** unless a policy below
+allows more.
 
 {{local_variable_rule}}
+{{declaration_annotation_rule}}
 - NEVER change signatures, declarations, class/interface/enum headers, `throws`
   clauses, type parameters, field declarations, field initializers, or
   static/instance initializers.

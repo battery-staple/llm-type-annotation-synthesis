@@ -11,9 +11,17 @@ import pipeline.config.RepairSection
 class RepairPromptTest {
 
     /** Render through the same values builder the stage uses, so config plumbing is covered. */
-    private fun render(local: LocalAnnotationPolicy, cast: CastPolicy): String {
+    private fun render(
+        local: LocalAnnotationPolicy,
+        cast: CastPolicy,
+        declaration: DeclarationAnnotationPolicy = DeclarationAnnotationPolicy.FROZEN,
+    ): String {
         val config = ProjectConfig().copy(
-            repair = RepairSection(localVariableAnnotations = local, castPolicy = cast),
+            repair = RepairSection(
+                localVariableAnnotations = local,
+                castPolicy = cast,
+                declarationAnnotations = declaration,
+            ),
         )
         val checker = CheckerConfig(
             File("/nonexistent/prompt-test-quals.jar"),
@@ -35,17 +43,48 @@ class RepairPromptTest {
     private val castRuleOwnsCastQualifiers = "Qualifiers on cast expressions inside method bodies are governed by the cast rule below."
     private val frozenCastRule = "NEVER add a type-annotated cast"
     private val allowedCastRule = "Casts are a last resort: first change method-body logic so the qualifier"
+    private val frozenDeclarationRule = "Declaration annotations are frozen"
+    private val applicationAddedDeclarationRule = "You MAY remove or rewrite a declaration annotation that application added"
 
     /** Collapse wrapping and indentation so prose checks survive harmless reformatting. */
     private fun String.normalized(): String = replace(Regex("\\s+"), " ")
 
     @Test
-    fun `template leaves both policy clauses to the renderer`() {
+    fun `template leaves all policy clauses to the renderer`() {
         val template = PromptTemplates.load("repair.md")
         assertTrue("{{local_variable_rule}}" in template)
         assertTrue("{{cast_rule}}" in template)
+        assertTrue("{{declaration_annotation_rule}}" in template)
         assertFalse("castNonNull" in template, "the cast ban must not be hard-coded in the template")
         assertFalse("local-variable types" in template, "the local rule must not be hard-coded in the template")
+    }
+
+    @Test
+    fun `frozen declaration annotations rule forbids every edit`() {
+        val prompt = render(
+            LocalAnnotationPolicy.FROZEN,
+            CastPolicy.FROZEN,
+            DeclarationAnnotationPolicy.FROZEN,
+        )
+        assertTrue(frozenDeclarationRule in prompt.normalized(), prompt)
+        assertTrue("NEVER add, remove, move, or rewrite an annotation on a declaration" in prompt.normalized(), prompt)
+        assertFalse(applicationAddedDeclarationRule in prompt, prompt)
+    }
+
+    @Test
+    fun `application-added declaration rule frees only application annotations`() {
+        val prompt = render(
+            LocalAnnotationPolicy.FROZEN,
+            CastPolicy.FROZEN,
+            DeclarationAnnotationPolicy.APPLICATION_ADDED,
+        )
+        assertTrue(applicationAddedDeclarationRule in prompt.normalized(), prompt)
+        assertTrue("NEVER remove or change an annotation that was already present in clean C-1" in prompt.normalized(), prompt)
+        assertTrue("Do not add a declaration-annotation name application did not already use" in prompt.normalized(), prompt)
+        assertTrue("If a contract is false, remove or correct it" in prompt.normalized(), prompt)
+        assertFalse(frozenDeclarationRule in prompt, prompt)
+        // Suppressions stay forbidden under both policies.
+        assertTrue("`@SuppressWarnings` and other suppressions remain forbidden" in prompt.normalized(), prompt)
     }
 
     @Test
@@ -143,18 +182,24 @@ class RepairPromptTest {
     }
 
     @Test
-    fun `all four combinations fully substitute the placeholders`() {
+    fun `every policy combination fully substitutes the placeholders`() {
         for (local in LocalAnnotationPolicy.entries) {
             for (cast in CastPolicy.entries) {
-                val prompt = render(local, cast)
-                assertFalse("{{" in prompt, "unsubstituted placeholder for $local/$cast: $prompt")
-                assertFalse("}}" in prompt, "unsubstituted placeholder for $local/$cast: $prompt")
-                assertTrue(repairLocalVariableRule(local) in prompt, "local rule missing for $local/$cast")
-                assertTrue(repairCastRule(cast) in prompt, "cast rule missing for $local/$cast")
-                assertTrue(castRuleOwnsCastQualifiers in prompt.normalized(), "cast qualifiers must defer to the cast rule for $local/$cast")
-                assertTrue(scopedLocalTypeArgs in prompt.normalized(), "local rule must scope type args to declarations for $local/$cast")
-                assertFalse(unscopedLocalTypeArgs in prompt, "unscoped type-argument ban for $local/$cast: $prompt")
-                assertFalse(blanketQualifierBan in prompt, "blanket qualifier ban for $local/$cast: $prompt")
+                for (declaration in DeclarationAnnotationPolicy.entries) {
+                    val prompt = render(local, cast, declaration)
+                    assertFalse("{{" in prompt, "unsubstituted placeholder for $local/$cast/$declaration: $prompt")
+                    assertFalse("}}" in prompt, "unsubstituted placeholder for $local/$cast/$declaration: $prompt")
+                    assertTrue(repairLocalVariableRule(local) in prompt, "local rule missing for $local/$cast/$declaration")
+                    assertTrue(repairCastRule(cast) in prompt, "cast rule missing for $local/$cast/$declaration")
+                    assertTrue(
+                        repairDeclarationAnnotationRule(declaration) in prompt,
+                        "declaration rule missing for $local/$cast/$declaration",
+                    )
+                    assertTrue(castRuleOwnsCastQualifiers in prompt.normalized(), "cast qualifiers must defer to the cast rule for $local/$cast/$declaration")
+                    assertTrue(scopedLocalTypeArgs in prompt.normalized(), "local rule must scope type args to declarations for $local/$cast/$declaration")
+                    assertFalse(unscopedLocalTypeArgs in prompt, "unscoped type-argument ban for $local/$cast/$declaration: $prompt")
+                    assertFalse(blanketQualifierBan in prompt, "blanket qualifier ban for $local/$cast/$declaration: $prompt")
+                }
             }
         }
     }

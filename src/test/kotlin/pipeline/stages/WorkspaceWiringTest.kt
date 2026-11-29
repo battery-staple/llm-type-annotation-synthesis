@@ -36,6 +36,18 @@ class WorkspaceWiringTest {
             prepareWorkspace(worktree, workspace, lattice(root), ctx)
 
             assertTrue(workspace.resolve("run-compile.sh").canExecute())
+            assertTrue(workspace.resolve("run-checker.sh").canExecute())
+            assertTrue(
+                workspace.resolve("run-checker.sh").readText()
+                    .contains("COUNT_DIR=\"\$SCRIPT_DIR/../.checker-invocations/application\""),
+                "application self-checks must use a budget separate from repair",
+            )
+            // Both helpers are agent-side tooling, never part of the audited diff.
+            assertTrue("run-checker.sh" in ApplicationStage.MIRROR_EXCLUDES)
+            val mirrored = root.resolve("scratch/application_mirror").apply { mkdirs() }
+            FileOps.mirrorTreeInto(workspace, mirrored, ApplicationStage.MIRROR_EXCLUDES)
+            assertFalse(mirrored.resolve("run-checker.sh").exists(), "the checker helper must be excluded")
+            assertFalse(mirrored.resolve("run-compile.sh").exists(), "the compile helper must be excluded")
             assertSnapshot(workspace)
             assertInitScriptBeside(workspace)
 

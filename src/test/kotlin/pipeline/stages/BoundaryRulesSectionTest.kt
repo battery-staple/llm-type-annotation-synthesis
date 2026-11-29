@@ -47,6 +47,7 @@ class BoundaryRulesSectionTest {
                 "qualifier_names" to "@A, @B",
                 "qualifier_import_prefixes" to "example.quals",
                 "custom_quals_jar_path" to ".agent-libs/custom-quals.jar",
+                "max_checker_invocations" to "20",
                 "non_triviality_requirement" to nonTrivialityRequirement(false),
                 "production_globs" to "src/**",
                 "test_globs" to "test/**",

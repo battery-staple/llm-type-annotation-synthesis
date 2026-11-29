@@ -4,6 +4,7 @@ import java.io.File
 import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
@@ -17,11 +18,16 @@ import pipeline.db.StepTrajectoryRecord
 import pipeline.db.TelemetryProjection
 import pipeline.ports.BuildResult
 import pipeline.ports.BuildRunner
+import pipeline.ports.CheckerDiagnostic
 import pipeline.ports.CheckerResult
 import pipeline.ports.DatabasePort
 import pipeline.ports.TestOutcome
 import pipeline.ports.TestRunResult
 import pipeline.ports.TestStatus
+import pipeline.runners.CheckerDiagnosticKey
+import pipeline.runners.DeclarationValidity
+import pipeline.runners.DeclarationValidityEvidence
+import pipeline.runners.key
 import pipeline.util.Git
 import pipeline.util.PipelineJson
 
@@ -98,7 +104,13 @@ class VerificationStageApplicationTest {
         database = RecordingDatabase()
     )
 
-    private fun cleanRunner(tmp: File, log: File, onTests: (File) -> Unit, linkage: Boolean): BuildRunner =
+    private fun cleanRunner(
+        tmp: File,
+        log: File,
+        onTests: (File) -> Unit,
+        linkage: Boolean,
+        diagnostics: List<CheckerDiagnostic> = emptyList(),
+    ): BuildRunner =
         object : BuildRunner {
             override suspend fun compile(
                 worktreeDir: File,
@@ -146,9 +158,9 @@ class VerificationStageApplicationTest {
                 success = true,
                 exitCode = 0,
                 checkerInvoked = true,
-                errorCount = 0,
+                errorCount = diagnostics.size,
                 warningCount = 0,
-                diagnostics = emptyList(),
+                diagnostics = diagnostics,
                 diagnosticsLog = log
             )
         }
@@ -186,6 +198,39 @@ class VerificationStageApplicationTest {
         annotationsPatch = newPatch(tmp, "annotations.patch"),
         worktreeDir = repo,
         verificationScope = VerificationScope.REGRESSION_ONLY
+    )
+
+    /**
+     * A satisfiability diagnostic whose only fix is a declaration edit. Blind
+     * repair cannot reach it, so it must be attributed to application.
+     */
+    private fun declarationOwnedDiagnostic(line: Int = 12) = CheckerDiagnostic(
+        filePath = "src/main/java/com/example/App.java",
+        lineNumber = line,
+        severity = "error",
+        errorCategory = "contracts.postcondition",
+        message = "postcondition is not satisfied on every return path",
+    )
+
+    private fun evidenceFile(
+        tmp: File,
+        baselineDeclarationOwned: List<CheckerDiagnosticKey> = emptyList(),
+    ): File = newPatch(
+        tmp,
+        ArtifactNames.DECLARATION_VALIDITY,
+        PipelineJson.json.encodeToString(
+            DeclarationValidityEvidence.serializer(),
+            DeclarationValidityEvidence(
+                gateVersion = DeclarationValidity.GATE_VERSION,
+                classifierRev = DeclarationValidity.CLASSIFIER_REV,
+                admissible = true,
+                baselineFingerprint = DeclarationValidity.fingerprint(emptyList()),
+                baselineMalformedKeys = emptyList(),
+                malformedKeys = emptyList(),
+                baselineDeclarationOwnedKeys = baselineDeclarationOwned,
+                declarationOwnedKeys = emptyList(),
+            ),
+        ),
     )
 
     @Test
@@ -267,6 +312,71 @@ class VerificationStageApplicationTest {
             assertTrue(result is StageResult.Success, "verification should complete: $result")
             assertTrue(ran, "T_reg must run when the patches apply in the required order")
             assertEquals(EvalVerdict.TYPE_SUCCESS_RUNTIME_FAIL, result.data.verdict)
+        } finally {
+            tmp.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `new declaration-owned diagnostic terminates as invalid annotation`() = runBlocking {
+        val tmp = Files.createTempDirectory("verification-declaration-owned-").toFile()
+        try {
+            val repo = newRepo(tmp)
+            val ctx = newContext(tmp, repo)
+            val log = newPatch(tmp, "checker.log", "contracts.postcondition\n")
+            val diagnostic = declarationOwnedDiagnostic()
+            val runner = cleanRunner(
+                tmp,
+                log,
+                onTests = {},
+                linkage = false,
+                diagnostics = listOf(diagnostic),
+            )
+            val input = newInput(
+                tmp,
+                repo,
+                newPatch(tmp, ArtifactNames.TEST_SUPPORT_PATCH, supportPatch),
+                newPatch(tmp, ArtifactNames.TEST_PATCH, testPatch),
+            ).copy(declarationValidityFile = evidenceFile(tmp))
+
+            val error = assertFailsWith<StageTerminalException> {
+                VerificationStage(runner).execute(ctx, input)
+            }
+            assertEquals(StageTerminalException.INVALID_ANNOTATION, error.status)
+            val message = error.message.orEmpty()
+            assertTrue(message.contains("1 declaration-owned"), message)
+            assertTrue(message.contains("App.java:12"), message)
+            assertTrue(message.contains("[contracts.postcondition]"), message)
+        } finally {
+            tmp.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `baseline-owned declaration diagnostic alone does not terminate`() = runBlocking {
+        val tmp = Files.createTempDirectory("verification-declaration-baseline-").toFile()
+        try {
+            val repo = newRepo(tmp)
+            val ctx = newContext(tmp, repo)
+            val log = newPatch(tmp, "checker.log", "contracts.postcondition\n")
+            val diagnostic = declarationOwnedDiagnostic()
+            val runner = cleanRunner(
+                tmp,
+                log,
+                onTests = {},
+                linkage = false,
+                diagnostics = listOf(diagnostic),
+            )
+            val input = newInput(
+                tmp,
+                repo,
+                newPatch(tmp, ArtifactNames.TEST_SUPPORT_PATCH, supportPatch),
+                newPatch(tmp, ArtifactNames.TEST_PATCH, testPatch),
+            ).copy(declarationValidityFile = evidenceFile(tmp, listOf(diagnostic.key(repo))))
+
+            val result = VerificationStage(runner).execute(ctx, input)
+            assertTrue(result is StageResult.Success, "verification should complete: $result")
+            assertEquals(EvalVerdict.FIXER_INCOMPLETE, result.data.verdict)
         } finally {
             tmp.deleteRecursively()
         }

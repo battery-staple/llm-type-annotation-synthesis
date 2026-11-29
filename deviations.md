@@ -780,28 +780,45 @@ features; they describe an earlier draft and remain historical context.
     Phase 1 Docker bundle is reused by a run whose agents ran in containers.
 105. **Application must hand off a declaration-admissible tree or terminate.**
     After the application checker pass, the stage classifies the Checker's own
-    diagnostics by message key. A pinned set of declaration-level failures
-    (`flowexpr.parse.*`, `expression.unparsable*`, `expression.parameter.name*`,
-    `contracts.*.override`, `contracts.*.methodref`,
-    `contracts.conditional.postcondition.returntype`, `annotations.on.use`,
-    `type.invalid`, ...) can only be fixed by editing an annotation or a
-    declaration, which blind repair is forbidden to do. Such a diagnostic makes
-    the attempt fail, is fed back to the application agent with the offending
-    `file:line` and Checker message, and causes another attempt. On exhaustion
-    the run ends with `evaluation_runs.status='invalid_annotation'` (a terminal
-    outcome with a NULL verdict, like `triage_only`/`unsupported`) rather than
-    entering repair. Satisfiability keys (`contracts.precondition`,
-    `contracts.postcondition`, `contracts.conditional.postcondition`, `return`,
-    argument/assignment errors) stay repair-owned; the classifier is not a
+    diagnostics by message key into two tiers. The malformed tier contains
+    failures no body edit can resolve: flow-expression grammar
+    (`flowexpr.parse.*`, `expression.unparsable*`, `expression.parameter.name*`),
+    override and method-reference contradictions (`override*`,
+    `owning.override.*`, `methodref.param`/`.return`/`.receiver`/`.receiver.bound`,
+    `contracts.*.override`/`.methodref`), declaration consistency
+    (`declaration.inconsistent.with.*`, `inconsistent.constructor.type`,
+    `superclass.annotated`/`.notannotated`, `monotonic`, `inherit`,
+    `polymorphism`, `lsp.type.information`), annotation placement and arguments
+    (`annotations.*`, `conflicting.*`, `invalid.polymorphic.qualifier*`,
+    `invalid.method.annotation`, `nullness.on.*`, `field.invariant.*`,
+    `guardsatisfied.*`, `too.few.annotations`, `too.many.values.given*`, and the
+    pinned built-in keys), and `contracts.conditional.postcondition.returntype`.
+    The declaration-owned satisfiability tier contains newly added contracts
+    whose truth only a declaration edit can change (`contracts.postcondition`,
+    `contracts.conditional.postcondition`, `contracts.exceptional.postcondition`,
+    `ensuresvarargs.*`). Both tiers are fed back to the application agent with
+    the offending `file:line` and Checker message, and cause another attempt.
+    On exhaustion the run ends with `evaluation_runs.status='invalid_annotation'`
+    (a terminal outcome with a NULL verdict, like `triage_only`/`unsupported`)
+    rather than entering repair. With
+    `repair.declaration_annotations: application_added`, an exhausted
+    declaration-owned tier is instead handed to repair, which may remove or
+    rewrite annotations application added but never annotations present in C-1.
+    `contracts.precondition`, `flowexpr.parameter.not.final`, `assignment`,
+    `return`, and `argument` stay repair-owned; the classifier is not a
     statement about correctness. The stage also runs the checker once on
     pristine C-1, stores that log and a normalized baseline as artifacts, and
-    subtracts the baseline as a multiset, so a repository's pre-existing defects
-    are never attributed to the agent. Checker paths are normalized to
-    worktree-relative form for that comparison. The key table is pinned to
-    Checker Framework 3.42.0 and a unit test asserts every key still exists in
-    the vendored `messages.properties`. Verification re-applies the same
-    predicate to the final tree, so a cached or restored patch produced before
-    this gate cannot be reported as a repair failure.
+    subtracts the baseline as a multiset keyed by `file + category + message`,
+    not by line number, so line shifts from added imports do not create phantom
+    defects. Checker paths are normalized to worktree-relative form for that
+    comparison. The key table is pinned to Checker Framework 3.42.0 and a unit
+    test asserts every key still exists in the vendored `messages.properties`.
+    Verification re-applies both predicates to the final tree, so a cached or
+    restored patch produced before this gate cannot be reported as a repair
+    failure. Application also receives a `run-checker.sh` self-check helper; a
+    small AST lint rejects only non-Checker-detectable contract contradictions
+    (a contract naming the lattice bottom, or two contracts for the same target
+    with different qualifiers).
 106. **Application rejects placements that never reach the defect flow.**
     A placement can be checker-clean and still encode the wrong API. In
     `cmsx-00b0d381` the synthesis idea (two ordering disciplines) was right,

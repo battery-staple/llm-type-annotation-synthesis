@@ -17,6 +17,7 @@ import pipeline.stages.AllowedCheckers
 import pipeline.stages.BuiltinCheckerCatalog
 import pipeline.stages.CastPolicy
 import pipeline.stages.CheckerCategory
+import pipeline.stages.DeclarationAnnotationPolicy
 import pipeline.stages.FreedomLevel
 import pipeline.stages.GuardrailsMode
 import pipeline.stages.LocalAnnotationPolicy
@@ -183,6 +184,14 @@ data class CheckerSection(
 data class RepairSection(
     @SerialName("local_variable_annotations") val localVariableAnnotations: LocalAnnotationPolicy = LocalAnnotationPolicy.FROZEN,
     @SerialName("cast_policy") val castPolicy: CastPolicy = CastPolicy.FROZEN,
+    /**
+     * Whether repair may remove or rewrite declaration annotations that
+     * application added. `frozen` (default) locks every declaration annotation;
+     * `application_added` allows editing only annotations absent from clean C-1,
+     * while annotations present in clean C-1 stay frozen.
+     */
+    @SerialName("declaration_annotations")
+    val declarationAnnotations: DeclarationAnnotationPolicy = DeclarationAnnotationPolicy.FROZEN,
     @SerialName("internet_access") val internetAccess: Boolean = false,
     /** Turn budget; still bounded by agent.max_checker_invocations at runtime. */
     @SerialName("retry_turns") val retryTurns: Int = 4

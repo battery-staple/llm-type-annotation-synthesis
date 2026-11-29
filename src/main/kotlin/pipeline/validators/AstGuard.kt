@@ -38,6 +38,7 @@ import pipeline.stages.BuiltinCheckerCatalog
 import pipeline.stages.CheckerCategory
 import pipeline.stages.FreedomLevel
 import pipeline.stages.GuardrailViolationCategory
+import pipeline.stages.QualifierDiscovery
 import pipeline.stages.ScannedPlacement
 import pipeline.stages.SynthesizedLattice
 import pipeline.util.Git
@@ -176,6 +177,10 @@ object AstGuard {
             .toSet()
         val guardsEnabled = effectivePolicy.enabled("certified_guard_templates")
         val guardCalls = mutableListOf<Pair<String, MethodCallExpr>>()
+        // Bottom qualifiers are uninhabited, and contract conflicts can only be
+        // judged against a discovered lattice. Discovery is small and
+        // lattice-scoped; compute it once per audit.
+        val contractLattice = contractLatticeInfo(lattice)
 
         // Allowlisting is strictly by resolved fully-qualified name. Simple names
         // are used only for telemetry, never for deciding whether an annotation
@@ -266,6 +271,7 @@ object AstGuard {
             checkAddedImports(original, modified, qualifierPackages, relPath, violations, guardsEnabled)
             checkAddedAnnotations(original, modified, allowedNames, relPath, violations)
             checkContractPositions(modified, allowedNames, relPath, violations)
+            checkContractSemantics(modified, allowedNames, contractLattice, relPath, violations)
             if (guardsEnabled) {
                 checkCertifiedGuardEdits(original, modified, relPath, violations, guardCalls)
             }
@@ -495,6 +501,179 @@ object AstGuard {
                     "found on ${parent?.javaClass?.simpleName ?: "unknown"}"
             )
         }
+    }
+
+    /**
+     * Minimal semantic lint for contract annotations. The Checker Framework
+     * already validates flow-expression grammar, parameter indices and names,
+     * result types and field resolution, so only two properties are checked
+     * here: a contract may not use the lattice bottom qualifier, and a single
+     * declaration may not carry contradictory contracts for one target.
+     *
+     * Contradiction is judged against the discovered hierarchy: requiring both
+     * a qualifier and one of its ancestors is redundant but consistent, so only
+     * an incomparable pair is a conflict. With no custom hierarchy (for example
+     * a built-in checker), neither check runs because the lattice is unknown.
+     */
+    private fun checkContractSemantics(
+        modified: CompilationUnit,
+        allowedNames: Set<String>,
+        contractLattice: ContractLatticeInfo,
+        relPath: String,
+        violations: MutableList<AstViolation>
+    ) {
+        val contracts = mutableListOf<ContractRecord>()
+        modified.findAll(AnnotationExpr::class.java).forEach { annotation ->
+            val resolved = resolveAnnotationName(annotation, modified, allowedNames)
+            if (resolved !in contractNames) return@forEach
+            val kind = resolved.substringAfterLast('.')
+            val members = normalAnnotationMembers(annotation)
+            val expression = stringMember(members["expression"])
+            val qualifier = qualifierSimpleName(members["qualifier"])
+            val line = annotation.range.map { it.begin.line }.orElse(null)
+
+            if (qualifier != null && qualifier in contractLattice.bottomQualifiers) {
+                violations += AstViolation(
+                    GuardrailViolationCategory.SIGNATURE_TAMPERING, relPath, line,
+                    "Contract @$kind cannot use the lattice bottom qualifier @$qualifier"
+                )
+            }
+
+            val owner = enclosingCallable(annotation)
+            if (owner != null && expression != null && qualifier != null) {
+                contracts += ContractRecord(
+                    owner = CertifiedGuardSyntax.key(owner),
+                    kind = kind,
+                    expression = expression,
+                    qualifier = qualifier,
+                    result = members["result"]?.toString(),
+                    line = line
+                )
+            }
+        }
+
+        // No discovered hierarchy means no basis for a contradiction. Built-in
+        // lattices keep their qualifier relations in compiled sources, so this
+        // lint must stay silent rather than guess.
+        if (contractLattice.ancestors.isEmpty()) return
+
+        // Group once per declaration so the same contradiction is reported a
+        // single time rather than once per participating annotation.
+        contracts.groupBy { record ->
+            buildList {
+                add(record.owner)
+                add(record.kind)
+                add(record.expression)
+                if (record.kind == "EnsuresQualifierIf") add(record.result ?: "")
+            }
+        }.forEach { (key, group) ->
+            val qualifiers = group.map { it.qualifier }.distinct()
+            if (qualifiers.size <= 1) return@forEach
+            if (!hasIncomparablePair(qualifiers, contractLattice.ancestors)) return@forEach
+            val resultSuffix =
+                if (key[1] == "EnsuresQualifierIf") " (result=${key[3]})" else ""
+            violations += AstViolation(
+                GuardrailViolationCategory.SIGNATURE_TAMPERING, relPath, group.first().line,
+                "Conflicting contracts for expression '${key[2]}'$resultSuffix: " +
+                    qualifiers.joinToString(" vs ") { "@$it" }
+            )
+        }
+    }
+
+    private data class ContractRecord(
+        val owner: String,
+        val kind: String,
+        val expression: String,
+        val qualifier: String,
+        val result: String?,
+        val line: Int?
+    )
+
+    /** Discovered contract-relevant lattice facts; both empty for built-ins. */
+    private data class ContractLatticeInfo(
+        val bottomQualifiers: Set<String>,
+        /** Simple name to every transitive ancestor simple name. */
+        val ancestors: Map<String, Set<String>>
+    )
+
+    private fun contractLatticeInfo(lattice: SynthesizedLattice): ContractLatticeInfo {
+        val discovered = runCatching {
+            QualifierDiscovery.discover(lattice.customQualsSrcDir)
+        }.getOrDefault(emptyList())
+        if (discovered.isEmpty()) return ContractLatticeInfo(emptySet(), emptyMap())
+        return ContractLatticeInfo(
+            bottomQualifiers = discovered.filter { it.isBottom }.map { it.simpleName }.toSet(),
+            ancestors = qualifierAncestors(
+                discovered.associate {
+                    it.simpleName to it.subtypesOf.map { parent -> parent.substringAfterLast('.') }.toSet()
+                }
+            )
+        )
+    }
+
+    /** Transitive ancestor closure over direct `subtypesOf` edges. */
+    private fun qualifierAncestors(
+        directParents: Map<String, Set<String>>
+    ): Map<String, Set<String>> {
+        val resolved = mutableMapOf<String, Set<String>>()
+        fun ancestorsOf(name: String, visiting: MutableSet<String>): Set<String> {
+            resolved[name]?.let { return it }
+            if (!visiting.add(name)) return emptySet()
+            val parents = directParents[name].orEmpty()
+            val result = parents + parents.flatMap { ancestorsOf(it, visiting) }
+            visiting.remove(name)
+            resolved[name] = result
+            return result
+        }
+        directParents.keys.forEach { ancestorsOf(it, mutableSetOf()) }
+        return resolved
+    }
+
+    /** True when some distinct qualifier pair is neither an ancestor nor a descendant. */
+    private fun hasIncomparablePair(
+        qualifiers: List<String>,
+        ancestors: Map<String, Set<String>>
+    ): Boolean {
+        for (i in qualifiers.indices) {
+            for (j in i + 1 until qualifiers.size) {
+                val first = qualifiers[i]
+                val second = qualifiers[j]
+                val comparable = first in ancestors[second].orEmpty() ||
+                    second in ancestors[first].orEmpty()
+                if (!comparable) return true
+            }
+        }
+        return false
+    }
+
+    /** Members of a normal annotation by name; empty for any other form. */
+    private fun normalAnnotationMembers(annotation: AnnotationExpr): Map<String, Expression> =
+        if (annotation is NormalAnnotationExpr) {
+            annotation.pairs.associate { it.nameAsString to it.value }
+        } else {
+            emptyMap()
+        }
+
+    private fun stringMember(expression: Expression?): String? = when (expression) {
+        is StringLiteralExpr -> expression.value
+        null -> null
+        else -> expression.toString()
+    }
+
+    /** Simple class name from a `qualifier = X.class` argument, if present. */
+    private fun qualifierSimpleName(expression: Expression?): String? = when (expression) {
+        is ClassExpr -> expression.type.asString().substringAfterLast('.')
+        is EnclosedExpr -> qualifierSimpleName(expression.inner)
+        else -> null
+    }
+
+    private fun enclosingCallable(node: Node): CallableDeclaration<*>? {
+        var current: Node? = node.parentNode.orElse(null)
+        while (current != null) {
+            if (current is CallableDeclaration<*>) return current
+            current = current.parentNode.orElse(null)
+        }
+        return null
     }
 
     /**

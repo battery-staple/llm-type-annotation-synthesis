@@ -104,6 +104,21 @@ signature edit and is not permitted even if the checker qual jar contains it.
 - Do not spawn subagents. Write only inside the current working directory; never
   modify the tooling repository or any other checkout outside it.
 
+## Checker self-check
+
+- Run `./run-checker.sh` before finishing. It invokes the selected checker with
+  the project build and is budget-limited to {{max_checker_invocations}}
+  invocations.
+- Fix every diagnostic on a declaration you annotated. Do not add code, casts,
+  suppressions, or helpers to silence it.
+- `@RequiresQualifier`, `@EnsuresQualifier`, and `@EnsuresQualifierIf` refer to
+  parameters as `#1`, `#2`, ... and to fields as `this.field`. `result` is valid
+  only in a non-void method's postcondition.
+- `@EnsuresQualifier` is a proof obligation, not a cast: the method must
+  establish the qualifier on that expression. If it does not, remove the
+  contract.
+- `@EnsuresQualifierIf` must hold on every path that returns the stated result.
+
 ## Verification
 
 - Run `./run-compile.sh` to compile production and test sources with the

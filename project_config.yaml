@@ -123,6 +123,10 @@ repair:
   # "frozen" (default) bans casts and coercions; "allowed" permits narrow cast
   # use in the repair stage only, with every other guard left in force.
   cast_policy: "allowed"
+  # Declaration annotations added by application. "frozen" (default) locks all
+  # of them; "application_added" lets repair remove or rewrite only annotations
+  # absent from clean C-1 (annotations already in C-1 stay frozen).
+  declaration_annotations: "application_added"
   internet_access: false
   # Feedback turns per repair execution. The effective bound is
   # min(retry_turns, agent.max_checker_invocations).

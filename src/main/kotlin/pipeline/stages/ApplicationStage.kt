@@ -104,6 +104,10 @@ class ApplicationStage(
             // produced before the gate must never be restored as if it passed.
             "declaration_gate_version" to DeclarationValidity.GATE_VERSION,
             "declaration_classifier_rev" to DeclarationValidity.CLASSIFIER_REV,
+            // Whether repair may remove application-added declarations decides
+            // whether a declaration-owned bundle is accepted on the last session.
+            "declaration_annotations" to ctx.config.repair.declarationAnnotations.name.lowercase(),
+            "max_checker_invocations" to ctx.config.agent.maxCheckerInvocations,
         ) + if (coverageMode == CoverageGateMode.OFF) {
             emptyMap()
         } else {
@@ -182,7 +186,10 @@ class ApplicationStage(
             )
         }
         val baselineMalformed = DeclarationValidity.malformed(baselineChecker.diagnostics, worktree)
-        val baselineFingerprint = DeclarationValidity.fingerprint(baselineMalformed)
+        val baselineOwned = DeclarationValidity.declarationOwned(baselineChecker.diagnostics, worktree)
+        // Both baselines feed the fingerprint: a handoff bundle is only
+        // interchangeable when it was admitted against the same C-1 defects.
+        val baselineFingerprint = DeclarationValidity.fingerprint(baselineMalformed + baselineOwned)
         writer.copyIn(ArtifactNames.APPLICATION_BASELINE_ERRORS, baselineChecker.diagnosticsLog)
 
         val policy = ctx.config.effectiveFreedomPolicy()
@@ -202,6 +209,11 @@ class ApplicationStage(
         // malformed declaration. Exhaustion then terminates the run as
         // `invalid_annotation` instead of pumping the tree into blind repair.
         var lastMalformed: List<CheckerDiagnosticKey> = emptyList()
+        // Non-empty only when the most recent attempt produced a
+        // declaration-owned diagnostic (a parsed annotation the Checker
+        // disproved). Frozen repair cannot remove it, so exhaustion either
+        // terminates the run or, under APPLICATION_ADDED, hands the tree off.
+        var lastOwned: List<CheckerDiagnosticKey> = emptyList()
         var lastCoverageEvaluation: CoverageEvaluation? = null
         // The same simple-name set feeds the placement scanner, the coverage
         // gate, and the prompt.
@@ -214,6 +226,7 @@ class ApplicationStage(
         while (attempt < ctx.config.application.retrySessions && !accepted) {
             attempt++
             lastMalformed = emptyList()
+            lastOwned = emptyList()
             val attemptStartedMs = System.currentTimeMillis()
             val effectivePrompt = if (feedback.isEmpty()) {
                 basePrompt
@@ -479,22 +492,41 @@ class ApplicationStage(
             // Declaration admissibility gate. The Checker is the oracle: an
             // annotation whose expression it cannot parse (or whose placement
             // it rejects) is Application's defect, not a body repair target.
+            // The declaration-owned tier is the same idea one step weaker: the
+            // annotation parsed, but the Checker disproved it, and only a
+            // declaration edit can remove the claim repair cannot satisfy.
             val malformed = DeclarationValidity.newMalformed(checker.diagnostics, worktree, baselineMalformed)
-            if (malformed.isNotEmpty()) {
+            val owned = DeclarationValidity.newDeclarationOwned(checker.diagnostics, worktree, baselineOwned)
+            if (malformed.isNotEmpty() || owned.isNotEmpty()) {
                 lastMalformed = malformed
-                feedback = DeclarationValidity.feedback(malformed)
-                DiscardedAttemptRecorder.record(
-                    ctx, StageName.APPLICATION, attempt, attemptStartedMs, effectivePrompt,
-                    runResult.transcript, runResult, ctx.config.agent.steps.application,
-                    DiscardCheck.DECLARATION_INVALID, feedback,
-                    patch = DiscardedAttemptRecorder.patchOrNull(worktree),
-                    diagnostics = malformed.joinToString("\n") {
-                        "${it.filePath}:${it.lineNumber} [${it.errorCategory}] ${it.message}"
-                    },
-                )
-                resetWorktree(worktree)
-                prepareWorkspace(worktree, workspace, lattice, ctx, agentRunner.layout)
-                continue
+                lastOwned = owned
+                feedback = DeclarationValidity.feedback(malformed, owned)
+                // Under frozen repair the declaration lock would preserve the
+                // offending annotation forever, so the run fails instead. Under
+                // APPLICATION_ADDED, the final session hands the tree to repair:
+                // retrying cannot help when the body is what does not satisfy
+                // the contract, and repair may now delete the declaration.
+                val handOffOwned = malformed.isEmpty() &&
+                    owned.isNotEmpty() &&
+                    attempt >= ctx.config.application.retrySessions &&
+                    ctx.config.repair.declarationAnnotations == DeclarationAnnotationPolicy.APPLICATION_ADDED
+                if (!handOffOwned) {
+                    DiscardedAttemptRecorder.record(
+                        ctx, StageName.APPLICATION, attempt, attemptStartedMs, effectivePrompt,
+                        runResult.transcript, runResult, ctx.config.agent.steps.application,
+                        DiscardCheck.DECLARATION_INVALID, feedback,
+                        patch = DiscardedAttemptRecorder.patchOrNull(worktree),
+                        diagnostics = (malformed + owned).distinct().joinToString("\n") {
+                            "${it.filePath}:${it.lineNumber} [${it.errorCategory}] ${it.message}"
+                        },
+                    )
+                    resetWorktree(worktree)
+                    prepareWorkspace(worktree, workspace, lattice, ctx, agentRunner.layout)
+                    continue
+                }
+                successChanged = changed
+                accepted = true
+                break
             }
             if (checker.errorCount == 0) {
                 val haltMessage = "trivial application: selected checker reported zero errors"
@@ -520,6 +552,22 @@ class ApplicationStage(
                         },
                 )
             }
+            if (lastOwned.isNotEmpty()) {
+                val remedy = if (ctx.config.repair.declarationAnnotations == DeclarationAnnotationPolicy.FROZEN) {
+                    "repair is frozen (`repair.declaration_annotations = frozen`), so it cannot remove " +
+                        "or weaken the offending declaration annotation"
+                } else {
+                    "the tree was never accepted for handoff"
+                }
+                throw StageTerminalException(
+                    StageTerminalException.INVALID_ANNOTATION,
+                    "application left declaration-owned diagnostics after $attempt session(s); " +
+                        "$remedy: " +
+                        lastOwned.take(10).joinToString("; ") {
+                            "${it.filePath}:${it.lineNumber} [${it.errorCategory}] ${it.message}"
+                        },
+                )
+            }
             return StageResult.TransientFailure(
                 RuntimeException("application failed after $attempt agent sessions: ${feedback.take(2000)}"),
                 stepsTaken,
@@ -530,13 +578,19 @@ class ApplicationStage(
         val patchFile = PatchManager(worktree).writePatch(stagingDir.resolve(ArtifactNames.ANNOTATIONS_PATCH))
         writer.register(ArtifactNames.ANNOTATIONS_PATCH, patchFile)
         val lastChecker = checkerRuns.last()
+        // An accepted-with-owned handoff is deliberately not admissible: its
+        // declarations are repair's to remove, so a cached bundle must not be
+        // replayed as if the checker had accepted the annotations.
+        val admissible = lastMalformed.isEmpty() && lastOwned.isEmpty()
         val declarationEvidence = DeclarationValidityEvidence(
             gateVersion = DeclarationValidity.GATE_VERSION,
             classifierRev = DeclarationValidity.CLASSIFIER_REV,
-            admissible = true,
+            admissible = admissible,
             baselineFingerprint = baselineFingerprint,
             baselineMalformedKeys = baselineMalformed,
-            malformedKeys = emptyList(),
+            malformedKeys = lastMalformed,
+            baselineDeclarationOwnedKeys = baselineOwned,
+            declarationOwnedKeys = lastOwned,
         )
         val declarationValidityFile = writer.writeText(
             ArtifactNames.DECLARATION_VALIDITY,
@@ -550,11 +604,13 @@ class ApplicationStage(
             )
             put("violations", JsonArray(emptyList<JsonPrimitive>()))
             put("checker_error_count", JsonPrimitive(lastChecker.errorCount))
-            put("declaration_admissible", JsonPrimitive(true))
+            put("declaration_admissible", JsonPrimitive(admissible))
             put("declaration_gate_version", JsonPrimitive(DeclarationValidity.GATE_VERSION))
             put("declaration_classifier_rev", JsonPrimitive(DeclarationValidity.CLASSIFIER_REV))
             put("baseline_malformed_declarations", JsonPrimitive(baselineMalformed.size))
-            put("malformed_declarations", JsonPrimitive(0))
+            put("baseline_declaration_owned_declarations", JsonPrimitive(baselineOwned.size))
+            put("malformed_declarations", JsonPrimitive(lastMalformed.size))
+            put("declaration_owned_declarations", JsonPrimitive(lastOwned.size))
             put(
                 "checker_run",
                 buildJsonObject {
@@ -622,7 +678,9 @@ class ApplicationStage(
 
         logger.info {
             "application complete: files=${successChanged.size} initial_errors=${lastChecker.errorCount} " +
-                "baseline_malformed=${baselineMalformed.size} transcript=${transcriptFile.name} attempts=$attempt"
+                "baseline_malformed=${baselineMalformed.size} baseline_owned=${baselineOwned.size} " +
+                "declaration_owned=${lastOwned.size} admissible=$admissible " +
+                "transcript=${transcriptFile.name} attempts=$attempt"
         }
         return StageResult.Success(
             AnnotatedRepo(
@@ -670,7 +728,9 @@ class ApplicationStage(
         // The pipeline-owned Gradle settings stub is git-ignored and must not
         // be copied into agent workspaces. Name-based exclusion also hides a
         // real settings.gradle, which is acceptable: agents only edit source.
-        val MIRROR_EXCLUDES = setOf(".agent-libs", "run-compile.sh", Git.GRADLE_SETTINGS_STUB)
+        val MIRROR_EXCLUDES = setOf(
+            ".agent-libs", "run-compile.sh", "run-checker.sh", Git.GRADLE_SETTINGS_STUB,
+        )
     }
 }
 
@@ -747,6 +807,7 @@ internal fun applicationPrompt(template: String, lattice: SynthesizedLattice, ct
             "qualifier_import_prefixes" to importPrefixes.joinToString(", "),
             "checker_mode_note" to checkerModeNote,
             "custom_quals_jar_path" to ".agent-libs/custom-quals.jar",
+            "max_checker_invocations" to ctx.config.agent.maxCheckerInvocations.toString(),
             "non_triviality_requirement" to nonTrivialityRequirement(ctx.config.prompt.tellNonTrivialityError),
             "production_roots" to pipeline.validators.SourceRoots.display(ctx.productionRoots),
             "production_globs" to pipeline.validators.SourceRoots.displayGlobs(ctx.productionRoots),
@@ -858,6 +919,9 @@ internal fun prepareWorkspace(
     }
     writeRunCompileScript(workspace, lattice.toCheckerConfig(), ctx, layout)
     writeCheckerInitScript(workspace)
+    // Application may self-check before finishing; it has its own invocation
+    // budget so repair cannot be starved by application self-checks.
+    writeRunCheckerScript(workspace, lattice.toCheckerConfig(), ctx, layout, counterSubdir = "application")
     Git.initSnapshot(workspace)
 }
 
@@ -865,9 +929,10 @@ internal fun prepareWorkspace(
  * Compile helper for the application agent. It compiles production and test
  * sources through the harness init script, so the qualifier jar and
  * checker-qual are on the classpath exactly as in the harness compile. It never
- * runs the checker or the tests: whether the annotations produce checker errors
- * is decided by the stage, and showing the agent those errors would let it
- * steer placements by them (see `prompt.tell_non_triviality_error`).
+ * runs the checker or the tests: placement steering through checker output is
+ * the ablation measured by `prompt.tell_non_triviality_error`, so the checker is
+ * exposed separately and budget-limited through `run-checker.sh` for
+ * self-validation only.
  */
 internal fun writeRunCompileScript(
     workspace: File,

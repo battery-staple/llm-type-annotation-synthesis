@@ -30,6 +30,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import pipeline.cas.ChangedPath
 import pipeline.stages.CastPolicy
+import pipeline.stages.DeclarationAnnotationPolicy
 import pipeline.stages.GuardrailViolationCategory
 import pipeline.stages.LocalAnnotationPolicy
 import pipeline.util.Git
@@ -79,10 +80,13 @@ object DiffAwareAstGuard {
         changedPaths: List<ChangedPath>,
         baselineRef: String,
         localAnnotationPolicy: LocalAnnotationPolicy,
-        castPolicy: CastPolicy = CastPolicy.FROZEN
+        castPolicy: CastPolicy = CastPolicy.FROZEN,
+        declarationAnnotationPolicy: DeclarationAnnotationPolicy = DeclarationAnnotationPolicy.FROZEN,
+        cleanRef: String = "HEAD^"
     ): RepairAuditResult = validate(
         worktree, changedPaths, baselineRef, localAnnotationPolicy,
-        SourceRoots.DEFAULT_PRODUCTION_ROOTS, SourceRoots.DEFAULT_TEST_ROOTS, castPolicy
+        SourceRoots.DEFAULT_PRODUCTION_ROOTS, SourceRoots.DEFAULT_TEST_ROOTS, castPolicy,
+        declarationAnnotationPolicy, cleanRef
     )
 
     fun validate(
@@ -92,7 +96,9 @@ object DiffAwareAstGuard {
         localAnnotationPolicy: LocalAnnotationPolicy,
         productionRoots: List<String>,
         testRoots: List<String>,
-        castPolicy: CastPolicy = CastPolicy.FROZEN
+        castPolicy: CastPolicy = CastPolicy.FROZEN,
+        declarationAnnotationPolicy: DeclarationAnnotationPolicy = DeclarationAnnotationPolicy.FROZEN,
+        cleanRef: String = "HEAD^"
     ): RepairAuditResult {
         ensureLanguageLevel()
         val violations = mutableListOf<RepairViolation>()
@@ -170,12 +176,22 @@ object DiffAwareAstGuard {
             val baseline = parse(baselineText, relPath, violations, "annotated baseline") ?: continue
             val modified = parse(file.readText(), relPath, violations, "modified tree") ?: continue
 
-            guardDeclarationAndSuppressionLock(baseline, modified, relPath, violations)
+            // Under the application-added policy, only annotations that
+            // application itself introduced may be edited. If clean C-1 is
+            // unavailable or unparseable, fall back to the frozen behavior.
+            val appAddedAnnotationNames =
+                if (declarationAnnotationPolicy == DeclarationAnnotationPolicy.APPLICATION_ADDED) {
+                    applicationAddedAnnotationNames(worktree, cleanRef, relPath, baseline)
+                } else {
+                    emptySet()
+                }
+
+            guardDeclarationAndSuppressionLock(baseline, modified, relPath, violations, appAddedAnnotationNames)
             guardAssumeAssertion(baseline, modified, relPath, violations)
             if (castPolicy == CastPolicy.FROZEN) {
                 guardUtilityBypass(baseline, modified, relPath, violations)
             }
-            guardDeclarationDigest(baseline, modified, relPath, violations)
+            guardDeclarationDigest(baseline, modified, relPath, violations, appAddedAnnotationNames)
             guardCertifiedCalls(baseline, modified, relPath, violations)
             if (localAnnotationPolicy == LocalAnnotationPolicy.FROZEN) {
                 guardLocalAnnotations(baseline, modified, relPath, violations)
@@ -188,6 +204,7 @@ object DiffAwareAstGuard {
             put("baseline_ref", JsonPrimitive(baselineRef))
             put("local_annotation_policy", JsonPrimitive(localAnnotationPolicy.name.lowercase()))
             put("cast_policy", JsonPrimitive(castPolicy.name.lowercase()))
+            put("declaration_annotation_policy", JsonPrimitive(declarationAnnotationPolicy.name.lowercase()))
             put("violation_count", violations.size)
             put("categories", buildJsonArray { categories.forEach { add(JsonPrimitive(it)) } })
             put("files_checked", buildJsonArray { filesChecked.forEach { add(JsonPrimitive(it)) } })
@@ -215,6 +232,33 @@ object DiffAwareAstGuard {
         return result.stdout
     }
 
+    /**
+     * Simple annotation names present in the annotated baseline but absent from
+     * clean C-1: exactly the declaration annotations application introduced.
+     * Returns an empty set (the frozen behavior) when clean C-1 cannot be read
+     * or parsed, so a missing reference never widens repair's freedom.
+     */
+    private fun applicationAddedAnnotationNames(
+        worktree: File,
+        cleanRef: String,
+        relPath: String,
+        baseline: CompilationUnit
+    ): Set<String> {
+        val cleanText = readBaseline(worktree, cleanRef, relPath) ?: return emptySet()
+        val clean = try {
+            StaticJavaParser.parse(cleanText)
+        } catch (e: Exception) {
+            return emptySet()
+        }
+        return simpleAnnotationNames(baseline) - simpleAnnotationNames(clean)
+    }
+
+    /** Every annotation name in [cu], including type-use annotations. */
+    private fun simpleAnnotationNames(cu: CompilationUnit): Set<String> =
+        cu.findAll(AnnotationExpr::class.java)
+            .map { it.nameAsString.substringAfterLast('.') }
+            .toSet()
+
     private fun parse(
         text: String,
         relPath: String,
@@ -238,7 +282,8 @@ object DiffAwareAstGuard {
         baseline: CompilationUnit,
         modified: CompilationUnit,
         relPath: String,
-        violations: MutableList<RepairViolation>
+        violations: MutableList<RepairViolation>,
+        appAddedAnnotationNames: Set<String> = emptySet()
     ) {
         val base = declarationAnnotations(baseline)
         val mod = declarationAnnotations(modified)
@@ -246,11 +291,13 @@ object DiffAwareAstGuard {
             val removed = multisetMinus(base.getValue(key), mod.getValue(key))
             val added = multisetMinus(mod.getValue(key), base.getValue(key))
             (removed.map { it to "removed" } + added.map { it to "added" }).forEach { (annotation, direction) ->
-                val simple = annotation.substringAfterLast('.')
-                    .substringBefore('(').trim()
+                val simple = simpleAnnotationName(annotation)
                 val isSuppression = simple in suppressionNames ||
                     annotation.contains("SuppressWarnings") ||
                     annotation.contains("AssumeAssertion")
+                // Suppressions are never relaxable; other annotations are
+                // editable only when application introduced the name.
+                if (!isSuppression && simple in appAddedAnnotationNames) return@forEach
                 val category = if (isSuppression) {
                     GuardrailViolationCategory.SUPPRESSION
                 } else {
@@ -264,6 +311,14 @@ object DiffAwareAstGuard {
             }
         }
     }
+
+    /** Simple name of a normalized annotation spelling, without arguments or qualification. */
+    private fun simpleAnnotationName(annotation: String): String =
+        annotation.trim()
+            .removePrefix("@")
+            .substringBefore('(')
+            .trim()
+            .substringAfterLast('.')
 
     /**
      * Maps each declaration identity to the multiset of its normalized
@@ -446,10 +501,11 @@ object DiffAwareAstGuard {
         baseline: CompilationUnit,
         modified: CompilationUnit,
         relPath: String,
-        violations: MutableList<RepairViolation>
+        violations: MutableList<RepairViolation>,
+        appAddedAnnotationNames: Set<String> = emptySet()
     ) {
-        val baseDigest = declarationDigest(baseline)
-        val modDigest = declarationDigest(modified)
+        val baseDigest = declarationDigest(baseline, appAddedAnnotationNames)
+        val modDigest = declarationDigest(modified, appAddedAnnotationNames)
         if (baseDigest != modDigest) {
             violations += RepairViolation(
                 GuardrailViolationCategory.SIGNATURE_TAMPERING, "signature_guard",
@@ -467,9 +523,21 @@ object DiffAwareAstGuard {
      * Imports are stripped so import edits and ordering never affect the
      * digest. Anonymous class headers remain (their method bodies are removed
      * like any other).
+     *
+     * Annotations whose simple name is in [appAddedAnnotationNames] are removed
+     * from both sides first, so repair may remove or rewrite annotations that
+     * only application added while every structural change still differs.
      */
-    internal fun declarationDigest(cu: CompilationUnit): String {
+    internal fun declarationDigest(
+        cu: CompilationUnit,
+        appAddedAnnotationNames: Set<String> = emptySet()
+    ): String {
         val copy = cu.clone()
+        if (appAddedAnnotationNames.isNotEmpty()) {
+            copy.findAll(AnnotationExpr::class.java)
+                .filter { simpleAnnotationName(it.toString()) in appAddedAnnotationNames }
+                .forEach { it.remove() }
+        }
         copy.imports.clear()
         copy.findAll(MethodDeclaration::class.java).forEach { method ->
             if (method.body.isPresent) method.setBody(BlockStmt())

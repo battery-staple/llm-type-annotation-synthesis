@@ -35,20 +35,20 @@ class DeclarationValidityTest {
             "override.param",
             "override.return",
             "override.receiver",
+            // Method references resolve to a declaration, so the qualifier
+            // disagreement lives there.
+            "methodref.return",
         )
         keys.forEach { assertTrue(DeclarationValidity.isMalformedDeclaration(it), it) }
 
         val repairOwned = listOf(
             "contracts.precondition",
-            "contracts.postcondition",
-            "contracts.conditional.postcondition",
             "flowexpr.parameter.not.final",
             "return",
             "argument",
             "assignment",
             "type.argument",
             "purity.not.sideeffectfree.call",
-            "methodref.return",
         )
         repairOwned.forEach { assertFalse(DeclarationValidity.isMalformedDeclaration(it), it) }
 
@@ -57,6 +57,36 @@ class DeclarationValidityTest {
         assertTrue(DeclarationValidity.isMalformedDeclaration("flowexpr.parse.error.precondition"))
         assertTrue(DeclarationValidity.isMalformedDeclaration("expression.unparsable.precondition"))
         assertTrue(DeclarationValidity.isMalformedDeclaration("contracts.precondition.override"))
+    }
+
+    @Test
+    fun `every pinned malformed key is classified as declaration owned`() {
+        DeclarationValidity.MALFORMED_DECLARATION_KEYS.forEach { key ->
+            assertTrue(DeclarationValidity.isMalformedDeclaration(key), key)
+            assertTrue(DeclarationValidity.isDeclarationOwned(key), key)
+        }
+        // Prefix families have no fixed membership: any current or future subkey
+        // describes the same declaration placement.
+        listOf(
+            "nullness.on.receiver",
+            "field.invariant.not.final",
+            "guardsatisfied.parameters.must.match",
+        ).forEach { assertTrue(DeclarationValidity.isMalformedDeclaration(it), it) }
+    }
+
+    @Test
+    fun `declaration-owned keys are not malformed but repair cannot remove them`() {
+        DeclarationValidity.DECLARATION_OWNED_KEYS.forEach { key ->
+            assertFalse(DeclarationValidity.isMalformedDeclaration(key), key)
+            assertTrue(DeclarationValidity.isDeclarationOwned(key), key)
+        }
+        // Pinned: false postconditions are proof obligations, not syntax errors.
+        assertFalse(DeclarationValidity.isMalformedDeclaration("contracts.postcondition"))
+        assertTrue(DeclarationValidity.isDeclarationOwned("contracts.postcondition"))
+        assertFalse(DeclarationValidity.isMalformedDeclaration("contracts.conditional.postcondition"))
+        assertTrue(DeclarationValidity.isDeclarationOwned("contracts.conditional.postcondition"))
+        // Preconditions stay body-repairable.
+        assertFalse(DeclarationValidity.isDeclarationOwned("contracts.precondition"))
     }
 
     @Test
@@ -113,6 +143,71 @@ class DeclarationValidityTest {
             DeclarationValidity.fingerprint(listOf(a)) ==
                 DeclarationValidity.fingerprint(listOf(a.copy(message = "different"))),
         )
+        // Line drift does not change the fingerprint of the same defect.
+        assertEquals(
+            DeclarationValidity.fingerprint(listOf(a)),
+            DeclarationValidity.fingerprint(listOf(a.copy(lineNumber = 99))),
+        )
+    }
+
+    @Test
+    fun `declaration-owned collection keeps errors only and subtracts the baseline`() {
+        val root = File("/work/run/application")
+        val existing = diagnostic(
+            path = "/work/run/application/src/Old.java",
+            line = 5,
+            key = "contracts.postcondition",
+        )
+        val fresh = diagnostic(
+            path = "/work/run/application/src/New.java",
+            line = 9,
+            key = "contracts.conditional.postcondition",
+        )
+        val warning = diagnostic(key = "contracts.postcondition", severity = "warning")
+        val bodyOwned = diagnostic(key = "contracts.precondition")
+        val baseline = DeclarationValidity.declarationOwned(listOf(existing), root)
+
+        assertEquals(listOf("src/Old.java"), baseline.map { it.filePath })
+        assertEquals(
+            emptyList(),
+            DeclarationValidity.newDeclarationOwned(listOf(existing), root, baseline),
+        )
+        assertEquals(
+            listOf("src/New.java"),
+            DeclarationValidity.newDeclarationOwned(
+                listOf(existing, fresh, warning, bodyOwned),
+                root,
+                baseline,
+            ).map { it.filePath },
+        )
+    }
+
+    @Test
+    fun `baseline subtraction ignores line drift from added imports`() {
+        val root = File("/work/run/application")
+        val before = diagnostic(path = "/work/run/application/src/Old.java", line = 5)
+        val after = diagnostic(path = "/work/run/application/src/Old.java", line = 12)
+        val baseline = DeclarationValidity.malformed(listOf(before), root)
+
+        assertEquals(before.key(root).copy(lineNumber = 12).stableKey(), after.key(root).stableKey())
+        assertEquals(
+            emptyList(),
+            DeclarationValidity.newMalformed(listOf(after), root, baseline),
+            "an import block moved the baseline defect; it is not new",
+        )
+
+        val ownedBaseline = DeclarationValidity.declarationOwned(
+            listOf(diagnostic(line = 5, key = "contracts.postcondition")),
+            root,
+        )
+        assertEquals(
+            emptyList(),
+            DeclarationValidity.newDeclarationOwned(
+                listOf(diagnostic(line = 12, key = "contracts.postcondition")),
+                root,
+                ownedBaseline,
+            ),
+        )
     }
 
     /**
@@ -137,7 +232,8 @@ class DeclarationValidityTest {
                     }
                 }
         }
-        val missing = DeclarationValidity.MALFORMED_DECLARATION_KEYS - known
+        val missing =
+            (DeclarationValidity.MALFORMED_DECLARATION_KEYS + DeclarationValidity.DECLARATION_OWNED_KEYS) - known
         assertTrue(missing.isEmpty(), "keys not present in Checker 3.42.0: $missing")
     }
 
@@ -166,6 +262,40 @@ class DeclarationValidityTest {
         assertTrue(feedback.contains("override.param"))
         assertTrue(feedback.contains("signature"))
         assertTrue(feedback.contains("Comparator<"))
+    }
+
+    @Test
+    fun `declaration-owned feedback explains the proof obligation`() {
+        val feedback = DeclarationValidity.feedback(
+            malformed = emptyList(),
+            owned = listOf(
+                CheckerDiagnosticKey(
+                    "src/cms/Maybe.java", 88, "contracts.postcondition",
+                    "@EnsuresQualifier expression is not satisfied",
+                )
+            ),
+        )
+        assertTrue(feedback.contains("src/cms/Maybe.java:88"))
+        assertTrue(feedback.contains("contracts.postcondition"))
+        assertTrue(feedback.contains("proof obligation"))
+        assertTrue(feedback.contains("#1"))
+        assertTrue(feedback.contains("@EnsuresQualifier"))
+        assertTrue(feedback.contains("@EnsuresQualifierIf"))
+        assertTrue(feedback.contains("cannot remove or weaken"))
+        // A declaration-owned diagnostic is not described as malformed.
+        assertFalse(feedback.contains("malformed declarations"))
+    }
+
+    @Test
+    fun `feedback never mixes the aggregate error count into contract guidance`() {
+        val key = CheckerDiagnosticKey(
+            "src/cms/Sequence.java", 41, "contracts.conditional.postcondition",
+            "@EnsuresQualifierIf not satisfied on the true branch",
+        )
+        val feedback = DeclarationValidity.feedback(emptyList(), listOf(key))
+        assertTrue(feedback.contains("src/cms/Sequence.java:41"))
+        assertFalse(feedback.contains("429"))
+        assertFalse(feedback.contains("error(s)"))
     }
 
     @Test

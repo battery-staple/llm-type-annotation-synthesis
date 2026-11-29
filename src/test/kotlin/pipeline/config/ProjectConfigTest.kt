@@ -9,6 +9,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlinx.serialization.json.jsonObject
 import pipeline.stages.CastPolicy
+import pipeline.stages.DeclarationAnnotationPolicy
 import pipeline.stages.FreedomLevel
 import pipeline.stages.LocalAnnotationPolicy
 import pipeline.util.PipelineJson
@@ -39,33 +40,39 @@ class ProjectConfigTest {
     fun `repair policies default to frozen and survive YAML and snapshot round trips`() {
         assertEquals(LocalAnnotationPolicy.FROZEN, RepairSection().localVariableAnnotations)
         assertEquals(CastPolicy.FROZEN, RepairSection().castPolicy)
+        assertEquals(DeclarationAnnotationPolicy.FROZEN, RepairSection().declarationAnnotations)
 
         withTempConfig(
             """
             repair:
               local_variable_annotations: "allowed"
               cast_policy: "allowed"
+              declaration_annotations: "application_added"
             """.trimIndent()
         ) { file ->
             val config = ProjectConfig.load(file)
             assertEquals(LocalAnnotationPolicy.ALLOWED, config.repair.localVariableAnnotations)
             assertEquals(CastPolicy.ALLOWED, config.repair.castPolicy)
+            assertEquals(DeclarationAnnotationPolicy.APPLICATION_ADDED, config.repair.declarationAnnotations)
 
             val snapshot = PipelineJson.compact.encodeToString(ProjectConfig.serializer(), config)
             val repair = PipelineJson.compact.parseToJsonElement(snapshot).jsonObject.getValue("repair").jsonObject
             assertEquals("allowed", repair.getValue("local_variable_annotations").toString().trim('"'))
             assertEquals("allowed", repair.getValue("cast_policy").toString().trim('"'))
+            assertEquals("application_added", repair.getValue("declaration_annotations").toString().trim('"'))
         }
     }
 
     @Test
-    fun `omitted cast policy defaults to frozen`() = withTempConfig(
+    fun `omitted cast and declaration-annotation policies default to frozen`() = withTempConfig(
         """
         repair:
           retry_turns: 2
         """.trimIndent()
     ) { file ->
-        assertEquals(CastPolicy.FROZEN, ProjectConfig.load(file).repair.castPolicy)
+        val repair = ProjectConfig.load(file).repair
+        assertEquals(CastPolicy.FROZEN, repair.castPolicy)
+        assertEquals(DeclarationAnnotationPolicy.FROZEN, repair.declarationAnnotations)
     }
 
     @Test

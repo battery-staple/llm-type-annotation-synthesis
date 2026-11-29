@@ -196,6 +196,22 @@ class VerificationStage(private val buildRunner: BuildRunner) : PipelineStage<Ve
                         },
                 )
             }
+            // Declaration-owned diagnostics are satisfiability failures whose
+            // only fix is a declaration or annotation edit. Blind repair cannot
+            // reach them, so leaving them on the final tree must not be scored
+            // as a repair failure (FIXER_INCOMPLETE); it is an application defect.
+            val newDeclarationOwned = DeclarationValidity.newDeclarationOwned(
+                checker.diagnostics, worktree, validityEvidence.baselineDeclarationOwnedKeys,
+            )
+            if (newDeclarationOwned.isNotEmpty()) {
+                throw StageTerminalException(
+                    StageTerminalException.INVALID_ANNOTATION,
+                    "final tree contains ${newDeclarationOwned.size} declaration-owned checker diagnostic(s): " +
+                        newDeclarationOwned.take(10).joinToString("; ") {
+                            "${it.filePath}:${it.lineNumber} [${it.errorCategory}] ${it.message}"
+                        },
+                )
+            }
         }
 
         // c. Run T_reg on the tree assembled above.

@@ -74,6 +74,17 @@ pre-extension form.
   forbids even referencing `CertifiedGuards`.
 - All three appended sections are shared with synthesis; boundary rules state
   that `.astub` files are harness-owned and must not be created or edited.
+- The application workspace includes `run-checker.sh` (budgeted by
+  `agent.max_checker_invocations`). The prompt tells the agent to self-check
+  before finishing and gives the contract grammar: `#1`/`#2` are parameters,
+  `this.field` is a field, `result` is a non-void return value;
+  `@EnsuresQualifier` is a proof obligation, not a cast; `@EnsuresQualifierIf`
+  must hold on every path returning the stated result.
+- A small AST contract lint rejects only contradictions Checker Framework does
+  not report directly: a contract naming the lattice bottom qualifier, or two
+  contracts for the same target expression/result with different qualifiers.
+  Grammar, index bounds, parameter-name spelling, and result-type checks stay
+  with the Checker.
 
 ### Repair (`repair.md`, `RepairStage`)
 
@@ -90,13 +101,20 @@ pre-extension form.
 - Annotation and qualifier names — including polymorphic qualifier FQCNs —
   severities, paths, and line/column numbers remain public and are preserved.
 - Qualifier names in the prompt are **public**; the repair stage does not hide
-  them. The annotated baseline is frozen: declarations, signatures, type
-  annotations, tests, build scripts, `package-info.java`, and `.astub` files may
-  not change. Any `CertifiedGuards` call in the tree is part of that frozen
-  baseline: never add, remove, rename, or change its literals.
+  them. The annotated baseline is frozen by default: declarations, signatures,
+  type annotations, tests, build scripts, `package-info.java`, and `.astub`
+  files may not change. Any `CertifiedGuards` call in the tree is part of that
+  frozen baseline: never add, remove, rename, or change its literals.
+- `repair.declaration_annotations: application_added` is the one exception. It
+  lets repair remove or rewrite declaration annotations that application added,
+  but never annotations present in clean C-1, and never a new declaration-
+  annotation name application did not already use. The AST guard strips only the
+  application-added annotation names from both sides of the digest, so
+  structural/signature changes remain caught. `frozen` is the default.
 - The template leaves the local-variable and cast clauses to the renderer
-  (`repair.local_variable_annotations`, `repair.cast_policy`) and states the
-  sanitization promise without an absolute claim.
+  (`repair.local_variable_annotations`, `repair.cast_policy`) plus the
+  declaration-annotation clause (`repair.declaration_annotations`) and states
+  the sanitization promise without an absolute claim.
 
 ## 3. L4 artifact chain
 
@@ -121,7 +139,7 @@ thresholds, or a bounded ablation; it must never become an off-switch for them.
 | :--- | :--- |
 | Non-triviality of annotations (vacuous annotation sets are not acceptable) | Application/repair policy; `prompt.tell_non_triviality_error` only controls what the agent is *told*, not whether the invariant holds. Dynamic canary validation is explicitly deferred (`CanaryValidator` is unwired); no config value enables or disables it. |
 | No suppressions; casts only under the narrow explicit ablation | `@SuppressWarnings`/`@AssumeAssertion` are always rejected. Casts are rejected under `CastPolicy.FROZEN` (default); `CastPolicy.ALLOWED` is a bounded ablation requiring an established fact and a stop rule and leaves every other guard in force. |
-| Signature/declaration lock | `DiffAwareAstGuard` rejects signature, declaration, type-annotation, and contract/bound edits; application-added contract expressions and guard literals are frozen. |
+| Signature/declaration lock | `DiffAwareAstGuard` rejects signature, declaration, type-annotation, and contract/bound edits. Application-added contract expressions and guard literals are frozen by default; `repair.declaration_annotations: application_added` permits only application-added declaration annotations to be removed/rewritten, never C-1 annotations or new annotation names. |
 | Filesystem, test, build-script, and `.astub` freeze | `FilesystemGuard` blocks path escapes/absolute paths, build scripts, and `.astub` edits; test roots win on overlap; repair freezes `package-info.java`. |
 | Blind-fix isolation | Agents work only in the sanitized workspace; no `.git`, tooling, logs, snapshots, or other checkouts; `haltIfBenchmarkRepoDirty` rolls back contamination and halts the stage. |
 | Checker budget | `agent.max_checker_invocations` is enforced by `run-checker.sh` (counter outside the workspace) and independently by the repair stage; `repair.retry_turns` is capped by it. |
@@ -133,11 +151,13 @@ thresholds, or a bounded ablation; it must never become an off-switch for them.
 | `src/test/kotlin/pipeline/stages/PromptTemplatesTest.kt` | Strict substitution, unknown/value-introduced placeholder errors, lenient `render()`. |
 | `src/test/kotlin/pipeline/config/FreedomPolicyTest.kt` | Ceiling/feature enablement, byte-identical L0–L2 lists and enabled-only late suffix, declarative contract/dependent rules, `requiredProcessor` hints, strict source-shape rule without guards, config-only overrides. |
 | `src/test/kotlin/pipeline/stages/SynthesisPromptTest.kt` | Level-specific rule rendering, feature promotion without template edits, strict source shape unless guards enabled, empty guard section below L4 and ids/signatures only at L4 (`guard-decision.json` reference). |
-| `src/test/kotlin/pipeline/stages/ApplicationPromptTest.kt` | Legacy mutation strings at L0–L2, policy-driven poly/guard rules, no unresolved placeholders, exactly-one literal-only call wording and helper ban, no `CertifiedGuards` reference when disabled. |
+| `src/test/kotlin/pipeline/stages/ApplicationPromptTest.kt` | Legacy mutation strings at L0–L2, policy-driven poly/guard rules, no unresolved placeholders, exactly-one literal-only call wording and helper ban, no `CertifiedGuards` reference when disabled, budgeted checker self-check and contract-expression rules. |
 | `src/test/kotlin/pipeline/stages/BoundaryRulesSectionTest.kt` | Boundary section empty below L3 or when explicitly disabled; pre-supplied stub rules in both prompts; no new rule text. |
 | `src/test/kotlin/pipeline/stages/GuardTemplatesTest.kt` | Deterministic emission, id/signature catalog, literal-only arguments, source/catalog digests, harness-emitted source round-trip, feature-gated helper validation. |
 | `src/test/kotlin/pipeline/stages/ValidateCertifiedHelpersTest.kt` | Decision validation (unknown id, non-literals, empty args, >1 guard), byte-exact emission, one-byte mutation rejection, agent-authored helper rejection, disabled-feature no-op. |
 | `src/test/kotlin/pipeline/validators/AstGuardTest.kt` | One literal-only guard call when enabled; rejection when disabled, with two calls, wrong method, non-literals, or outside an existing method body; suppression/contract/dependent gating. |
-| `src/test/kotlin/pipeline/validators/DiffAwareAstGuardTest.kt` | Signature and declaration digest lock, suppression/cast policies, frozen guard literals/methods/calls, test-file edits. |
+| `src/test/kotlin/pipeline/validators/AstGuardContractTest.kt` | Bottom-qualifier contracts and incomparable contract pairs are rejected; comparable redundant pairs, built-in lattices, and Checker-owned grammar/index errors are left alone. |
+| `src/test/kotlin/pipeline/validators/DiffAwareAstGuardTest.kt` | Signature and declaration digest lock, suppression/cast policies, frozen guard literals/methods/calls, test-file edits, and the application-added declaration-annotation policy. |
 | `src/test/kotlin/pipeline/stages/RepairStageTest.kt` | Diagnostic canonicalization/redaction (paths, values, contracts, bounds, poly names), source export not rewritten, checker-script redactor and budget line. |
-| `src/test/kotlin/pipeline/stages/RepairPromptTest.kt` | Renderer-owned clauses, all four local/cast combinations, narrowed sanitization promise, frozen guard wording with enabled and disabled feature. |
+| `src/test/kotlin/pipeline/stages/RepairPromptTest.kt` | Renderer-owned clauses, all local/cast/declaration-annotation combinations, narrowed sanitization promise, frozen guard wording with enabled and disabled feature. |
+| `src/test/kotlin/pipeline/runners/DeclarationValidityTest.kt` | Malformed vs declaration-owned tiers, every pinned key exists in Checker 3.42.0, line-insensitive baseline subtraction, and tier-specific feedback. |

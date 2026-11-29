@@ -209,6 +209,12 @@ enum class CastPolicy {
 }
 
 @Serializable
+enum class DeclarationAnnotationPolicy {
+    @SerialName("frozen") FROZEN,
+    @SerialName("application_added") APPLICATION_ADDED
+}
+
+@Serializable
 enum class GuardrailViolationCategory {
     @SerialName("executable_edit") EXECUTABLE_EDIT,
     @SerialName("suppression") SUPPRESSION,

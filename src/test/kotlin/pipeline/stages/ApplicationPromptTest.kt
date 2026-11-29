@@ -22,6 +22,7 @@ class ApplicationPromptTest {
             "qualifier_names" to "@A, @B",
             "qualifier_import_prefixes" to "example.quals",
             "custom_quals_jar_path" to ".agent-libs/custom-quals.jar",
+            "max_checker_invocations" to "20",
             "production_globs" to "src/**",
             "test_globs" to "test/**",
             // Mirror ApplicationStage's rendering: an empty annotation list is
@@ -80,12 +81,20 @@ class ApplicationPromptTest {
         assertFalse(renderedFalse.contains("{{"), "every placeholder must be replaced")
     }
 
+    /**
+     * The body of the section that starts at [heading], stopping at the next
+     * `## ` heading. Prompt assertions about one list must not accidentally
+     * read the later sections that legitimately mention the same names.
+     */
+    private fun sectionAfter(prompt: String, heading: String): String =
+        prompt.substringAfter(heading).substringBefore("\n## ")
+
     @Test
     fun `contracts are forbidden at L0 and allowed at L1`() {
         val l0 = render(false, EffectiveFreedomPolicy(FreedomLevel.LEVEL_0, emptyMap()))
         assertTrue(l0.contains("@RequiresQualifier"))
         assertTrue(
-            l0.substringAfter("Do not add any of the following annotations")
+            sectionAfter(l0, "Do not add any of the following annotations")
                 .contains("@RequiresQualifier"),
             "L0 must list @RequiresQualifier as forbidden",
         )
@@ -97,7 +106,7 @@ class ApplicationPromptTest {
             "L1 must permit @RequiresQualifier",
         )
         assertFalse(
-            l1.substringAfter("Do not add any of the following annotations")
+            sectionAfter(l1, "Do not add any of the following annotations")
                 .contains("@RequiresQualifier"),
             "L1 must not forbid @RequiresQualifier",
         )
@@ -107,7 +116,7 @@ class ApplicationPromptTest {
     fun `dependent qualifiers are forbidden at L0 and allowed at L2`() {
         val l0 = render(false, EffectiveFreedomPolicy(FreedomLevel.LEVEL_0, emptyMap()))
         assertTrue(
-            l0.substringAfter("Do not add any of the following annotations")
+            sectionAfter(l0, "Do not add any of the following annotations")
                 .contains("@IntRange"),
         )
 
@@ -130,7 +139,7 @@ class ApplicationPromptTest {
             ),
         )
         assertTrue(
-            default.substringAfter("Do not add any of the following annotations")
+            sectionAfter(default, "Do not add any of the following annotations")
                 .contains("@RequiresQualifier"),
         )
         assertTrue(
@@ -236,7 +245,8 @@ class ApplicationPromptTest {
         )
 
         val l2 = render(false, EffectiveFreedomPolicy(FreedomLevel.LEVEL_2, emptyMap()))
-        val forbiddenSection = l2.substringAfter(
+        val forbiddenSection = sectionAfter(
+            l2,
             "Do not add any of the following annotations under any name or package:",
         )
         assertTrue(
@@ -449,6 +459,24 @@ class ApplicationPromptTest {
     fun `poly-only override still forbids CertifiedGuards references`() {
         val prompt = render(false, EffectiveFreedomPolicy(FreedomLevel.LEVEL_3, emptyMap()))
         assertTrue(prompt.contains("Do not reference `CertifiedGuards`"), prompt)
+    }
+
+    @Test
+    fun `checker self-check states the budget and contract argument rules`() {
+        val prompt = render(false)
+        assertTrue(prompt.contains("## Checker self-check"), prompt)
+        assertTrue(prompt.contains("./run-checker.sh"), prompt)
+        assertTrue(prompt.contains("budget-limited to 20"), prompt)
+        assertTrue(prompt.contains("`#1`, `#2`"), prompt)
+        assertTrue(prompt.contains("this.field"), prompt)
+        assertTrue(prompt.contains("proof obligation, not a cast"), prompt)
+        assertTrue(prompt.contains("every path that returns the stated result"), prompt)
+        assertFalse(prompt.contains("{{"), "every placeholder must be replaced")
+
+        assertTrue(
+            PromptTemplates.load("application.md").contains("{{max_checker_invocations}}"),
+            "the budget must come from agent.max_checker_invocations",
+        )
     }
 
     @Test

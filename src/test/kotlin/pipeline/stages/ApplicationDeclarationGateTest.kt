@@ -6,8 +6,11 @@ import kotlin.io.path.createTempDirectory
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import pipeline.config.BuildSection
 import pipeline.config.PathsSection
 import pipeline.config.ProjectConfig
@@ -138,6 +141,31 @@ class ApplicationDeclarationGateTest {
         message = "precondition of get is not satisfied",
     )
 
+    /** A parsed annotation the Checker disproved: not malformed, but declaration-owned. */
+    private fun ownedDeclarationError(line: Int = 7) = CheckerDiagnostic(
+        filePath = "src/main/java/Main.java",
+        lineNumber = line,
+        columnNumber = null,
+        severity = "error",
+        errorCategory = "contracts.postcondition",
+        message = "postcondition of get is not satisfied",
+    )
+
+    private fun newWorktree(root: File): File {
+        val worktree = File(root, "worktree")
+        worktree.mkdirs()
+        Git.run(worktree, "init")
+        Git.run(worktree, "config", "user.email", "test@example.com")
+        Git.run(worktree, "config", "user.name", "Test")
+        File(worktree, "src/main/java/Main.java").apply {
+            parentFile.mkdirs()
+            writeText("class Main { String value; }\n")
+        }
+        Git.run(worktree, "add", "-A")
+        Git.run(worktree, "commit", "--no-gpg-sign", "-q", "-m", "baseline")
+        return worktree
+    }
+
     @Test
     fun `a malformed declaration is retried then terminates as invalid annotation`() = runBlocking {
         val root = createTempDirectory("application-declaration-gate").toFile()
@@ -247,6 +275,136 @@ class ApplicationDeclarationGateTest {
             root.deleteRecursively()
         }
     }
+
+    /**
+     * A declaration-owned diagnostic (the annotation parsed, the Checker
+     * disproved it) is retried like a malformed one when repair is frozen: the
+     * declaration lock would otherwise preserve the false claim forever.
+     */
+    @Test
+    fun `a declaration-owned diagnostic is retried then terminates as invalid annotation when repair is frozen`() =
+        runBlocking {
+            val root = createTempDirectory("application-owned-frozen").toFile()
+            val runId = RunId("run-declaration-owned-frozen")
+            try {
+                val worktree = newWorktree(root)
+                val dbFile = File(root, "data/pipeline.db")
+                SQLiteDatabaseManager(dbFile).use { database ->
+                    database.recordRunStart(runRecord(runId))
+                    val ctx = context(root, dbFile, database, worktree, runId)
+                    database.recordStep(
+                        StepTrajectoryRecord(
+                            stepId = ctx.stepId, runId = runId, stepNumber = 4, attemptNumber = 1,
+                            stepName = "application", success = false, startedAt = Instant.now().toString(),
+                        )
+                    )
+                    assertEquals(
+                        pipeline.stages.DeclarationAnnotationPolicy.FROZEN,
+                        ctx.config.repair.declarationAnnotations,
+                    )
+                    val agent = BadAnnotationAgent()
+                    val runner = GateBuildRunner(annotatedDiagnostics = listOf(ownedDeclarationError(), bodyError()))
+
+                    val error = assertFailsWith<StageTerminalException> {
+                        ApplicationStage(agent, runner).execute(
+                            ctx, ApplicationInput(ApplicationTarget(CommitHash("a".repeat(40)), worktree), lattice(root)),
+                        )
+                    }
+                    assertEquals(StageTerminalException.INVALID_ANNOTATION, error.status)
+                    assertTrue(error.message!!.contains("repair is frozen"), error.message)
+                    assertEquals(ctx.config.application.retrySessions, agent.prompts.size)
+                    assertEquals(1 + ctx.config.application.retrySessions, runner.checkerCalls)
+
+                    val records = database.readDiscardedAttempts(runId)
+                    assertEquals(ctx.config.application.retrySessions, records.size)
+                    assertTrue(records.all { it.discardCheck == DiscardCheck.DECLARATION_INVALID })
+                    assertTrue(records.all { it.feedback!!.contains("contracts.postcondition") })
+                    assertTrue(records.all { it.feedback!!.contains("src/main/java/Main.java:7") })
+                    // The rejected tree is restored, not handed to the next stage.
+                    assertEquals("", Git.statusPorcelain(worktree).trim())
+                }
+            } finally {
+                root.deleteRecursively()
+            }
+        }
+
+    /**
+     * Under `repair.declaration_annotations = application_added`, the final
+     * session hands a declaration-owned tree to repair instead of terminating:
+     * repair may now remove the application-added declaration. The evidence
+     * records the owned key and marks the bundle inadmissible so it is never
+     * restored from cache.
+     */
+    @Test
+    fun `the final declaration-owned attempt is accepted for repair when application-added declarations may be removed`() =
+        runBlocking {
+            val root = createTempDirectory("application-owned-accepted").toFile()
+            val runId = RunId("run-declaration-owned-accepted")
+            try {
+                val worktree = newWorktree(root)
+                val dbFile = File(root, "data/pipeline.db")
+                SQLiteDatabaseManager(dbFile).use { database ->
+                    database.recordRunStart(runRecord(runId))
+                    val base = context(root, dbFile, database, worktree, runId)
+                    val ctx = base.copy(
+                        config = base.config.copy(
+                            repair = base.config.repair.copy(
+                                declarationAnnotations =
+                                    pipeline.stages.DeclarationAnnotationPolicy.APPLICATION_ADDED,
+                            ),
+                        ),
+                    )
+                    database.recordStep(
+                        StepTrajectoryRecord(
+                            stepId = ctx.stepId, runId = runId, stepNumber = 4, attemptNumber = 1,
+                            stepName = "application", success = false, startedAt = Instant.now().toString(),
+                        )
+                    )
+                    val agent = BadAnnotationAgent()
+                    val runner = GateBuildRunner(annotatedDiagnostics = listOf(ownedDeclarationError(), bodyError()))
+
+                    val outcome = ApplicationStage(agent, runner).execute(
+                        ctx, ApplicationInput(ApplicationTarget(CommitHash("a".repeat(40)), worktree), lattice(root)),
+                    )
+                    assertTrue(outcome is StageResult.Success, "outcome was $outcome")
+                    assertEquals(ctx.config.application.retrySessions, agent.prompts.size)
+                    assertEquals(1 + ctx.config.application.retrySessions, runner.checkerCalls)
+
+                    // Earlier sessions were discarded; the last one is handed off.
+                    val records = database.readDiscardedAttempts(runId)
+                    assertEquals(ctx.config.application.retrySessions - 1, records.size)
+                    assertTrue(records.all { it.discardCheck == DiscardCheck.DECLARATION_INVALID })
+                    // The tree is not reset on the handoff attempt.
+                    assertTrue(Git.statusPorcelain(worktree).isNotBlank(), "handed-off tree must keep its edits")
+
+                    val annotated = outcome.data
+                    val validityFile = annotated.declarationValidityFile
+                    assertTrue(validityFile != null && validityFile.isFile)
+                    val evidence = PipelineJson.json.decodeFromString(
+                        pipeline.runners.DeclarationValidityEvidence.serializer(), validityFile.readText(),
+                    )
+                    assertFalse(evidence.admissible, "an owned handoff must not be reusable from cache")
+                    assertEquals(0, evidence.malformedCount)
+                    assertEquals(1, evidence.declarationOwnedCount)
+                    assertEquals(
+                        "contracts.postcondition",
+                        evidence.declarationOwnedKeys.single().errorCategory,
+                    )
+                    assertEquals(0, evidence.baselineDeclarationOwnedCount)
+
+                    val audit = PipelineJson.json.parseToJsonElement(annotated.astAuditFile.readText()).jsonObject
+                    assertFalse(audit.getValue("declaration_admissible").jsonPrimitive.content.toBoolean())
+                    assertEquals(0, audit.getValue("malformed_declarations").jsonPrimitive.content.toInt())
+                    assertEquals(1, audit.getValue("declaration_owned_declarations").jsonPrimitive.content.toInt())
+                    assertEquals(
+                        0,
+                        audit.getValue("baseline_declaration_owned_declarations").jsonPrimitive.content.toInt(),
+                    )
+                }
+            } finally {
+                root.deleteRecursively()
+            }
+        }
 
     private fun runRecord(runId: RunId) = EvaluationRunRecord(
         runId = runId,
