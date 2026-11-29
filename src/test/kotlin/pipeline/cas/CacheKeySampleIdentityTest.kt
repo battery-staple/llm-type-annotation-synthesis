@@ -25,6 +25,7 @@ import pipeline.stages.AutomatedTriageStage
 import pipeline.stages.BenchmarkId
 import pipeline.stages.BlindRepairTarget
 import pipeline.stages.BugContext
+import pipeline.stages.CastPolicy
 import pipeline.stages.CheckerCategory
 import pipeline.stages.CheckerConfig
 import pipeline.stages.CommitHash
@@ -355,6 +356,26 @@ class CacheKeySampleIdentityTest {
         val repairBase = repair.computeCacheKey(context(0, config = base), repairInput)
         assertNotEquals(repairBase, repair.computeCacheKey(context(0, config = lifted), repairInput))
         assertNotEquals(repairBase, repair.computeCacheKey(context(0, config = dependentOn), repairInput))
+    }
+
+    @Test
+    fun `cast policy forks repair cache key`() {
+        val base = ProjectConfig()
+        val allowed = base.copy(repair = base.repair.copy(castPolicy = CastPolicy.ALLOWED))
+        val repair = RepairStage(noopAgent, noopRunner)
+        val repairInput = RepairInput(
+            target = BlindRepairTarget(parent, File("/nonexistent/repair")),
+            checker = CheckerConfig(
+                missingFile, "demo.qual.DemoChecker", CheckerCategory.BUILTIN_CHECKER,
+                listOf(Fqcn("demo.qual.Demo")),
+            ),
+            initialCheckerErrorsLog = missingFile,
+            annotationsPatch = missingFile,
+        )
+        assertNotEquals(
+            repair.computeCacheKey(context(0, config = base), repairInput),
+            repair.computeCacheKey(context(0, config = allowed), repairInput),
+        )
     }
 
     @Test

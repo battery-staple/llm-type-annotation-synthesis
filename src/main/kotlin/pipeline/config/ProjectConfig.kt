@@ -15,6 +15,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
 import pipeline.stages.AllowedCheckers
 import pipeline.stages.BuiltinCheckerCatalog
+import pipeline.stages.CastPolicy
 import pipeline.stages.CheckerCategory
 import pipeline.stages.FreedomLevel
 import pipeline.stages.GuardrailsMode
@@ -160,6 +161,7 @@ data class CheckerSection(
 @Serializable
 data class RepairSection(
     @SerialName("local_variable_annotations") val localVariableAnnotations: LocalAnnotationPolicy = LocalAnnotationPolicy.FROZEN,
+    @SerialName("cast_policy") val castPolicy: CastPolicy = CastPolicy.FROZEN,
     @SerialName("internet_access") val internetAccess: Boolean = false,
     /** Turn budget; still bounded by agent.max_checker_invocations at runtime. */
     @SerialName("retry_turns") val retryTurns: Int = 4

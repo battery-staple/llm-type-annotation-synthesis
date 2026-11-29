@@ -1166,6 +1166,7 @@ def extract_key_config(config: dict[str, Any], run_row: dict[str, Any]) -> dict[
         "synthesis_freedom_level": synth_cfg.get("freedom_level"),
         "synthesis_allowed_checkers": synth_cfg.get("allowed_checkers"),
         "repair_local_var_annotations": repair_cfg.get("local_variable_annotations"),
+        "repair_cast_policy": repair_cfg.get("cast_policy"),
         "repair_internet_access": repair_cfg.get("internet_access"),
         "prompt_tell_non_triviality_error": prompt_cfg.get("tell_non_triviality_error"),
         "agent_steps": steps_cfg,

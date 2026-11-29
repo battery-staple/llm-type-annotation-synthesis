@@ -53,6 +53,11 @@ class RepairStage(
     override fun computeCacheKey(ctx: RunContext, input: RepairInput): CasKey {
         val checker = input.checker
         val template = runCatching { PromptTemplates.load("repair.md") }.getOrDefault("")
+        // The policy-specific rule text lives in Kotlin, so hash it alongside the
+        // template: an edit to either must fork the repair cache.
+        val promptContent = template +
+            repairLocalVariableRule(ctx.config.repair.localVariableAnnotations) +
+            repairCastRule(ctx.config.repair.castPolicy)
         val stageInput = mapOf(
             "parent" to input.target.parentHash.toString(),
             "annotations_patch_sha" to fileShaOrMissing(input.annotationsPatch),
@@ -71,6 +76,7 @@ class RepairStage(
             "build_timeout_ms" to ctx.config.agent.timeoutMs,
             "max_checker_invocations" to ctx.config.agent.maxCheckerInvocations,
             "local_variable_annotations" to ctx.config.repair.localVariableAnnotations.name.lowercase(),
+            "cast_policy" to ctx.config.repair.castPolicy.name.lowercase(),
             "guardrails_mode" to ctx.config.guardrails.mode.name.lowercase(),
             "production_roots" to ctx.productionRoots.sorted(),
             "test_roots" to ctx.testRoots.sorted(),
@@ -81,7 +87,7 @@ class RepairStage(
                 ctx.config.effectiveFreedomPolicy()
             ).sorted(),
         )
-        return CacheKeys.compute(ctx, stageName, stageInput, emptyList(), configSlice, template, includeSampleIdentity = !isDeterministic)
+        return CacheKeys.compute(ctx, stageName, stageInput, emptyList(), configSlice, promptContent, includeSampleIdentity = !isDeterministic)
     }
 
     override suspend fun execute(ctx: RunContext, input: RepairInput): StageResult<RepairResult> {
@@ -138,15 +144,7 @@ class RepairStage(
         val qualifierNames = BuiltinCheckerCatalog.visibleQualifierNames(baseQualifierNames, policy)
         val basePrompt = PromptTemplates.render(
             template,
-            mapOf(
-                "initial_checker_errors" to initialErrors,
-                "qualifier_names" to qualifierNames.joinToString(", "),
-                "processor" to checker.processor,
-                "custom_quals_jar_path" to ".agent-libs/custom-quals.jar",
-                "max_checker_invocations" to ctx.config.agent.maxCheckerInvocations.toString(),
-                "production_roots" to pipeline.validators.SourceRoots.display(ctx.productionRoots),
-                "production_globs" to pipeline.validators.SourceRoots.displayGlobs(ctx.productionRoots),
-            ),
+            repairPromptValues(ctx.config, checker, initialErrors, qualifierNames, ctx.productionRoots),
         )
 
         val fullTranscript = state.fullTranscript
@@ -239,7 +237,8 @@ class RepairStage(
                 "HEAD",
                 ctx.config.repair.localVariableAnnotations,
                 ctx.productionRoots,
-                ctx.testRoots
+                ctx.testRoots,
+                ctx.config.repair.castPolicy
             )
             lastAuditValid = pathAudit.valid && repairAudit.valid
             lastAuditViolations = violationTexts(pathAudit.violations) + violationTexts(repairAudit.violations)
@@ -355,6 +354,11 @@ class RepairStage(
         }
         val antiCheatJson = buildJsonObject {
             put("valid", JsonPrimitive(lastAuditValid))
+            put(
+                "local_variable_annotations",
+                JsonPrimitive(ctx.config.repair.localVariableAnnotations.name.lowercase()),
+            )
+            put("cast_policy", JsonPrimitive(ctx.config.repair.castPolicy.name.lowercase()))
             put(
                 "guard_types",
                 JsonArray(lastAuditGuardTypes.map { JsonPrimitive(it) }),
@@ -778,6 +782,65 @@ internal fun harnessEnvExports(checker: CheckerConfig, ctx: RunContext): String 
     "export CF_TARGET_COMPATIBILITY=\"${ctx.targetCompatibility}\"",
     "export GUARDRAILS_MODE=\"${ctx.config.guardrails.mode.name.lowercase()}\"",
 ).joinToString("\n")
+
+/**
+ * Values for the repair template, built from the runtime config so the rendered
+ * prompt always reflects the effective policies. Both the stage and the prompt
+ * tests render through this function.
+ */
+internal fun repairPromptValues(
+    config: pipeline.config.ProjectConfig,
+    checker: CheckerConfig,
+    initialErrors: String,
+    qualifierNames: List<String>,
+    productionRoots: List<String>,
+): Map<String, String> = mapOf(
+    "initial_checker_errors" to initialErrors,
+    "qualifier_names" to qualifierNames.joinToString(", "),
+    "processor" to checker.processor,
+    "custom_quals_jar_path" to ".agent-libs/custom-quals.jar",
+    "max_checker_invocations" to config.agent.maxCheckerInvocations.toString(),
+    "local_variable_rule" to repairLocalVariableRule(config.repair.localVariableAnnotations),
+    "cast_rule" to repairCastRule(config.repair.castPolicy),
+    "production_roots" to pipeline.validators.SourceRoots.display(productionRoots),
+    "production_globs" to pipeline.validators.SourceRoots.displayGlobs(productionRoots),
+)
+
+/**
+ * Whole clause injected into the repair prompt for the configured local-variable
+ * policy. Declaration, field, parameter, and header rules stay unconditional in
+ * the template; only the local-variable rule varies here.
+ */
+internal fun repairLocalVariableRule(policy: LocalAnnotationPolicy): String = when (policy) {
+    LocalAnnotationPolicy.FROZEN ->
+        "- NEVER add, remove, move, or rewrite a type-use qualifier annotation on a\n" +
+            "  declaration or its parts: fields, parameters, return types, local-variable\n" +
+            "  types, and the type arguments or nested types of a declaration. Qualifiers\n" +
+            "  on cast expressions inside method bodies are governed by the cast rule below."
+    LocalAnnotationPolicy.ALLOWED ->
+        "- NEVER add, remove, move, or rewrite a type-use qualifier annotation on a\n" +
+            "  declaration or its parts: fields, parameters, return types, and the type\n" +
+            "  arguments or nested types of a declaration. You MAY add, remove, move, or\n" +
+            "  rewrite type-use qualifiers on local-variable types inside method bodies;\n" +
+            "  declarations, signatures, fields, and headers stay frozen. Qualifiers on\n" +
+            "  cast expressions inside method bodies are governed by the cast rule below."
+}
+
+/** Whole clause injected into the repair prompt for the configured cast policy. */
+internal fun repairCastRule(policy: CastPolicy): String = when (policy) {
+    CastPolicy.FROZEN ->
+        "- NEVER add a type-annotated cast such as `(@Qualifier Type) expr`, and never\n" +
+            "  use a cast, `castNonNull`, `NullnessUtil`, or any other coercion to silence a\n" +
+            "  diagnostic. An annotated cast is a checker bypass, not a repair; the `CAST`\n" +
+            "  guard rejects added `castNonNull`/`NullnessUtil` calls and method references."
+    CastPolicy.ALLOWED ->
+        "- Casts are permitted only as a narrow repair inside method bodies: you may add\n" +
+            "  an annotated cast such as `(@Qualifier Type) expr` when the checker\n" +
+            "  diagnostics justify the qualifier and no declaration-level edit is needed.\n" +
+            "  Keep the cast as local as possible; do not use it to disable a check you\n" +
+            "  cannot justify. Suppressions, `@AssumeAssertion`, and edits to declarations,\n" +
+            "  tests, or build files remain forbidden."
+}
 
 /** Records one guardrail event per violation; violations are treated opaquely as text. */
 internal fun appendRepairViolationEvents(

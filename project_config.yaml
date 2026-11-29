@@ -113,6 +113,9 @@ checker:
 
 repair:
   local_variable_annotations: "frozen"
+  # "frozen" (default) bans casts and coercions; "allowed" permits narrow cast
+  # use in the repair stage only, with every other guard left in force.
+  cast_policy: "frozen"
   internet_access: false
   # Feedback turns per repair execution. The effective bound is
   # min(retry_turns, agent.max_checker_invocations).

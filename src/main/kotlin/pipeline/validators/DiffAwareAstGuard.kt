@@ -29,6 +29,7 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import pipeline.cas.ChangedPath
+import pipeline.stages.CastPolicy
 import pipeline.stages.GuardrailViolationCategory
 import pipeline.stages.LocalAnnotationPolicy
 import pipeline.util.Git
@@ -77,10 +78,11 @@ object DiffAwareAstGuard {
         worktree: File,
         changedPaths: List<ChangedPath>,
         baselineRef: String,
-        localAnnotationPolicy: LocalAnnotationPolicy
+        localAnnotationPolicy: LocalAnnotationPolicy,
+        castPolicy: CastPolicy = CastPolicy.FROZEN
     ): RepairAuditResult = validate(
         worktree, changedPaths, baselineRef, localAnnotationPolicy,
-        SourceRoots.DEFAULT_PRODUCTION_ROOTS, SourceRoots.DEFAULT_TEST_ROOTS
+        SourceRoots.DEFAULT_PRODUCTION_ROOTS, SourceRoots.DEFAULT_TEST_ROOTS, castPolicy
     )
 
     fun validate(
@@ -89,7 +91,8 @@ object DiffAwareAstGuard {
         baselineRef: String,
         localAnnotationPolicy: LocalAnnotationPolicy,
         productionRoots: List<String>,
-        testRoots: List<String>
+        testRoots: List<String>,
+        castPolicy: CastPolicy = CastPolicy.FROZEN
     ): RepairAuditResult {
         ensureLanguageLevel()
         val violations = mutableListOf<RepairViolation>()
@@ -169,7 +172,9 @@ object DiffAwareAstGuard {
 
             guardDeclarationAndSuppressionLock(baseline, modified, relPath, violations)
             guardAssumeAssertion(baseline, modified, relPath, violations)
-            guardUtilityBypass(baseline, modified, relPath, violations)
+            if (castPolicy == CastPolicy.FROZEN) {
+                guardUtilityBypass(baseline, modified, relPath, violations)
+            }
             guardDeclarationDigest(baseline, modified, relPath, violations)
             if (localAnnotationPolicy == LocalAnnotationPolicy.FROZEN) {
                 guardLocalAnnotations(baseline, modified, relPath, violations)
@@ -181,6 +186,7 @@ object DiffAwareAstGuard {
             put("valid", violations.isEmpty())
             put("baseline_ref", JsonPrimitive(baselineRef))
             put("local_annotation_policy", JsonPrimitive(localAnnotationPolicy.name.lowercase()))
+            put("cast_policy", JsonPrimitive(castPolicy.name.lowercase()))
             put("violation_count", violations.size)
             put("categories", buildJsonArray { categories.forEach { add(JsonPrimitive(it)) } })
             put("files_checked", buildJsonArray { filesChecked.forEach { add(JsonPrimitive(it)) } })
