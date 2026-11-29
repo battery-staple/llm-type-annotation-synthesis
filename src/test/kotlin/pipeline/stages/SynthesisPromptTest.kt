@@ -122,7 +122,7 @@ class SynthesisPromptTest {
         }
 
     @Test
-    fun `relaxed annotation_only_sources permits helpers while the bottom qualifier rule remains`() {
+    fun `lifting annotation_only_sources alone keeps the strict source-shape rule`() {
         val base = ProjectConfig()
         val lifted = base.copy(
             synthesis = base.synthesis.copy(
@@ -140,6 +140,28 @@ class SynthesisPromptTest {
             },
             prompt,
         )
+        assertTrue(prompt.contains("contain only annotation declarations"), prompt)
+        assertFalse(prompt.contains("Helper classes, interfaces, enums, records"), prompt)
+
+        // The structural lattice rules must still be present.
+        assertTrue(prompt.contains("EXACTLY ONE bottom qualifier"), prompt)
+        assertTrue(prompt.contains("Multiple bottoms found"), prompt)
+        assertFalse("{{" in prompt || "}}" in prompt, prompt)
+    }
+
+    @Test
+    fun `certified guard templates permit helpers in the source-shape rule`() {
+        val base = ProjectConfig()
+        val guarded = base.copy(
+            synthesis = base.synthesis.copy(
+                freedomLevel = FreedomLevel.LEVEL_2,
+                featureLevels = mapOf(
+                    "annotation_only_sources" to "level0",
+                    "certified_guard_templates" to "level2",
+                ),
+            ),
+        )
+        val prompt = render(guarded)
         assertTrue(
             prompt.contains(
                 "Helper classes, interfaces, enums, records, methods, fields, and other declarations " +
@@ -149,11 +171,6 @@ class SynthesisPromptTest {
         )
         assertTrue(prompt.contains("annotation-only sources are not required by this run's policy"), prompt)
         assertFalse(prompt.contains("contain only annotation declarations"), prompt)
-
-        // Lifting the source-shape restriction must not drop the structural lattice rules.
-        assertTrue(prompt.contains("EXACTLY ONE bottom qualifier"), prompt)
-        assertTrue(prompt.contains("Multiple bottoms found"), prompt)
-        assertFalse("{{" in prompt || "}}" in prompt, prompt)
     }
 
     @Test

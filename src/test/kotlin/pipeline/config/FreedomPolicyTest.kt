@@ -208,8 +208,9 @@ class FreedomPolicyTest {
         )
         assertFalse(level1.getValue("lattice_rules").contains("must also be the lattice root"))
 
-        // A Level 2 ceiling that pins annotation_only_sources to Level 0 lifts it;
-        // the relaxed text must be stated positively instead of simply omitted.
+        // Lifting annotation_only_sources alone does not permit helpers: the
+        // source-shape rule follows the validator and stays strict until the
+        // certified_guard_templates capability is enabled too.
         val liftedSourceShape = EffectiveFreedomPolicy(
             FreedomLevel.LEVEL_2,
             mapOf("annotation_only_sources" to FeatureLevel.LEVEL_0),
@@ -217,13 +218,25 @@ class FreedomPolicyTest {
         assertTrue(liftedSourceShape.getValue("restrictions_lifted").contains("annotation_only_sources"))
         assertFalse(liftedSourceShape.getValue("restrictions_enforced").contains("annotation_only_sources"))
         assertTrue(
+            liftedSourceShape.getValue("source_shape_rule").contains("contain only annotation declarations"),
+        )
+        assertFalse(
             liftedSourceShape.getValue("source_shape_rule").contains("Helper classes, interfaces, enums, records"),
         )
+        val guardedSourceShape = EffectiveFreedomPolicy(
+            FreedomLevel.LEVEL_2,
+            mapOf(
+                "annotation_only_sources" to FeatureLevel.LEVEL_0,
+                "certified_guard_templates" to FeatureLevel.LEVEL_2,
+            ),
+        ).promptVariables()
         assertTrue(
-            liftedSourceShape.getValue("source_shape_rule")
+            guardedSourceShape.getValue("source_shape_rule").contains("Helper classes, interfaces, enums, records"),
+        )
+        assertTrue(
+            guardedSourceShape.getValue("source_shape_rule")
                 .contains("annotation-only sources are not required by this run's policy"),
         )
-        assertFalse(liftedSourceShape.getValue("source_shape_rule").contains("contain only annotation declarations"))
 
         // Pinning the root-default restriction to Level 1 re-enforces its strict text.
         val enforcedRootDefault = EffectiveFreedomPolicy(
@@ -365,5 +378,13 @@ class FreedomPolicyTest {
         )
         assertTrue(fromConfig.enabled("external_boundary_astubs"))
         assertEquals("level4", fromConfig.promptVariables().getValue("freedom_level"))
+    }
+
+    @Test
+    fun `level3 default keeps the strict source-shape rule`() {
+        val vars = EffectiveFreedomPolicy(FreedomLevel.LEVEL_3, emptyMap()).promptVariables()
+        assertTrue(vars.getValue("restrictions_lifted").contains("annotation_only_sources"))
+        assertTrue(vars.getValue("source_shape_rule").contains("contain only annotation declarations"))
+        assertFalse(vars.getValue("source_shape_rule").contains("Helper classes"))
     }
 }
