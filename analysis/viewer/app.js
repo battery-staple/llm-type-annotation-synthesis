@@ -55,6 +55,12 @@
     placementDiffRequest: 0,
     // Provisional transcript streamed while a step runs (see syncLiveTranscript).
     live: { runId: null, stepId: null, offset: 0, events: [], timer: null, busy: false, missing: 0 },
+    // Open/closed preference for each transcript collapsible (e.g. a Reasoning
+    // section), keyed by identity rather than DOM position. Live refreshes
+    // rebuild the transcript HTML, so without this an expanded section closes
+    // on the next poll. Keyed by run/step too, so switching steps cannot leak
+    // one step's preferences onto another's.
+    collapsePrefs: new Map(),
   };
 
   const $ = (id) => document.getElementById(id);
@@ -2109,7 +2115,11 @@
     switch (tabName) {
       case "overview": container.innerHTML = renderStageOverview(step); bindArtifactLinks(container, step); break;
       case "patch": container.innerHTML = renderStagePatch(step); bindDiffHandlers(container, step); break;
-      case "transcript": container.innerHTML = renderStageTranscript(step); bindTranscriptHandlers(container); break;
+      case "transcript":
+        container.innerHTML = renderStageTranscript(step);
+        bindTranscriptHandlers(container);
+        restoreTranscriptState(container);
+        break;
       case "diagnostics": container.innerHTML = renderStageDiagnostics(step); break;
       case "tests": container.innerHTML = renderStageTests(step); break;
       case "guardrails": container.innerHTML = renderStageGuardrails(step); break;
@@ -2242,17 +2252,17 @@
       // First events: swap the "nothing recorded" placeholder for the full view.
       container.innerHTML = tmp.innerHTML;
       bindTranscriptHandlers(container);
+      restoreTranscriptState(container);
       $("cntTranscript").textContent = String(state.live.events.length);
       if (nearBottom) scroller.scrollTop = scroller.scrollHeight;
       updateCompactChrome();
       return;
     }
 
-    const openStates = [...timeline.querySelectorAll("details")].map((d) => d.open);
     const hiddenBodies = [...timeline.querySelectorAll(".turn-body")].map((b) => b.classList.contains("hidden"));
 
     timeline.innerHTML = fresh.innerHTML;
-    timeline.querySelectorAll("details").forEach((d, i) => { if (i < openStates.length) d.open = openStates[i]; });
+    restoreTranscriptState(container);
     timeline.querySelectorAll(".turn-body").forEach((b, i) => {
       if (i < hiddenBodies.length) b.classList.toggle("hidden", hiddenBodies[i]);
     });
@@ -3137,7 +3147,7 @@
         ? `<div style="margin-bottom:10px;">${renderCollapsibleCode(`Agent session #${inv.index} prompt`, inv.prompt, false)}</div>`
         : "";
       return `
-        <div class="card" style="margin-bottom:14px;">
+        <div class="card" style="margin-bottom:14px;" data-invocation="${inv.index}">
           <h4>
             <span>Agent session #${inv.index}</span>
             ${retryBadge}
@@ -3170,11 +3180,57 @@
   function renderCollapsibleCode(label, text, open = true) {
     const lines = String(text).split(/\r?\n/).length;
     return `
-      <details class="code-collapse" ${open ? "open" : ""}>
+      <details class="code-collapse" data-label="${esc(label)}" ${open ? "open" : ""}>
         <summary>${esc(label)} <span class="muted">(${lines} line${lines === 1 ? "" : "s"})</span></summary>
         <pre class="event-pre">${esc(text)}</pre>
       </details>
     `;
+  }
+
+  // ---- Preserve transcript section state across live re-renders ----
+  // Live mode rebuilds the transcript HTML every few seconds. Pair sections by
+  // what they represent (run/step, agent session, turn, event and label) rather
+  // than by DOM position, since streamed events can be inserted before a
+  // section and shift all the later indices.
+  function collapseSectionKey(details) {
+    const card = details.closest(".card[data-invocation]");
+    const group = details.closest(".turn-group");
+    const event = details.closest(".event-item");
+    const labelOf = (el) => el.dataset.label ||
+      (el.querySelector("summary")?.firstChild?.textContent || "").trim();
+    const label = labelOf(details);
+    const scope = event || card || details.parentElement;
+    const labelPeers = [...(scope?.querySelectorAll("details.code-collapse") || [])]
+      .filter((el) => labelOf(el) === label);
+    // Session prompts live outside any event; their "event" is the invocation.
+    const eventSignature = event
+      ? [event.dataset.kind || "", (event.querySelector(".event-top")?.textContent || "").trim()]
+      : ["prompt", ""];
+    let eventOrdinal = 0;
+    if (event) {
+      eventOrdinal = [...event.parentElement.querySelectorAll(".event-item")].filter(
+        (el) => el.dataset.kind === event.dataset.kind &&
+          (el.querySelector(".event-top")?.textContent || "").trim() === eventSignature[1]
+      ).indexOf(event);
+    }
+    return JSON.stringify([
+      state.selectedRunId,
+      state.selectedStepId,
+      card?.dataset.invocation || "",
+      group?.dataset.session || "",
+      group?.dataset.turn || "",
+      ...eventSignature,
+      eventOrdinal,
+      label,
+      labelPeers.indexOf(details),
+    ]);
+  }
+
+  function restoreTranscriptState(container) {
+    container.querySelectorAll("details.code-collapse").forEach((details) => {
+      const pref = state.collapsePrefs.get(collapseSectionKey(details));
+      if (pref !== undefined) details.open = pref;
+    });
   }
 
   function parseToolArguments(value) {
@@ -3322,7 +3378,7 @@
 
     return `
       <div class="tool-arg-block">
-        <details class="code-collapse" open>
+        <details class="code-collapse" data-label="Diff" open>
           <summary>Diff <span class="muted">(+${additions} / -${deletions})</span></summary>
           <div class="diff-lines edit-tool-diff">
             ${rows.map((row) => `<div class="diff-line ${row.type}"><span>${esc(row.text)}</span></div>`).join("")}
@@ -4576,7 +4632,19 @@
 
     // Bound to the persistent scroll container rather than its innerHTML: tab
     // switches and live transcript re-renders replace the content, not this node.
-    $("stageTabContent").addEventListener("scroll", scheduleCompactChrome, { passive: true });
+    const stageContent = $("stageTabContent");
+    stageContent.addEventListener("scroll", scheduleCompactChrome, { passive: true });
+
+    // Remember collapsible section state as the user toggles it. Capture phase
+    // sees the old `open` value: the browser applies the toggle afterwards.
+    stageContent.addEventListener("click", (event) => {
+      const summary = event.target.closest?.("summary");
+      if (!summary) return;
+      const details = summary.closest("details.code-collapse");
+      if (!details || !stageContent.contains(details)) return;
+      const key = collapseSectionKey(details);
+      if (key) state.collapsePrefs.set(key, !details.open);
+    }, true);
 
     $("attemptSelector").addEventListener("change", (e) => {
       state.selectedStepId = e.target.value;
