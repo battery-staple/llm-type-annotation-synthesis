@@ -303,6 +303,48 @@ class ApplicationPromptTest {
         }
     }
 
+    @Test
+    fun `capability line names late features only while they are enabled`() {
+        fun capabilityLine(policy: EffectiveFreedomPolicy): String =
+            render(false, policy).lineSequence().first { it.startsWith("Capabilities enabled:") }
+
+        val l3 = capabilityLine(EffectiveFreedomPolicy(FreedomLevel.LEVEL_3, emptyMap()))
+        assertTrue(l3.contains("polymorphic_qualifiers"), l3)
+        assertTrue(l3.contains("external_boundary_astubs"), l3)
+        assertFalse(l3.contains("certified_guard_templates"), l3)
+
+        val l4 = capabilityLine(EffectiveFreedomPolicy(FreedomLevel.LEVEL_4, emptyMap()))
+        assertTrue(l4.contains("certified_guard_templates"), l4)
+
+        // Enabling a late feature by override surfaces it in the capability line too.
+        val overridden = capabilityLine(
+            EffectiveFreedomPolicy(
+                FreedomLevel.LEVEL_0,
+                mapOf("polymorphic_qualifiers" to FeatureCatalog.parseLevel("polymorphic_qualifiers", "level0")),
+            )
+        )
+        assertTrue(overridden.contains("polymorphic_qualifiers"), overridden)
+        assertTrue(overridden.contains("additional enabled features are detailed in the sections below"), overridden)
+
+        // Disabling every late feature removes the suffix without altering the listed names.
+        val downgraded = capabilityLine(
+            EffectiveFreedomPolicy(
+                FreedomLevel.LEVEL_4,
+                mapOf(
+                    "polymorphic_qualifiers" to FeatureLevel.DISABLED,
+                    "external_boundary_astubs" to FeatureLevel.DISABLED,
+                    "certified_guard_templates" to FeatureLevel.DISABLED,
+                ),
+            )
+        )
+        assertEquals(
+            "Capabilities enabled: marker_lattice, default_qualifier, requires_qualifier, " +
+                "ensures_qualifier, ensures_qualifier_if, value_range_qualifiers, regex_qualifiers, key_for_qualifiers",
+            downgraded,
+        )
+        assertFalse(downgraded.contains("additional enabled features are detailed in the sections below"), downgraded)
+    }
+
     private val legacyAllowed =
         "- ONLY type-use qualifier annotations on declarations/types (fields, parameters,\n" +
             "  return types, type arguments, local types governed by the same lattice)."

@@ -359,9 +359,16 @@ data class EffectiveFreedomPolicy(
                 }
             }
             .joinToString("\n")
-        fun names(kind: FeatureKind, active: Boolean): String = FeatureCatalog.listedInPrompts()
-            .filter { it.kind == kind && enabled(it.id) == active }
-            .joinToString(", ") { it.id }
+        fun names(kind: FeatureKind, active: Boolean): String {
+            val base = FeatureCatalog.listedInPrompts()
+                .filter { it.kind == kind && enabled(it.id) == active }
+                .joinToString(", ") { it.id }
+            if (kind != FeatureKind.CAPABILITY || !active) return base
+            val late = listOf("polymorphic_qualifiers", "external_boundary_astubs", "certified_guard_templates")
+                .filter(::enabled)
+            return if (late.isEmpty()) base else
+                "$base (additional enabled features are detailed in the sections below: ${late.joinToString(", ")})"
+        }
         return mapOf(
             // Kept for cache keys and telemetry; not rendered into prompts.
             "freedom_level" to FeatureCatalog.levelName(ceiling),

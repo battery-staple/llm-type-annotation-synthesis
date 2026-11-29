@@ -12,6 +12,13 @@ class FreedomPolicyTest {
     private fun enabledIds(policy: EffectiveFreedomPolicy): Set<String> =
         FeatureCatalog.features.filter { policy.enabled(it.id) }.map { it.id }.toSet()
 
+    private val listedCapabilitiesL2 =
+        "marker_lattice, default_qualifier, requires_qualifier, ensures_qualifier, ensures_qualifier_if, " +
+            "value_range_qualifiers, regex_qualifiers, key_for_qualifiers"
+
+    private fun lateSuffix(names: String): String =
+        " (additional enabled features are detailed in the sections below: $names)"
+
     @Test
     fun `level0 enables the baseline lattice and source restriction`() {
         val policy = EffectiveFreedomPolicy(FreedomLevel.LEVEL_0, emptyMap())
@@ -185,6 +192,79 @@ class FreedomPolicyTest {
         assertFalse(level2.getValue("dependent_qualifier_rules").contains("@Range"))
         assertFalse(level2.getValue("dependent_qualifier_rules").contains("@Pattern"))
         assertTrue(level0.getValue("source_shape_rule").contains("annotation declarations"))
+    }
+
+    @Test
+    fun `L0-L2 capability lists stay byte-identical while late features surface at L3-L4`() {
+        val earlyEnabled = mapOf(
+            FreedomLevel.LEVEL_0 to "marker_lattice, default_qualifier",
+            FreedomLevel.LEVEL_1 to
+                "marker_lattice, default_qualifier, requires_qualifier, ensures_qualifier, ensures_qualifier_if",
+            FreedomLevel.LEVEL_2 to listedCapabilitiesL2,
+        )
+        earlyEnabled.forEach { (level, expected) ->
+            val vars = EffectiveFreedomPolicy(level, emptyMap()).promptVariables()
+            assertEquals(expected, vars.getValue("capabilities_enabled"), "capabilities_enabled at $level")
+            assertFalse(vars.getValue("capabilities_enabled").contains("additional enabled features"), "$level")
+        }
+
+        val level3 = EffectiveFreedomPolicy(FreedomLevel.LEVEL_3, emptyMap()).promptVariables()
+        assertEquals(
+            listedCapabilitiesL2 + lateSuffix("polymorphic_qualifiers, external_boundary_astubs"),
+            level3.getValue("capabilities_enabled")
+        )
+        val level4 = EffectiveFreedomPolicy(FreedomLevel.LEVEL_4, emptyMap()).promptVariables()
+        assertEquals(
+            listedCapabilitiesL2 +
+                lateSuffix("polymorphic_qualifiers, external_boundary_astubs, certified_guard_templates"),
+            level4.getValue("capabilities_enabled")
+        )
+
+        val earlyDisabled = mapOf(
+            FreedomLevel.LEVEL_0 to "requires_qualifier, ensures_qualifier, ensures_qualifier_if, value_range_qualifiers, regex_qualifiers, key_for_qualifiers",
+            FreedomLevel.LEVEL_1 to "value_range_qualifiers, regex_qualifiers, key_for_qualifiers",
+            FreedomLevel.LEVEL_2 to "",
+            FreedomLevel.LEVEL_3 to "",
+            FreedomLevel.LEVEL_4 to "",
+        )
+        earlyDisabled.forEach { (level, expected) ->
+            val vars = EffectiveFreedomPolicy(level, emptyMap()).promptVariables()
+            assertEquals(expected, vars.getValue("capabilities_disabled"), "capabilities_disabled at $level")
+            assertFalse(vars.getValue("capabilities_disabled").contains("additional enabled features"), "$level")
+        }
+    }
+
+    @Test
+    fun `capability suffix names exactly the late features enabled by override`() {
+        val promoted = EffectiveFreedomPolicy(
+            FreedomLevel.LEVEL_0,
+            mapOf("polymorphic_qualifiers" to FeatureLevel.LEVEL_0)
+        ).promptVariables()
+        assertEquals(
+            "marker_lattice, default_qualifier" + lateSuffix("polymorphic_qualifiers"),
+            promoted.getValue("capabilities_enabled")
+        )
+
+        val partlyDisabled = EffectiveFreedomPolicy(
+            FreedomLevel.LEVEL_4,
+            mapOf("certified_guard_templates" to FeatureLevel.DISABLED)
+        ).promptVariables()
+        assertEquals(
+            listedCapabilitiesL2 + lateSuffix("polymorphic_qualifiers, external_boundary_astubs"),
+            partlyDisabled.getValue("capabilities_enabled")
+        )
+
+        val allDisabled = EffectiveFreedomPolicy(
+            FreedomLevel.LEVEL_4,
+            mapOf(
+                "polymorphic_qualifiers" to FeatureLevel.DISABLED,
+                "external_boundary_astubs" to FeatureLevel.DISABLED,
+                "certified_guard_templates" to FeatureLevel.DISABLED
+            )
+        ).promptVariables()
+        assertEquals(listedCapabilitiesL2, allDisabled.getValue("capabilities_enabled"))
+        assertFalse(allDisabled.getValue("capabilities_enabled").contains("additional enabled features"))
+        assertEquals("", allDisabled.getValue("capabilities_disabled"))
     }
 
     @Test
