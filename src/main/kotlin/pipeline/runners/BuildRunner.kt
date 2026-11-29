@@ -215,7 +215,8 @@ class GradleBuildRunner(
         checker: CheckerConfig,
         extraClasspath: List<File>,
         args: MutableList<String>,
-        env: MutableMap<String, String>
+        env: MutableMap<String, String>,
+        astubs: List<File> = emptyList()
     ) {
         val script = renderInitScript(worktreeDir)
         args += listOf("--init-script", script.absolutePath)
@@ -226,7 +227,8 @@ class GradleBuildRunner(
                 checkerCategory = checker.checkerCategory,
                 guardrailsMode = config.guardrails.mode,
                 customQualsJar = checker.customQualsJar,
-                extraClasspath = extraClasspath
+                extraClasspath = extraClasspath,
+                astubs = astubs
             )
         )
     }
@@ -255,7 +257,8 @@ class GradleBuildRunner(
         guardrailsMode: GuardrailsMode,
         customQualsJar: File,
         extraClasspath: List<File>,
-        checkerHome: File? = null
+        checkerHome: File? = null,
+        astubs: List<File> = emptyList()
     ): Map<String, String> {
         val categoryId = when (checkerCategory) {
             CheckerCategory.CUSTOM_QUALIFIER_HIERARCHY -> "custom_qualifier_hierarchy"
@@ -272,6 +275,9 @@ class GradleBuildRunner(
             put("GUARDRAILS_MODE", guardrailsMode.name.lowercase())
             if (extraClasspath.isNotEmpty()) {
                 put("CF_EXTRA_CLASSPATH", extraClasspath.joinToString(File.pathSeparator) { it.absolutePath })
+            }
+            if (astubs.isNotEmpty()) {
+                put("CF_ASTUBS", astubs.joinToString(File.pathSeparator) { it.absolutePath })
             }
         }
     }
@@ -331,6 +337,7 @@ internal fun buildMounts(
     args.zipWithNext().filter { it.first == "--init-script" }.forEach { add(Mount(File(it.second).absoluteFile)) }
     HARNESS_PATH_VARIABLES.mapNotNull { env[it] }.filter { it.isNotBlank() }.forEach { add(Mount(File(it).absoluteFile)) }
     env["CF_EXTRA_CLASSPATH"]?.split(File.pathSeparator)?.filter { it.isNotBlank() }?.forEach { add(Mount(File(it).absoluteFile)) }
+    env["CF_ASTUBS"]?.split(File.pathSeparator)?.filter { it.isNotBlank() }?.forEach { add(Mount(File(it).absoluteFile)) }
     writableDirs.forEach { add(Mount(it.absoluteFile, readOnly = false)) }
 }
 

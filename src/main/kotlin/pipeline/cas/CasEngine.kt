@@ -325,7 +325,9 @@ object CacheKeys {
         extra: Map<String, Any?> = emptyMap(),
         includeSampleIdentity: Boolean = true,
         /** Hash of `checker.init.gradle`; a parameter only so tests can show what it invalidates. */
-        initScriptSha: String = CHECKER_INIT_SCRIPT_SHA
+        initScriptSha: String = CHECKER_INIT_SCRIPT_SHA,
+        /** Digest of harness-owned boundary stub bytes; "missing" when no stubs are active. */
+        astubSha: String = "missing"
     ): CasKey {
         val runtime = buildMap<String, Any?> {
             put("java_version", System.getProperty("java.version"))
@@ -339,6 +341,8 @@ object CacheKeys {
             // does not see it. Only stages whose builds use it hash it, so a
             // template change does not invalidate synthesis bundles.
             if (stage in INIT_SCRIPT_STAGES) put("checker_init_script", initScriptSha)
+            // Different stub bytes must never share a cached checker result.
+            if (astubSha != "missing") put("astub_sha", astubSha)
             // Docker-mode builds run in a pinned image, so their results must
             // never be mixed with host results. Added only in Docker mode, the
             // same way RETIRED_CHECKER_QUALS_KEY kept old keys valid: local

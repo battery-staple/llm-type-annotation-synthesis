@@ -71,6 +71,26 @@ class CheckerArgumentsProvider implements org.gradle.process.CommandLineArgument
     }
 }
 
+// Harness-owned library boundary stubs. CF_ASTUBS is a File.pathSeparator-separated
+// list of paths supplied by the harness; agents never see or edit these files.
+// A provider is required because CheckerCompileSanitizer drops -Astubs from compilerArgs.
+class CheckerStubsArgumentProvider implements org.gradle.process.CommandLineArgumentProvider {
+    @org.gradle.api.tasks.Input
+    String astubs
+
+    @org.gradle.api.tasks.InputFiles
+    Iterable<File> getStubFiles() {
+        return astubs.split(java.io.File.pathSeparator)
+            .findAll { !it.trim().isEmpty() }
+            .collect { new File(it) }
+    }
+
+    @Override
+    Iterable<String> asArguments() {
+        return astubs.trim().isEmpty() ? [] : ["-Astubs=${astubs}".toString()]
+    }
+}
+
 // Facts about the harness jars (checker-qual, the qualifier jar, CF_EXTRA_CLASSPATH).
 class HarnessJars {
     /** The jar's Automatic-Module-Name, or null. Gradle puts such jars on the module path. */
@@ -245,7 +265,9 @@ class CheckerCompileSanitizer implements org.gradle.api.Action<org.gradle.api.Ta
     @Override
     void execute(org.gradle.api.Task task) {
         def compile = (org.gradle.api.tasks.compile.JavaCompile) task
-        def ours = { it instanceof CheckerQualsArgumentProvider || it instanceof CheckerArgumentsProvider }
+        def ours = { it instanceof CheckerQualsArgumentProvider ||
+                     it instanceof CheckerArgumentsProvider ||
+                     it instanceof CheckerStubsArgumentProvider }
         // Arguments from the project's own providers pass through the same
         // allowlist as compilerArgs: an --add-exports from a provider is kept,
         // and Error Prone's -Xplugin:ErrorProne is dropped. A provider that
@@ -315,6 +337,7 @@ gradle.beforeProject { project ->
             def customQualJarPath = required(project, 'CUSTOM_QUAL_JAR_PATH')
             def processorName = required(project, 'CF_PROCESSOR')
             def quals = optional(project, 'CF_AQUALS', '')
+            def astubs = optional(project, 'CF_ASTUBS', '')
             def checkerCategory = required(project, 'CF_CHECKER_CATEGORY')
             def guardrailsMode = optional(project, 'GUARDRAILS_MODE', 'lenient')
             // Match the project's Java level. The harness supplies these from
@@ -427,6 +450,7 @@ gradle.beforeProject { project ->
                     ])
                 }
                 options.compilerArgumentProviders.add(new CheckerArgumentsProvider(checkerArgs: checkerArgs))
+                options.compilerArgumentProviders.add(new CheckerStubsArgumentProvider(astubs: astubs))
                 extensions.extraProperties.set(CheckerCompileSanitizer.EXTRA_PROPERTY, new CheckerCompileSanitizer(
                     forkJvmArgs: jvmArgs, forkMaxHeap: forkMaxHeap, processorPath: processorPath))
             }

@@ -42,6 +42,39 @@ class WorkspaceExportTest {
         }
     }
 
+    @Test
+    fun `export and mirror drop harness-owned stub files at any depth`() {
+        val root = Files.createTempDirectory("export-astubs").toFile()
+        try {
+            val source = root.resolve("repo")
+            mapOf(
+                "src/main/java/App.java" to "class App {}",
+                "src/main/java/nested/boundary.astub" to "CANARY_STUB_TEXT",
+                "config/other.astub" to "CANARY_STUB_TEXT",
+            ).forEach { (rel, text) ->
+                source.resolve(rel).apply { parentFile.mkdirs() }.writeText(text)
+            }
+            val exported = root.resolve("workspace")
+            FileOps.exportSanitized(source, exported)
+            val exportedFiles = exported.walkTopDown().filter { it.isFile }
+                .map { it.relativeTo(exported).invariantSeparatorsPath }.toSet()
+            assertEquals(setOf("src/main/java/App.java"), exportedFiles)
+            assertFalse(
+                exported.walkTopDown().filter { it.isFile }
+                    .any { it.readText().contains("CANARY_STUB_TEXT") }
+            )
+
+            val mirrored = root.resolve("mirror")
+            mirrored.mkdirs()
+            FileOps.mirrorTreeInto(source, mirrored)
+            val mirroredFiles = mirrored.walkTopDown().filter { it.isFile }
+                .map { it.relativeTo(mirrored).invariantSeparatorsPath }.toSet()
+            assertEquals(setOf("src/main/java/App.java"), mirroredFiles)
+        } finally {
+            FileOps.deleteRecursively(root)
+        }
+    }
+
     /**
      * JSqlParser's build calls `git describe` during configuration, so helpers
      * failed in a workspace without `.git`. The snapshot holds one commit with

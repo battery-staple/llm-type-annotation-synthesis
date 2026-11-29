@@ -170,6 +170,9 @@ object Hashing {
 // --- Filesystem --------------------------------------------------------------
 
 object FileOps {
+    /** Harness-owned Checker Framework boundary stubs are never exposed to agents. */
+    const val ASTUB_SUFFIX = ".astub"
+
     val DEFAULT_EXCLUDED_DIRS = setOf(
         ".git", ".gradle", "build", "target", "out", ".cache", "logs", "data",
         "eval-repos", "eval-fixtures", ".worktrees", ".scratch", ".idea", "node_modules",
@@ -190,7 +193,8 @@ object FileOps {
 
     val DEFAULT_EXCLUDED_FILE_SUFFIXES = listOf(
         ".patch", ".diff", "test_patch.diff", "triage_metadata.json",
-        "test_results.xml", "suite_results.xml", "repair.patch", "annotations.patch"
+        "test_results.xml", "suite_results.xml", "repair.patch", "annotations.patch",
+        ASTUB_SUFFIX
     )
 
     fun deleteRecursively(file: File) {
@@ -283,6 +287,7 @@ object FileOps {
                 if (path == sourcePath) return@forEach
                 val relative = sourcePath.relativize(path).toString().replace('\\', '/')
                 if (excludedRelativePaths.any { relative == it || relative.startsWith("$it/") }) return@forEach
+                if (relative.endsWith(ASTUB_SUFFIX)) return@forEach
                 if (Files.isSymbolicLink(path)) return@forEach
                 if (relative.split('/').any { it in setOf(".gradle", "build", "target", "out", ".git") }) return@forEach
                 val target = destinationRoot.toPath().resolve(relative)

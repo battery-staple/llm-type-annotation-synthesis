@@ -46,6 +46,18 @@ class CacheKeyBackendTest {
     private val docker = ExecutionSection(backend = ExecutionBackendKind.DOCKER, imageId = "sha256:one")
 
     @Test
+    fun `boundary stub bytes fork cache keys and missing stubs keep legacy keys`() {
+        val context = ctx(ExecutionSection())
+        val missing = CacheKeys.compute(context, StageName.VERIFICATION, mapOf("input" to "same"), emptyList(), mapOf("config" to "same"), null)
+        assertEquals(missing, key(context))
+        assertNotEquals(missing, CacheKeys.compute(context, StageName.VERIFICATION, mapOf("input" to "same"), emptyList(), mapOf("config" to "same"), null, astubSha = "abc"))
+        assertNotEquals(
+            CacheKeys.compute(context, StageName.VERIFICATION, mapOf("input" to "same"), emptyList(), mapOf("config" to "same"), null, astubSha = "abc"),
+            CacheKeys.compute(context, StageName.VERIFICATION, mapOf("input" to "same"), emptyList(), mapOf("config" to "same"), null, astubSha = "def"),
+        )
+    }
+
+    @Test
     fun `local keys ignore every execution setting`() {
         val plain = key(ctx(ExecutionSection()))
         assertEquals(plain, key(ctx(ExecutionSection(image = "other:1", imageId = "sha256:x", buildMemory = "2g", cpus = 1.0))))

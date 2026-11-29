@@ -14,6 +14,7 @@ import pipeline.db.EvaluationRunRecord
 import pipeline.db.StepTrajectoryRecord
 import pipeline.db.TelemetryProjection
 import pipeline.ports.DatabasePort
+import pipeline.runners.HarnessAstub
 import pipeline.util.FileOps
 
 /**
@@ -30,6 +31,29 @@ class CheckerInitScriptTest {
         val template = resourceText("/templates/checker.init.gradle")
         assertContains(template, "classpath = project.files(main.output,")
         assertContains(template, "dependsOn project.tasks.named('compileJava')")
+    }
+
+    @Test
+    fun `bundled template accepts harness-owned astubs without inlining them`() {
+        val template = resourceText("/templates/checker.init.gradle")
+        assertContains(template, "CF_ASTUBS")
+        assertContains(template, "-Astubs=${'$'}{astubs}")
+        assertContains(template, "it instanceof CheckerStubsArgumentProvider")
+        assertFalse(template.contains("boundary.astub"))
+    }
+
+    @Test
+    fun `harness stub is written outside the worktree`() {
+        val root = Files.createTempDirectory("harness-astub").toFile()
+        try {
+            val worktree = root.resolve("worktree").also { it.mkdirs() }
+            val stub = HarnessAstub.writeTo(worktree, "package java.lang; class String {}")
+            assertEquals(root.resolve(".pipeline-astubs/boundary.astub").absolutePath, stub.absolutePath)
+            assertTrue(stub.isFile)
+            assertEquals(emptyList<File>(), worktree.walkTopDown().filter { it.extension == "astub" }.toList())
+        } finally {
+            FileOps.deleteRecursively(root)
+        }
     }
 
     @Test
