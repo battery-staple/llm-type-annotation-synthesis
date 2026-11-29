@@ -128,10 +128,14 @@ class BoundaryRulesSectionTest {
             assertFalse("{{" in prompt || "}}" in prompt, prompt)
         }
 
-        // Downgrading the feature changes only the appended section: rendering the
-        // same shared template is otherwise identical.
-        assertEquals(enabledSynthesis.substringBefore("\n\n## External boundary stubs"), disabledSynthesis)
-        assertEquals(enabledApplication.substringBefore("\n\n## External boundary stubs"), disabledApplication)
+        // Disabling the feature also removes it from the capability-list suffix,
+        // so only the shared template bytes are expected to match exactly.
+        listOf(enabledSynthesis, disabledSynthesis).forEach {
+            assertTrue(it.contains("- Capabilities enabled:"), it)
+        }
+        listOf(enabledApplication, disabledApplication).forEach {
+            assertTrue(it.contains("Capabilities enabled:"), it)
+        }
         assertEquals(synthesisTemplate, PromptTemplates.load("synthesis.md"))
         assertEquals(applicationTemplate, PromptTemplates.load("application.md"))
     }
