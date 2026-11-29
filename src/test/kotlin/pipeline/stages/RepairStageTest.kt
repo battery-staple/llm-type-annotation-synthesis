@@ -6,8 +6,15 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 import kotlin.test.assertFalse
+import pipeline.config.BuildSection
+import pipeline.config.ProjectConfig
+import pipeline.db.CommitTriageUpdate
+import pipeline.db.EvaluationRunRecord
+import pipeline.db.StepTrajectoryRecord
+import pipeline.db.TelemetryProjection
 import pipeline.util.Git
 import pipeline.ports.CheckerResult
+import pipeline.ports.DatabasePort
 
 class RepairStageTest {
 
@@ -173,5 +180,194 @@ class RepairStageTest {
         } finally {
             worktree.deleteRecursively()
         }
+    }
+
+    @Test
+    fun `both worktrees and arbitrary run worktrees are canonicalized`() {
+        val root = Files.createTempDirectory("repair-cross-worktree").toFile()
+        try {
+            val application = root.resolve("worktrees/run_7/application").also { it.mkdirs() }
+            val repair = root.resolve("worktrees/run_7/repair").also { it.mkdirs() }
+            val initial = "error: [value] ${application.absolutePath}/src/Foo.java:3:2: incompatible bounds\n"
+            val intermediate = "error: [nullness] ${repair.absolutePath}/src/Bar.java:9:4: dereference\n"
+            val sibling = "error: [value] /some/where/.worktrees/run_99/ingestion/src/Baz.java:1:1: bad\n"
+            val redacted = sanitizeCheckerLogPaths(repair, initial + intermediate + sibling, application)
+
+            assertFalse(redacted.contains(application.absolutePath))
+            assertFalse(redacted.contains(repair.absolutePath))
+            assertFalse(redacted.contains("/some/where/.worktrees/run_99"))
+            assertTrue(redacted.contains("./src/Foo.java:3:2"), redacted)
+            assertTrue(redacted.contains("./src/Bar.java:9:4"), redacted)
+            assertTrue(redacted.contains("./src/Baz.java:1:1"), redacted)
+            assertTrue(redacted.contains("error: [value]"))
+            assertTrue(redacted.contains("error: [nullness]"))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `quoted found and required values and comparison literals are redacted`() {
+        val worktree = Files.createTempDirectory("repair-redaction").toFile()
+        try {
+            val raw = """
+                error: [value] src/Foo.java:12:5: incompatible bounds
+                  found: "hunter2"
+                  required: 'admin-secret'
+                  equals("hunter2") was false
+            """.trimIndent()
+            val redacted = sanitizeCheckerLogPaths(worktree, raw)
+
+            assertFalse(redacted.contains("hunter2"))
+            assertFalse(redacted.contains("admin-secret"))
+            assertTrue(redacted.contains("found: [REDACTED]"), redacted)
+            assertTrue(redacted.contains("required: [REDACTED]"), redacted)
+            assertTrue(redacted.contains("equals([REDACTED])"), redacted)
+            assertTrue(redacted.contains("error: [value] src/Foo.java:12:5"), redacted)
+        } finally {
+            worktree.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `polymorphic qualifier names stay visible while their arguments are redacted`() {
+        val worktree = Files.createTempDirectory("repair-redaction").toFile()
+        try {
+            val raw = """
+                error: [nullness] src/Poly.java:4:1: incompatible bounds
+                  found: @org.checkerframework.framework.qual.PolymorphicQualifier(/poly/Qual)
+                  required: @org.checkerframework.dataflow.qual.Pure(value = "secret")
+            """.trimIndent()
+            val redacted = sanitizeCheckerLogPaths(worktree, raw)
+
+            assertTrue(redacted.contains("@org.checkerframework.framework.qual.PolymorphicQualifier("), redacted)
+            assertTrue(redacted.contains("@org.checkerframework.dataflow.qual.Pure("), redacted)
+            assertFalse(redacted.contains("/poly/Qual"), redacted)
+            assertFalse(redacted.contains("secret"), redacted)
+            assertTrue(redacted.contains("<bound redacted>"), redacted)
+            assertTrue(redacted.contains("error: [nullness] src/Poly.java:4:1"), redacted)
+        } finally {
+            worktree.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `source export is not rewritten by redaction`() {
+        val root = Files.createTempDirectory("repair-source-export").toFile()
+        try {
+            val worktree = root.resolve("worktree").also { it.mkdirs() }
+            val sourceDir = worktree.resolve("src/main/java").also { it.mkdirs() }
+            val canary = "class Foo { String secret() { return \"CANARY_SHOULD_SURVIVE\"; } }\n"
+            sourceDir.resolve("Foo.java").writeText(canary)
+            val workspace = root.resolve("workspace")
+            prepareRepairWorkspace(worktree, workspace, checker(root), context(root, workspace, BuildSection()))
+
+            val exported = workspace.resolve("src/main/java/Foo.java").readText()
+            assertEquals(canary, exported)
+            assertFalse("[REDACTED]" in exported)
+            assertFalse("<bound redacted>" in exported)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `checker script installs redactor and keeps the exact final exec line`() {
+        val root = Files.createTempDirectory("repair-agent-redaction").toFile()
+        try {
+            val workspace = root.resolve("workspace").also { it.mkdirs() }
+            val ctx = context(root, workspace, BuildSection(subproject = "core"))
+            writeCheckerInitScript(workspace)
+            writeRunCheckerScript(workspace, checker(root), ctx)
+
+            val script = workspace.resolve("run-checker.sh").readText()
+            val execLine = "exec ./gradlew :core:checkerPass --init-script \"\$SCRIPT_DIR/../.pipeline-init/checker.init.gradle\""
+            assertTrue(script.contains(execLine), script)
+            assertTrue(script.trimEnd().endsWith(execLine), script)
+            val redirect = "exec > >(python3 \"\$SCRIPT_DIR/../.pipeline-init/redact-checker-output.py\" --token '[REDACTED]') 2>&1"
+            assertTrue(script.contains(redirect), script)
+            assertTrue(script.indexOf(redirect) < script.indexOf(execLine), script)
+
+            val redactor = root.resolve(".pipeline-init/redact-checker-output.py")
+            assertTrue(redactor.isFile)
+            assertTrue(redactor.readText().contains("--token"))
+            assertTrue(redactor.readText().contains("PolymorphicQualifier"))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `installed checker redactor rewrites values and preserves diagnostic structure`() {
+        val file = File.createTempFile("redact-checker-output", ".py")
+        try {
+            file.writeText(checkerOutputRedactorScript())
+            val compile = ProcessBuilder("python3", "-m", "py_compile", file.absolutePath)
+                .redirectErrorStream(true).start()
+            val compileOutput = compile.inputStream.bufferedReader().readText()
+            assertEquals(0, compile.waitFor(), compileOutput)
+
+            val process = ProcessBuilder("python3", file.absolutePath, "--token", "[REDACTED]")
+                .redirectErrorStream(true).start()
+            process.outputStream.bufferedWriter().use { writer ->
+                writer.write("error: [value] src/Foo.java:4:2: found: \"hunter2\"\n")
+                writer.write("  required: @Regex(\"^secret\") and equals(\"hunter2\")\n")
+                writer.write("  found: @org.checkerframework.framework.qual.PolymorphicQualifier(/poly/Qual)\n")
+            }
+            val output = process.inputStream.bufferedReader().readText()
+            assertEquals(0, process.waitFor(), output)
+
+            assertFalse("hunter2" in output, output)
+            assertFalse("^secret" in output, output)
+            assertFalse("/poly/Qual" in output, output)
+            assertTrue("error: [value] src/Foo.java:4:2: found: [REDACTED]" in output, output)
+            assertTrue("required: @Regex(<bound redacted>)" in output, output)
+            assertTrue("equals([REDACTED])" in output, output)
+            assertTrue("@org.checkerframework.framework.qual.PolymorphicQualifier(<bound redacted>)" in output, output)
+        } finally {
+            file.delete()
+            File(file.parentFile, "__pycache__").deleteRecursively()
+        }
+    }
+
+    private fun checker(root: File) = CheckerConfig(
+        customQualsJar = File(root, "custom-quals.jar"),
+        processor = "org.checkerframework.common.subtyping.SubtypingChecker",
+        checkerCategory = CheckerCategory.CUSTOM_QUALIFIER_HIERARCHY,
+        qualifierClassNames = listOf(Fqcn("policy.qual.RawPolicyState")),
+    )
+
+    private fun context(root: File, workspace: File, build: BuildSection) = RunContext(
+        config = ProjectConfig(),
+        build = build,
+        sourceCompatibility = "21",
+        targetCompatibility = "21",
+        runId = RunId("test-run"),
+        sampleIndex = 0,
+        sampleTemperature = 0.0,
+        repoDir = root,
+        casDir = root,
+        worktreeDir = root,
+        agentWorkspaceDir = workspace,
+        database = NoopDatabase,
+    )
+
+    private object NoopDatabase : DatabasePort {
+        override suspend fun recordRunStart(run: EvaluationRunRecord) = Unit
+        override suspend fun recordStep(step: StepTrajectoryRecord) = Unit
+        override suspend fun recordStageTelemetry(projection: TelemetryProjection) = Unit
+        override suspend fun recordVerdict(runId: RunId, verdict: EvalVerdict) = Unit
+        override suspend fun finishRun(runId: RunId, status: String) = Unit
+        override suspend fun readVerdict(runId: RunId): EvalVerdict? = null
+        override suspend fun updateCommit(update: CommitTriageUpdate) = Unit
+        override suspend fun recordRetry(event: pipeline.db.RetryEvent) = Unit
+        override suspend fun recordSubprocess(metric: pipeline.db.SubprocessMetricRecord) = Unit
+        override suspend fun recordDiscardedAttempt(record: pipeline.db.DiscardedAttemptRecord) = Unit
+        override suspend fun readDiscardedAttempts(
+            runId: RunId,
+            stage: String?,
+            stageAttemptNumber: Int?,
+            internalAttemptNumber: Int?,
+        ): List<pipeline.db.DiscardedAttemptRecord> = emptyList()
     }
 }

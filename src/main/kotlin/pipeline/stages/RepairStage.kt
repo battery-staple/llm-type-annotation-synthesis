@@ -26,6 +26,7 @@ import pipeline.ports.AgentLayout
 import pipeline.ports.AgentRunResult
 import pipeline.ports.AgentRunner
 import pipeline.ports.BuildRunner
+import pipeline.redaction.CheckerLogRedactor
 import pipeline.runners.BuildMetrics
 import pipeline.runners.CheckerInitScript
 import pipeline.runners.qualifiedTask
@@ -122,6 +123,11 @@ class RepairStage(
             )
         }
         val worktree = input.target.worktreeDir
+        // The initial log was produced in the sibling application worktree; later
+        // feedback comes from this repair worktree. Redact both sets of paths on
+        // every channel so no absolute checkout path reaches the agent.
+        val applicationWorktree = worktree.absoluteFile.parentFile?.resolve("application")
+        fun sanitize(text: String): String = sanitizeCheckerLogPaths(worktree, text, applicationWorktree)
         commitAnnotatedBaseline(worktree)
 
         val stagingDir = CasEngine(ctx.casDir).createStagingDir(stageName)
@@ -135,7 +141,7 @@ class RepairStage(
         val checker = input.checker
         prepareRepairWorkspace(worktree, workspace, checker, ctx, agentRunner.layout)
 
-        val initialErrors = sanitizeCheckerLogPaths(worktree, input.initialCheckerErrorsLog.readText()).take(MAX_PROMPT_ERRORS)
+        val initialErrors = sanitize(input.initialCheckerErrorsLog.readText()).take(MAX_PROMPT_ERRORS)
         val policy = ctx.config.effectiveFreedomPolicy()
         val baseQualifierNames = if (checker.checkerCategory == CheckerCategory.BUILTIN_CHECKER) {
             BuiltinCheckerCatalog.get(checker.processor)?.qualifierNames.orEmpty()
@@ -247,8 +253,7 @@ class RepairStage(
                 appendRepairViolationEvents(ctx, guardrailEvents, turn, "filesystem_guard", pathAudit.violations)
                 appendRepairViolationEvents(ctx, guardrailEvents, turn, "diff_aware_ast_guard", repairAudit.violations)
                 feedback = "Anti-cheat guards rejected the edits; the tree was reset to the annotated baseline:\n" +
-                    sanitizeCheckerLogPaths(worktree, lastAuditViolations.joinToString("\n"))
-                        .take(MAX_FEEDBACK_CHARS)
+                    sanitize(lastAuditViolations.joinToString("\n")).take(MAX_FEEDBACK_CHARS)
                 DiscardedAttemptRecorder.record(
                     ctx, StageName.REPAIR, turn, attemptStartedMs, effectivePrompt,
                     runResult.transcript, runResult, ctx.config.agent.steps.repair,
@@ -265,7 +270,7 @@ class RepairStage(
             checkerRunsUsed++
             treeChangedSinceChecker = false
             errorProgression += result.errorCount
-            lastDiagnostics = sanitizeCheckerLogPaths(worktree, result.diagnosticsLog.readText()).take(MAX_FEEDBACK_CHARS)
+            lastDiagnostics = sanitize(result.diagnosticsLog.readText()).take(MAX_FEEDBACK_CHARS)
             if (result.timedOut) {
                 DiscardedAttemptRecorder.record(
                     ctx, StageName.REPAIR, turn, attemptStartedMs, effectivePrompt,
@@ -552,117 +557,24 @@ internal fun checkerCompletedSuccessfully(checkerInvoked: Boolean, success: Bool
 /**
  * Canonicalizes checker diagnostics before they reach the blind repair agent.
  *
- * - absolute worktree paths become worktree-relative `.` paths;
- * - contract expression strings and dependent bound arguments (numeric ranges,
- *   regex patterns, map names) appearing inside known annotation usages are
- *   replaced with opaque placeholders.
+ * - absolute paths from both the application and repair worktrees, and any
+ *   `.worktrees/run_N/...` checkout, become worktree-relative `.` paths;
+ * - sensitive annotation argument lists and quoted comparison / `found:` /
+ *   `required:` values are replaced with opaque placeholders.
  *
- * Severity, file, line and checker category text is left intact, so the agent
- * can still locate and classify each error. The raw log is never modified: it
- * is copied into artifacts and telemetry by the stage and `runStageChecker`.
+ * Severity, file, line, column and checker category text is left intact, so the
+ * agent can still locate and classify each error. The raw log is never modified:
+ * it is copied into artifacts and telemetry by the stage and `runStageChecker`.
  */
-internal fun sanitizeCheckerLogPaths(worktree: File, text: String): String {
-    val relative = text.replace(worktree.canonicalPath, ".").replace(worktree.absolutePath, ".")
-    return redactAnnotationArguments(relative)
-}
+internal fun sanitizeCheckerLogPaths(
+    worktree: File,
+    text: String,
+    applicationWorktree: File? = null,
+): String = CheckerLogRedactor.redact(text, listOfNotNull(worktree, applicationWorktree))
 
-/** Contract and dependent annotation simple names whose arguments are sensitive. */
-private val redactableAnnotationNames: Set<String> =
-    FeatureCatalog.inGroup(FeatureCatalog.CONTRACT_GROUP).flatMap { it.nameHints }.toSet() +
-        FeatureCatalog.inGroup(FeatureCatalog.DEPENDENT_GROUP).flatMap { it.nameHints }.toSet()
-
-private val contractAnnotationNames: Set<String> =
-    FeatureCatalog.inGroup(FeatureCatalog.CONTRACT_GROUP)
-        .flatMap { it.nameHints }.map { it.substringAfterLast('.') }.toSet()
-
-/**
- * Matches a sensitive annotation usage with whitespace allowed after `@`,
- * around qualified-name dots and before `(`. Names come from the feature
- * catalog, so a newly enabled dependent qualifier cannot leak by omission.
- */
-private val annotatedArgumentPattern = Regex(
-    "@\\s*(?:[A-Za-z_$][\\w$]*\\s*\\.\\s*)*(" +
-        redactableAnnotationNames.sortedByDescending { it.length }
-            .joinToString("|") { Regex.escape(it.substringAfterLast('.')) } +
-        ")\\s*\\("
-)
-
-private fun redactAnnotationArguments(text: String): String {
-    val output = StringBuilder()
-    var cursor = 0
-    while (cursor < text.length) {
-        val match = annotatedArgumentPattern.find(text, cursor)
-        if (match == null) {
-            output.append(text, cursor, text.length)
-            break
-        }
-        output.append(text, cursor, match.range.first)
-        val open = match.range.last
-        val close = matchingCloseParen(text, open)
-        if (close == null) {
-            output.append(text, match.range.first, text.length)
-            break
-        }
-        val name = match.groupValues[1]
-        // Replace the entire argument list: identifiers (MAP_NAME, LOWER_BOUND),
-        // non-literal expressions, regexes and contract code must not reach the
-        // blind repair agent. Only the annotation category remains visible.
-        output.append(text, match.range.first, open + 1)
-        output.append(if (name in contractAnnotationNames) "<contract redacted>" else "<bound redacted>")
-        output.append(')')
-        cursor = close + 1
-    }
-    return output.toString()
-}
-
-/** Index of the `)` matching the `(` at [open], respecting quoted literals and comments. */
-private fun matchingCloseParen(text: String, open: Int): Int? {
-    var depth = 0
-    var i = open
-    while (i < text.length) {
-        when (val ch = text[i]) {
-            '"', '\'' -> {
-                i = skipQuoted(text, i, ch)
-                continue
-            }
-            '/' -> {
-                when (text.getOrNull(i + 1)) {
-                    '/' -> {
-                        i += 2
-                        while (i < text.length && text[i] != '\n') i++
-                        continue
-                    }
-                    '*' -> {
-                        i += 2
-                        while (i + 1 < text.length && !(text[i] == '*' && text[i + 1] == '/')) i++
-                        i = minOf(i + 2, text.length)
-                        continue
-                    }
-                }
-            }
-            '(' -> depth++
-            ')' -> {
-                depth--
-                if (depth == 0) return i
-            }
-        }
-        i++
-    }
-    return null
-}
-
-/** Index just past the closing quote, honouring backslash escapes. */
-private fun skipQuoted(text: String, start: Int, quote: Char): Int {
-    var i = start + 1
-    while (i < text.length) {
-        when (text[i]) {
-            '\\' -> i += 2
-            quote -> return i + 1
-            else -> i++
-        }
-    }
-    return text.length
-}
+/** Annotation-specific extension point; the shared helper owns the full redaction chain. */
+internal fun redactAnnotationArguments(text: String): String =
+    CheckerLogRedactor.redactAnnotationArguments(text)
 
 /** Commits a dirty annotated-baseline worktree so HEAD becomes the annotated baseline. */
 internal fun commitAnnotatedBaseline(worktree: File) {
@@ -743,7 +655,117 @@ internal fun refreshWorkspace(
  * runs matches the checker that scores its repair.
  */
 internal fun writeCheckerInitScript(workspace: File) {
-    CheckerInitScript.writeTo(AgentLayout.initDir(workspace))
+    val initDir = AgentLayout.initDir(workspace)
+    CheckerInitScript.writeTo(initDir)
+    initDir.resolve("redact-checker-output.py").writeText(checkerOutputRedactorScript())
+}
+
+/**
+ * Stream filter installed beside the agent-side init script. `run-checker.sh`
+ * redirects both streams through it, so values the harness knows are sensitive
+ * never reach the agent even on a checker invocation it launches itself.
+ *
+ * The sensitive names are generated from the feature catalog, the same source
+ * the pipeline-side redactor uses. Sources in the agent workspace are never
+ * rewritten by this filter: it only sees checker output.
+ */
+internal fun checkerOutputRedactorScript(): String {
+    val contractNames = FeatureCatalog.inGroup(FeatureCatalog.CONTRACT_GROUP)
+        .flatMap { it.nameHints + it.sensitiveNames }
+        .map { it.substringAfterLast('.') }.distinct().sorted()
+    val allNames = FeatureCatalog.features
+        .flatMap { it.nameHints + it.sensitiveNames }
+        .map { it.substringAfterLast('.') }.filter { it.isNotEmpty() }.distinct().sorted()
+    fun pythonSet(names: List<String>) = names.joinToString(", ") { "'$it'" }
+    return """
+        #!/usr/bin/env python3
+        # Redacts sensitive values from Checker Framework diagnostics on stdout/stderr.
+        import argparse
+        import re
+        import sys
+
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--token", default="[REDACTED]")
+        args = parser.parse_args()
+        TOKEN = args.token
+
+        CONTRACT_NAMES = {${pythonSet(contractNames)}}
+        OTHER_NAMES = {${pythonSet(allNames.filter { it !in contractNames })}}
+        ALTERNATION = "|".join(
+            re.escape(name) for name in sorted(
+                CONTRACT_NAMES | OTHER_NAMES, key=len, reverse=True
+            )
+        )
+        ANNOTATION = re.compile(
+            r"@\s*(?:[A-Za-z_][\w]*\s*\.\s*)*(" + ALTERNATION + r")\s*\("
+        )
+        FOUND_REQUIRED = re.compile(
+            r'''(?i)\b(found|required)\s*:\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')'''
+        )
+        COMPARISON = re.compile(
+            r'''\b(equals|equalsIgnoreCase|matches|contains|startsWith|endsWith|compareTo|contentEquals)\s*\(\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')\s*\)'''
+        )
+
+
+        def matching_close(text, opening):
+            depth = 0
+            i = opening
+            while i < len(text):
+                ch = text[i]
+                if ch in "\"'":
+                    quote = ch
+                    i += 1
+                    while i < len(text):
+                        if text[i] == "\\":
+                            i += 2
+                            continue
+                        if text[i] == quote:
+                            i += 1
+                            break
+                        i += 1
+                    continue
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        return i
+                i += 1
+            return None
+
+
+        def redact_annotations(line):
+            out = []
+            cursor = 0
+            while cursor < len(line):
+                match = ANNOTATION.search(line, cursor)
+                if match is None:
+                    out.append(line[cursor:])
+                    break
+                out.append(line[cursor:match.start()])
+                opening = match.end() - 1
+                closing = matching_close(line, opening)
+                if closing is None:
+                    out.append(line[match.start():])
+                    break
+                token = "<contract redacted>" if match.group(1) in CONTRACT_NAMES else "<bound redacted>"
+                out.append(line[match.start():opening + 1])
+                out.append(token)
+                out.append(")")
+                cursor = closing + 1
+            return "".join(out)
+
+
+        for raw in sys.stdin:
+            line = raw.rstrip("\n")
+            line = redact_annotations(line)
+            line = FOUND_REQUIRED.sub(lambda m: m.group(1) + ": " + TOKEN, line)
+            line = COMPARISON.sub(
+                lambda m: m.group(0).split("(", 1)[0] + "(" + TOKEN + ")", line
+            )
+            sys.stdout.write(line + "\n")
+            sys.stdout.flush()
+        """.trimIndent()
 }
 
 /**
@@ -776,6 +798,7 @@ internal fun writeRunCheckerScript(
         fi
         echo $((${'$'}COUNT + 1)) > "${'$'}COUNT_FILE"
         $HARNESS_ENV_PLACEHOLDER
+        exec > >(python3 "${'$'}SCRIPT_DIR/../.pipeline-init/redact-checker-output.py" --token '[REDACTED]') 2>&1
         exec ${ctx.build.wrapperExecutable} ${qualifiedTask(ctx.build, ctx.build.checkerTask)} --init-script "${layout.initScript}"${agentGradleArgs(layout)}
         """.trimIndent().replace(HARNESS_ENV_PLACEHOLDER, harnessEnvExports(checker, ctx, layout)),
     )

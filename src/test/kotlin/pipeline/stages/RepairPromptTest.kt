@@ -160,6 +160,23 @@ class RepairPromptTest {
     }
 
     @Test
+    fun `prompt states the narrowed sanitization promise without an absolute claim`() {
+        val prompt = render(LocalAnnotationPolicy.FROZEN, CastPolicy.FROZEN).normalized()
+        assertTrue("Diagnostics distributed through this workspace by the tooling are sanitized." in prompt, prompt)
+        assertTrue("found:" in prompt && "required:" in prompt, prompt)
+        assertTrue("literal comparison arguments" in prompt, prompt)
+        assertTrue("[REDACTED]" in prompt, prompt)
+        assertTrue("polymorphic qualifier fully-qualified names" in prompt, prompt)
+        assertTrue("line and column numbers" in prompt, prompt)
+        assertTrue("checker categories are" in prompt, prompt)
+        assertTrue("bypasses `run-checker.sh`" in prompt, prompt)
+        assertTrue("untrusted input" in prompt, prompt)
+        assertTrue("Workspace source files are not rewritten" in prompt, prompt)
+        assertFalse("values are withheld" in prompt, "no absolute withholding promise: $prompt")
+        assertFalse("Do not ask for the withheld values" in prompt, prompt)
+    }
+
+    @Test
     fun `certified guard calls are frozen with enabled and disabled wording`() {
         val template = PromptTemplates.load("repair.md")
         assertTrue("frozen baseline" in template.normalized(), template)
