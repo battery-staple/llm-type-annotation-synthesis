@@ -332,7 +332,7 @@ class GradleBuildRunner(
 private val HARNESS_PATH_VARIABLES = listOf("CHECKERFRAMEWORK_HOME", "CUSTOM_QUAL_JAR_PATH")
 
 /** Image JDK for the checker's external javac (plan section 7.5 pins the checker to JDK 21). */
-private const val CHECKER_FORK_JDK = "21"
+internal const val CHECKER_FORK_JDK = "21"
 
 /**
  * What a build container sees (plan section 3.2): the worktree, writable; the

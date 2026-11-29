@@ -299,12 +299,60 @@ class CheckerInitScriptTest {
                 assertTrue(script.startsWith("#!/usr/bin/env bash\n"), script)
                 assertContains(script, "\nexport CHECKERFRAMEWORK_HOME=\"/opt/checker-framework\"\n")
                 assertContains(script, "\nexport JAVA_HOME=\"/opt/java/17\"\n")
+                assertContains(script, "\nexport CF_FORK_JAVA_HOME=\"/opt/java/21\"\n")
+                assertFalse("--no-daemon" in script || "GRADLE_OPTS" in script, script)
                 assertContains(script, "\necho prelude\n")
                 assertFalse(root.path in script, "no host path reaches a container helper:\n$script")
             }
             // The prelude runs after the exports and before Gradle.
             assertTrue(checkerScript.indexOf("export JAVA_HOME") < checkerScript.indexOf("echo prelude"))
             assertTrue(checkerScript.indexOf("echo prelude") < checkerScript.indexOf("exec ./gradlew"))
+        } finally {
+            FileOps.deleteRecursively(root)
+        }
+    }
+
+    /**
+     * Agent helpers call Gradle themselves, so they need what runGradle gives an
+     * old build: no daemon (a reused daemon keeps the CF_* environment of the
+     * build that started it), the default daemon heap in the wrapper JVM, and the
+     * configured JDK, since Gradle 4 cannot start on the pipeline's JDK 21.
+     */
+    @Test
+    fun `helpers for a Gradle before 7 run without a daemon on the configured JDK`() {
+        val root = Files.createTempDirectory("helpers-old-gradle").toFile()
+        try {
+            val workspace = root.resolve("workspace").also { it.mkdirs() }
+            workspace.resolve("gradle/wrapper").mkdirs()
+            workspace.resolve("gradle/wrapper/gradle-wrapper.properties").writeText(
+                "distributionUrl=https\\://services.gradle.org/distributions/gradle-4.6-all.zip\n"
+            )
+            val base = context(root, workspace, BuildSection())
+            val ctx = base.copy(
+                config = base.config.copy(environment = base.config.environment.copy(javaHome = "/jdk8"))
+            )
+            writeRunCheckerScript(workspace, checker(root), ctx)
+            writeRunCompileScript(workspace, checker(root), ctx)
+            val checkerScript = workspace.resolve("run-checker.sh").readText()
+            val compileScript = workspace.resolve("run-compile.sh").readText()
+            assertTrue(checkerScript.trimEnd().endsWith("checker.init.gradle\" '--no-daemon'"), checkerScript)
+            assertTrue(compileScript.trimEnd().endsWith("--console=plain '--no-daemon'"), compileScript)
+            listOf(checkerScript, compileScript).forEach { script ->
+                assertContains(script, "\nexport JAVA_HOME=\"/jdk8\"\n")
+                assertContains(script, "\nexport GRADLE_OPTS=\"-Xmx1024m\${GRADLE_OPTS:+ \$GRADLE_OPTS}\"\n")
+                assertFalse("CF_FORK_JAVA_HOME" in script, "on the host it is inherited:\n$script")
+            }
+            // The export keeps an inherited GRADLE_OPTS after the heap, and adds nothing without one.
+            val line = checkerScript.lines().single { it.startsWith("export GRADLE_OPTS=") }
+            fun opts(inherited: String?): String {
+                val pb = ProcessBuilder("bash", "-c", "$line; printf %s \"\$GRADLE_OPTS\"")
+                pb.environment().remove("GRADLE_OPTS")
+                inherited?.let { pb.environment()["GRADLE_OPTS"] = it }
+                val p = pb.start()
+                return p.inputStream.bufferedReader().readText().also { p.waitFor() }
+            }
+            assertEquals("-Xmx1024m -Dx=1", opts("-Dx=1"))
+            assertEquals("-Xmx1024m", opts(null))
         } finally {
             FileOps.deleteRecursively(root)
         }
