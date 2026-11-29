@@ -250,7 +250,8 @@ class GradleBuildRunner(
         }
     }
 
-    private fun checkerEnv(
+    /** Internal so tests can assert the exact harness env, including astub plumbing. */
+    internal fun checkerEnv(
         processor: String,
         quals: List<Fqcn>,
         checkerCategory: CheckerCategory,
@@ -322,7 +323,8 @@ private val HARNESS_PATH_VARIABLES = listOf("CHECKERFRAMEWORK_HOME", "CUSTOM_QUA
  * Git directories its `.git` file points to, read-only, so build scripts that
  * call `git` work; and each harness file at its own path, read-only: the init
  * scripts passed on the command line, the Checker Framework, the qualifier jar,
- * and `CF_EXTRA_CLASSPATH` entries. [writableDirs] are output directories a
+ * `CF_EXTRA_CLASSPATH` entries, and `CF_ASTUBS` boundary stubs. [writableDirs]
+ * are output directories a
  * caller asked for. Nothing else of the host, in particular not the project
  * root, `data/`, `.cache/` as a whole, or `.env`.
  */
@@ -334,10 +336,17 @@ internal fun buildMounts(
 ): List<Mount> = buildList {
     add(Mount(worktreeDir.absoluteFile, readOnly = false))
     Git.externalGitDirs(worktreeDir).forEach { add(Mount(it, readOnly = true)) }
-    args.zipWithNext().filter { it.first == "--init-script" }.forEach { add(Mount(File(it.second).absoluteFile)) }
-    HARNESS_PATH_VARIABLES.mapNotNull { env[it] }.filter { it.isNotBlank() }.forEach { add(Mount(File(it).absoluteFile)) }
-    env["CF_EXTRA_CLASSPATH"]?.split(File.pathSeparator)?.filter { it.isNotBlank() }?.forEach { add(Mount(File(it).absoluteFile)) }
-    env["CF_ASTUBS"]?.split(File.pathSeparator)?.filter { it.isNotBlank() }?.forEach { add(Mount(File(it).absoluteFile)) }
+    // Mount defaults to readOnly=true, but spell it out on every harness file:
+    // a future change to that default must not silently make a harness input
+    // writable from inside the build container.
+    args.zipWithNext().filter { it.first == "--init-script" }
+        .forEach { add(Mount(File(it.second).absoluteFile, readOnly = true)) }
+    HARNESS_PATH_VARIABLES.mapNotNull { env[it] }.filter { it.isNotBlank() }
+        .forEach { add(Mount(File(it).absoluteFile, readOnly = true)) }
+    env["CF_EXTRA_CLASSPATH"]?.split(File.pathSeparator)?.filter { it.isNotBlank() }
+        ?.forEach { add(Mount(File(it).absoluteFile, readOnly = true)) }
+    env["CF_ASTUBS"]?.split(File.pathSeparator)?.filter { it.isNotBlank() }
+        ?.forEach { add(Mount(File(it).absoluteFile, readOnly = true)) }
     writableDirs.forEach { add(Mount(it.absoluteFile, readOnly = false)) }
 }
 

@@ -259,6 +259,69 @@ class GradleBuildRunnerTest {
         }
     }
 
+    private fun checkerEnvFor(
+        customQualsJar: File,
+        astubs: List<File> = emptyList()
+    ): Map<String, String> = runner().checkerEnv(
+        processor = "org.checkerframework.common.subtyping.SubtypingChecker",
+        quals = listOf(Fqcn("q.IndexKind")),
+        checkerCategory = CheckerCategory.CUSTOM_QUALIFIER_HIERARCHY,
+        guardrailsMode = GuardrailsMode.LENIENT,
+        customQualsJar = customQualsJar,
+        extraClasspath = emptyList(),
+        astubs = astubs
+    )
+
+    @Test
+    fun `checkerEnv exports non-empty stub paths as CF_ASTUBS`() {
+        val first = File("/harness/run_1/boundary.astub")
+        val second = File("/harness/run_2/boundary.astub")
+        val env = checkerEnvFor(File("/harness/quals.jar"), listOf(first, second))
+        assertEquals(
+            listOf(first.absolutePath, second.absolutePath).joinToString(File.pathSeparator),
+            env["CF_ASTUBS"]
+        )
+    }
+
+    @Test
+    fun `checkerEnv leaves CF_ASTUBS unset without stubs`() {
+        val env = checkerEnvFor(File("/harness/quals.jar"))
+        assertFalse("CF_ASTUBS" in env, "no stub must mean no env var: $env")
+    }
+
+    @Test
+    fun `buildMounts mounts stub paths read-only`() {
+        val worktree = Files.createTempDirectory("gradle-mounts-stub").toFile()
+        try {
+            val first = File(worktree.parentFile, "stubs/run_1/boundary.astub")
+            val second = File("/harness/stubs/run_2/boundary.astub")
+            val mounts = buildMounts(
+                worktree,
+                emptyList(),
+                mapOf("CF_ASTUBS" to listOf(first, second).joinToString(File.pathSeparator))
+            )
+            val stubPaths = setOf(first.absoluteFile, second.absoluteFile)
+            val stubMounts = mounts.filter { it.path.absoluteFile in stubPaths }
+            assertEquals(2, stubMounts.size, "each stub must be mounted: $mounts")
+            assertTrue(stubMounts.all { it.readOnly }, "stub mounts must be read-only: $mounts")
+        } finally {
+            FileOps.deleteRecursively(worktree)
+        }
+    }
+
+    @Test
+    fun `buildMounts ignores blank stub entries such as a double colon`() {
+        val worktree = Files.createTempDirectory("gradle-mounts-blank").toFile()
+        try {
+            val mounts = buildMounts(worktree, emptyList(), mapOf("CF_ASTUBS" to "::"))
+            assertEquals(1, mounts.size, "only the worktree may be mounted: $mounts")
+            assertEquals(worktree.absoluteFile, mounts.single().path.absoluteFile)
+            assertFalse(mounts.single().readOnly, "the worktree itself stays writable")
+        } finally {
+            FileOps.deleteRecursively(worktree)
+        }
+    }
+
     /**
      * Blocker test: application/repair/verification run `git clean -fdx`, which
      * deletes the ignored stub. Every Gradle entry point must re-create it

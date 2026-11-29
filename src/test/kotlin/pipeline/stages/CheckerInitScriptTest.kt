@@ -6,6 +6,7 @@ import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 import pipeline.config.BuildSection
 import pipeline.config.ProjectConfig
@@ -37,23 +38,65 @@ class CheckerInitScriptTest {
     fun `bundled template accepts harness-owned astubs without inlining them`() {
         val template = resourceText("/templates/checker.init.gradle")
         assertContains(template, "CF_ASTUBS")
-        assertContains(template, "-Astubs=${'$'}{astubs}")
         assertContains(template, "it instanceof CheckerStubsArgumentProvider")
         assertFalse(template.contains("boundary.astub"))
     }
 
     @Test
-    fun `harness stub is written outside the worktree`() {
+    fun `stub provider emits -Astubs from filtered paths so a double colon emits nothing`() {
+        val template = resourceText("/templates/checker.init.gradle")
+        // asArguments() must be driven by the same trimmed, non-empty list that
+        // @InputFiles sees. A raw "::" yields no paths, so no -Astubs flag at all.
+        assertContains(template, "List<String> getStubPaths()")
+        assertContains(template, "return stubPaths.collect { new File(it) }")
+        assertContains(template, "def paths = stubPaths")
+        assertContains(template, "paths.isEmpty() ? [] :")
+        assertContains(template, "paths.join(java.io.File.pathSeparator)")
+        assertFalse(
+            template.contains("-Astubs=${'$'}{astubs}"),
+            "the raw CF_ASTUBS string must never be interpolated into a flag"
+        )
+    }
+
+    @Test
+    fun `harness stub is written outside the worktree in a per-worktree directory`() {
         val root = Files.createTempDirectory("harness-astub").toFile()
         try {
             val worktree = root.resolve("worktree").also { it.mkdirs() }
             val stub = HarnessAstub.writeTo(worktree, "package java.lang; class String {}")
-            assertEquals(root.resolve(".pipeline-astubs/boundary.astub").absolutePath, stub.absolutePath)
+            assertEquals(
+                root.resolve(".pipeline-astubs/worktree/boundary.astub").absolutePath,
+                stub.absolutePath
+            )
             assertTrue(stub.isFile)
             assertEquals(emptyList<File>(), worktree.walkTopDown().filter { it.extension == "astub" }.toList())
         } finally {
             FileOps.deleteRecursively(root)
         }
+    }
+
+    @Test
+    fun `stubs for sibling worktrees never clobber one another`() {
+        val root = Files.createTempDirectory("harness-astub-parallel").toFile()
+        try {
+            // Two stages of one run share an anchor directory, so without the
+            // per-worktree subdirectory both writes target the same file.
+            val first = root.resolve("worktrees/run_1/ingestion").also { it.mkdirs() }
+            val second = root.resolve("worktrees/run_1/repair").also { it.mkdirs() }
+            val a = HarnessAstub.writeTo(first, "STUB_A")
+            val b = HarnessAstub.writeTo(second, "STUB_B")
+            assertNotEquals(a.absolutePath, b.absolutePath)
+            assertEquals("STUB_A", a.readText())
+            assertEquals("STUB_B", b.readText())
+        } finally {
+            FileOps.deleteRecursively(root)
+        }
+    }
+
+    @Test
+    fun `harness stub refuses a parentless worktree instead of writing inside it`() {
+        val result = runCatching { HarnessAstub.writeTo(File(File.separator), "MUST_NOT_BE_WRITTEN") }
+        assertTrue(result.isFailure, "a parentless worktree must be rejected: ${result.getOrNull()}")
     }
 
     @Test

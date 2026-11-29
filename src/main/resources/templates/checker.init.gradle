@@ -78,16 +78,25 @@ class CheckerStubsArgumentProvider implements org.gradle.process.CommandLineArgu
     @org.gradle.api.tasks.Input
     String astubs
 
+    /** Trimmed, non-empty paths: the single source of truth for inputs and flags. */
+    @org.gradle.api.tasks.Internal
+    List<String> getStubPaths() {
+        return (astubs ?: '').split(java.io.File.pathSeparator)
+            .collect { it.trim() }
+            .findAll { !it.isEmpty() }
+    }
+
     @org.gradle.api.tasks.InputFiles
     Iterable<File> getStubFiles() {
-        return astubs.split(java.io.File.pathSeparator)
-            .findAll { !it.trim().isEmpty() }
-            .collect { new File(it) }
+        return stubPaths.collect { new File(it) }
     }
 
     @Override
     Iterable<String> asArguments() {
-        return astubs.trim().isEmpty() ? [] : ["-Astubs=${astubs}".toString()]
+        def paths = stubPaths
+        // Mirror getStubFiles() exactly: a raw value such as "::" yields no
+        // files, so emitting -Astubs=:: would point javac at a nonsense path.
+        return paths.isEmpty() ? [] : ["-Astubs=${paths.join(java.io.File.pathSeparator)}".toString()]
     }
 }
 

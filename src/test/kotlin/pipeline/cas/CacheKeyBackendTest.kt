@@ -58,6 +58,20 @@ class CacheKeyBackendTest {
     }
 
     @Test
+    fun `stub bytes only fork keys for stages whose builds use the checker init script`() {
+        val context = ctx(ExecutionSection())
+        // Ingestion, triage and synthesis never pass checker.init.gradle, so a
+        // stub change cannot change their output and must invalidate nothing.
+        listOf(StageName.INGESTION, StageName.TRIAGE, StageName.SYNTHESIS).forEach { stage ->
+            fun withStub(sha: String) = CacheKeys.compute(
+                context, stage, mapOf("input" to "same"), emptyList(),
+                mapOf("config" to "same"), null, astubSha = sha
+            )
+            assertEquals(withStub("abc"), withStub("def"), "$stage never runs the checker init script")
+        }
+    }
+
+    @Test
     fun `local keys ignore every execution setting`() {
         val plain = key(ctx(ExecutionSection()))
         assertEquals(plain, key(ctx(ExecutionSection(image = "other:1", imageId = "sha256:x", buildMemory = "2g", cpus = 1.0))))
