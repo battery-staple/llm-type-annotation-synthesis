@@ -49,6 +49,11 @@ class CheckerInitScriptTest {
         // @InputFiles sees. A raw "::" yields no paths, so no -Astubs flag at all.
         assertContains(template, "List<String> getStubPaths()")
         assertContains(template, "return stubPaths.collect { new File(it) }")
+        // Gradle 9 fails checkerPass for an @InputFiles property with no normalization.
+        assertContains(
+            template,
+            "@org.gradle.api.tasks.InputFiles\n    @org.gradle.api.tasks.PathSensitive(org.gradle.api.tasks.PathSensitivity.NONE)\n    Iterable<File> getStubFiles()"
+        )
         assertContains(template, "def paths = stubPaths")
         assertContains(template, "paths.isEmpty() ? [] :")
         assertContains(template, "paths.join(java.io.File.pathSeparator)")

@@ -86,7 +86,11 @@ class CheckerStubsArgumentProvider implements org.gradle.process.CommandLineArgu
             .findAll { !it.isEmpty() }
     }
 
+    // Only the stubs' contents matter: their paths already reach the task as the
+    // @Input astubs string. Gradle 9 rejects an @InputFiles property without a
+    // normalization ("missing a normalization strategy") and fails checkerPass.
     @org.gradle.api.tasks.InputFiles
+    @org.gradle.api.tasks.PathSensitive(org.gradle.api.tasks.PathSensitivity.NONE)
     Iterable<File> getStubFiles() {
         return stubPaths.collect { new File(it) }
     }
