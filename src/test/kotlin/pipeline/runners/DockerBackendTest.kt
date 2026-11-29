@@ -91,11 +91,44 @@ class DockerBackendTest {
 
     @Test
     fun `image labels describe the JDKs and an unknown runtime JDK fails`() {
-        val parsed = RuntimeImage.parseInspect("sha256:1|8,21|/opt/java/|/gradle-home|/home/lltas\n")
+        val parsed = RuntimeImage.parseInspect("sha256:1|8,21|/opt/java/|/gradle-home|/home/lltas|2.3.2\n")
         assertEquals(mapOf("8" to "/opt/java/8", "21" to "/opt/java/21"), parsed.jdks)
         assertEquals("/opt/java/21", parsed.jdkHome("21"))
+        assertEquals("2.3.2", parsed.opencodeVersion)
         assertFailsWith<IllegalArgumentException> { parsed.jdkHome("17") }
-        assertFailsWith<IllegalStateException> { RuntimeImage.parseInspect("sha256:1|<no value>|/opt/java|/g|/h") }
+        assertFailsWith<IllegalStateException> { RuntimeImage.parseInspect("sha256:1|<no value>|/opt/java|/g|/h|2.3.2") }
+        // A build-only image (Phase 1) still parses; agent containers refuse it at startup.
+        assertEquals(null, RuntimeImage.parseInspect("sha256:1|21|/opt/java|/g|/h|<no value>").opencodeVersion)
+    }
+
+    @Test
+    fun `container options select network, workdir, memory, a read-only Gradle home, and fixed targets`() {
+        val backend = DockerBackend(image, memory = "6g", cpus = 2.0, docker = "docker", ownerPid = 42)
+        val args = backend.runArgs(
+            ExecSpec(
+                command = listOf("opencode", "run"),
+                cwd = File("/scratch/run_1/repair_1"),
+                mounts = listOf(
+                    Mount(File("/scratch/run_1/repair_1"), readOnly = false, target = "/workspace"),
+                    Mount(File("/scratch/run_1/.pipeline-init"), readOnly = true, target = "/harness"),
+                ),
+                kind = "agent",
+                container = pipeline.ports.ContainerOptions(
+                    network = "lltas-agents", workdir = "/workspace", memory = "3g",
+                    gradleHomeReadOnlyAt = "/gradle-ro", interactive = true,
+                ),
+            ),
+            name = "lltas-agent-42-x",
+        )
+        assertTrue("--interactive" in args, "$args")
+        assertEquals("lltas-agents", args[args.indexOf("--network") + 1])
+        assertEquals("3g", args[args.indexOf("--memory") + 1])
+        assertEquals("/workspace", args[args.indexOf("--workdir") + 1])
+        assertTrue("type=volume,source=lltas-gradle-home,target=/gradle-ro,readonly" in args, "$args")
+        assertFalse(args.any { it.endsWith("target=/gradle-home") }, "the shared Gradle home is not writable: $args")
+        assertTrue("type=bind,source=/scratch/run_1/repair_1,target=/workspace" in args, "$args")
+        assertTrue("type=bind,source=/scratch/run_1/.pipeline-init,target=/harness,readonly" in args, "$args")
+        assertTrue("lltas.kind=agent" in args, "$args")
     }
 
     @Test

@@ -20,6 +20,8 @@ import pipeline.db.SQLiteDatabaseManager
 import pipeline.config.ExecutionBackendKind
 import pipeline.ports.ExecutionBackend
 import pipeline.runners.CoroutineOpenCodeRunner
+import pipeline.runners.DockerAgentSandbox
+import pipeline.runners.DockerBackend
 import pipeline.runners.ExecutionBackends
 import pipeline.runners.LocalBackend
 import pipeline.runners.GradleBuildRunner
@@ -128,11 +130,16 @@ private fun buildOrchestrator(
     runners: Runners,
     db: SQLiteDatabaseManager,
     cas: CasEngine,
-    stopAfter: StageName? = null
+    stopAfter: StageName? = null,
+    agentSandbox: DockerAgentSandbox? = null
 ): PipelineOrchestrator {
     val buildRunner = runners.build
     val openCodeDb = OpenCodeDb.prepare()
-    val agentRunner = CoroutineOpenCodeRunner(databasePath = openCodeDb?.absolutePath, concurrency = Semaphore(config.concurrency.agents))
+    val agentRunner = CoroutineOpenCodeRunner(
+        databasePath = openCodeDb?.absolutePath,
+        concurrency = Semaphore(config.concurrency.agents),
+        sandbox = agentSandbox
+    )
     val javac = JavacRunner()
     return PipelineOrchestrator(
         ingestion = IngestionStage(buildRunner),
@@ -265,6 +272,9 @@ class RunCommand : CliktCommand(name = "run", help = "Run the end-to-end pipelin
         }
         requirePreflightForStop(stopAfterStage, overridden.preflight.enabled)
         val (config, backend) = withBackend(overridden, backendOption)
+        // Docker mode runs every agent session in a container too; its checks
+        // (OpenCode version, egress proxy) run here, before any run is created.
+        val agentSandbox = (backend as? DockerBackend)?.let { DockerAgentSandbox.create(config, it) }
         val cas = CasEngine(File(config.cache.stagesDir), config.cache.enabled)
         database(config).use { db ->
             // Sequential MVP: a run still marked running is stale.
@@ -282,7 +292,7 @@ class RunCommand : CliktCommand(name = "run", help = "Run the end-to-end pipelin
                     ?: error("Repo '$benchmark' not found in ${crawlerFile.path}; known ids: ${targets.joinToString { it.benchmarkId.canonical }}")
                 checkRepoClean(File(target.repoUrl))
                 val runners = Runners(config, target.build, target.sourceCompatibility, target.targetCompatibility, backend)
-                val orchestrator = buildOrchestrator(config, runners, db, cas, stopAfterStage)
+                val orchestrator = buildOrchestrator(config, runners, db, cas, stopAfterStage, agentSandbox)
                 val outcomes = orchestrator.crawlAndRun(target, seed)
                 outcomes.forEach { printOutcome(it) }
             } else {
@@ -292,7 +302,7 @@ class RunCommand : CliktCommand(name = "run", help = "Run the end-to-end pipelin
                     ?: error("Benchmark '$benchmark' not found in ${manifestFile.path}; known ids: ${entries.joinToString { it.benchmarkId.canonical }}")
                 checkRepoClean(File(entry.repoUrl))
                 val runners = Runners(config, entry.build, entry.sourceCompatibility, entry.targetCompatibility, backend)
-                val orchestrator = buildOrchestrator(config, runners, db, cas, stopAfterStage)
+                val orchestrator = buildOrchestrator(config, runners, db, cas, stopAfterStage, agentSandbox)
                 val outcome = orchestrator.runSingleSample(entry, seed)
                 printOutcome(outcome)
             }

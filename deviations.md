@@ -625,3 +625,93 @@ the crawler) are not listed unless the code had to interpret the plan.
     image's JDK 21. The host has no Temurin 21, and the two builds are the same
     OpenJDK release, so the runs used the host's Corretto. No parity difference
     traced to the JDK vendor.
+
+## Agents in a container (Dockerization plan, Phase 2)
+
+92. **OpenCode comes from its GitHub release binary, pinned by version and
+    per-architecture SHA-256.** The npm package `opencode-ai` stops at 1.19.6;
+    2.x (the host's 2.3.2, from Homebrew) is published as release tarballs by
+    `anomalyco/opencode`. The image installs the glibc build for arm64 or
+    amd64, checks the digest from the release's `SHA256SUMS`, and labels the
+    version `lltas.opencode`. Docker-mode `run` refuses to start when the
+    host's `opencode --version` differs, because each session's database is
+    seeded from the host's global one (schema, migrations, credentials).
+93. **The model catalog is baked into the image.** A spike behind a logging
+    proxy showed OpenCode contacting only `models.opencode.ai` (the catalog,
+    `experimental/v2.0/api.json`, fetched at every start) and `opencode.ai`
+    (the `opencode-go` provider); tool sessions downloaded nothing else (no LSP
+    servers or packages; `opencode-pty` is unpacked from the binary). The
+    image fetches the catalog once at build time and sets
+    `OPENCODE_MODELS_PATH` and `OPENCODE_DISABLE_MODELS_FETCH=true`, so the
+    egress allowlist is the provider alone and every session of an image sees
+    the same catalog. Host runs still fetch it live. Rebuilding the image can
+    change the catalog; the image ID, recorded with every run, identifies it.
+94. **One egress proxy per pipeline process, on a shared internal network.**
+    The plan (§3.11) had one proxy shared across runs and processes. Startup
+    creates the `--internal` network `lltas-agents` if missing and starts
+    `lltas-egress-<pid>` from the runtime image (tinyproxy), labelled with the
+    owner PID, so the shutdown hook removes it with the process's other
+    containers and two processes never share or reconfigure one proxy. The
+    proxy allows HTTPS `CONNECT` on port 443 to the exact names in the new
+    setting `execution.agent_egress_hosts` (default `opencode.ai`) and denies
+    everything else. Agent containers get `HTTPS_PROXY` only: OpenCode needs
+    no plain HTTP, and without an HTTP proxy setting plain HTTP has no route.
+95. **The agent network follows `repair.internet_access` instead of a new
+    `execution.agent_network` setting.** `false` (the default) is the proxied
+    internal network; `true` is the default bridge, with a warning. One
+    setting, already in the synthesis cache key, avoids two that could
+    disagree. There is no `none` mode: an agent with no route to the LLM
+    cannot work, and the host-side relay that would allow it (§6 fallback) was
+    not needed, since OpenCode honors `HTTPS_PROXY`.
+96. **Project config is disabled by environment, and the permission config
+    is a root-owned file.** OpenCode reads `opencode.json`, `.opencode/`,
+    `AGENTS.md`, and `CLAUDE.md` from the workspace. The export already drops
+    them (Phase 0); agent containers also set
+    `OPENCODE_DISABLE_PROJECT_CONFIG=true`, which covers files an agent writes
+    for a later session (synthesis reuses its workspace across retries). The
+    value must be `true`: `1` is ignored, which `opencode debug config`
+    showed. A control run with a planted `AGENTS.md` followed it without the
+    flag and ignored it with the flag. `OPENCODE_DISABLE_CLAUDE_CODE=true` stops
+    reading `~/.claude`. The deny rules for `webfetch` and `websearch` live in
+    `/etc/lltas/opencode.json`, set as `OPENCODE_CONFIG`. A root-owned
+    `OPENCODE_CONFIG_DIR` does not work, because OpenCode writes `service.json`
+    into its config directory. That file is merged after the agent-writable
+    `~/.config/opencode`, and the last matching rule wins: in a live check
+    with an `allow` planted there, the agent's `webfetch` call and a JS
+    `fetch` through the `execute` tool were both refused with "Permission
+    denied: webfetch".
+97. **In a container the prompt goes on stdin.** Linux limits one `execve`
+    argument to 128 KiB (`MAX_ARG_STRLEN`), and repair prompts carry up to
+    60,000 characters of checker errors plus 30,000 of feedback, more in
+    bytes. macOS has no per-argument limit, which is why the host path never
+    hit it. `opencode run` without a message reads stdin (checked with a
+    175 KB prompt: 25,038 input tokens). Host sessions still pass the prompt
+    as an argument.
+98. **Agent-side Gradle runs offline from the shared Gradle home.** The
+    `lltas-gradle-home` volume is mounted read-only at `/gradle-ro`, with
+    `GRADLE_RO_DEP_CACHE=/gradle-ro/caches` and a container-local
+    `GRADLE_USER_HOME`. The helpers copy the build's wrapper distribution out
+    of the read-only home on first use, without its zip (the wrapper writes
+    lock files next to it, so a read-only distribution fails), and pass
+    `--offline` plus the image's toolchain arguments. They export `JAVA_HOME`
+    for the benchmark's `runtime_jdk`, as the harness does. On the host the
+    helpers are byte-for-byte unchanged.
+99. **Agents use the vendored Checker Framework, mounted at
+    `/opt/checker-framework`**, not a copy installed in the image, so the
+    agent's checker and the harness's use the same jars. The qualifier jars
+    stay in the workspace's `.agent-libs/`, so the prompts did not change.
+    The init script is mounted from `.pipeline-init/` beside the workspace at
+    `/harness`, and the checker-invocation counter from
+    `.checker-invocations/` at `/state/checker-invocations`. Both are the
+    same host directories as before, so the budget is still shared across a
+    stage's sessions.
+100. **A blank `environment.checker_framework_home` is refused in Docker
+    mode.** The containment canary found that `File("")` resolves to the
+    working directory, so a blank value mounted the project root, `data/`
+    included, at `/opt/checker-framework`. `ProjectConfig.load` always fills
+    the field, so no run was affected; agent-container startup now refuses a
+    value that is not a directory.
+101. **The runtime image tag is now `lltas-runtime:0.2`.** It adds OpenCode,
+    ripgrep (OpenCode's search tools), tinyproxy, the model catalog, and the
+    agent config. The new image ID changes every Docker-mode cache key, so no
+    Phase 1 Docker bundle is reused by a run whose agents ran in containers.

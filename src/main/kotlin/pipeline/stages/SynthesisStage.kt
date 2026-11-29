@@ -107,7 +107,7 @@ class SynthesisStage(
             logger.warn { "checker-qual.jar not found at ${checkerQualJar.absolutePath}; agent compiles without it on the classpath" }
         }
         val environment = buildMap {
-            if (checkerQualJar.isFile) put("CHECKER_QUAL_JAR", agentLibs.resolve("checker-qual.jar").absolutePath)
+            if (checkerQualJar.isFile) put("CHECKER_QUAL_JAR", agentRunner.layout.agentPath(workspace, agentLibs.resolve("checker-qual.jar")))
             if (!ctx.config.repair.internetAccess) put("PIPELINE_AGENT_NO_NETWORK", "1")
         }
 

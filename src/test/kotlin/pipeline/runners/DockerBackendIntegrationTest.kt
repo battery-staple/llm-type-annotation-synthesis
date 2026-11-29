@@ -17,7 +17,7 @@ import pipeline.util.Processes
 
 /**
  * Runs real build containers. Skipped when Docker or the runtime image
- * (`docker build -f docker/runtime.Dockerfile -t lltas-runtime:0.1 docker`) is
+ * (`docker build -f docker/runtime.Dockerfile -t lltas-runtime:0.2 docker`) is
  * unavailable, so `./gradlew test` passes on a machine without Docker.
  *
  * A build container runs agent-written code during verification, so it must
@@ -83,7 +83,11 @@ class DockerBackendIntegrationTest {
             val result = backend.run(ExecSpec(listOf("sleep", "300"), dir, mounts = listOf(Mount(dir, false))), timeoutSeconds = 3)
             assertTrue(result.timedOut)
             val left = Processes.run(
-                listOf("docker", "ps", "-aq", "--filter", "label=${DockerBackend.LABEL_OWNER_PID}=${ProcessHandle.current().pid()}"),
+                listOf(
+                    "docker", "ps", "-aq",
+                    "--filter", "label=${DockerBackend.LABEL_OWNER_PID}=${ProcessHandle.current().pid()}",
+                    "--filter", "label=${DockerBackend.LABEL_KIND}=build",
+                ),
                 File("."), timeoutSeconds = 30
             ).stdout.trim()
             assertEquals("", left, "no container may outlive its timeout")

@@ -1,8 +1,8 @@
 # Dockerization Plan: Containerized Builds and Agent Sessions
 
 Status: proposed (2026-11-23), revised the same day after a review against the
-code. Phases 0 and 0.5 are implemented on branch `dockerization` (see "Phase 0
-status" and "Phase 0.5 status" in §5); the later phases are not started. The Phase 0 review changed
+code. Phases 0, 0.5, 1, and 2 are implemented on branch `dockerization` (see
+the status sections in §5); Phases 3 and 4 are not started. The Phase 0 review changed
 four parts of the design: the `init.d` script turned out to be written by a
 pipeline agent (§1), bug 4 uses an allowlist rather than clearing every
 inherited flag (§7.5), module projects also need `-Xlint:-exports` (§7.6), and
@@ -797,6 +797,85 @@ the host, 332 s in Docker.
   `checkerPass` only `main.output.classesDirs` (applies to every repository),
   add Node.js to the image, or build from jobrunr's own `Dockerfile-build`
   (§7.5, "build from the repository's own environment").
+
+### Phase 2 status (2026-11-24)
+
+The exit criterion is met on branch `dockerization`: the containment canary
+(`ContainmentCanaryTest`, both parts) passes against image
+`lltas-runtime:0.2` = `sha256:b277a6ae…`. `deviations.md` items 92–101
+record the decisions.
+
+**Spikes first (§6).** Each was run in a throwaway container before any code
+was written:
+
+- OpenCode 2.3.2 runs on arm64 from the release tarball and honors
+  `HTTPS_PROXY`. With the agent on an `--internal` network and a logging
+  proxy as its only route, a session that writes, compiles, reads, and edits
+  a file contacted only `models.opencode.ai` (the model catalog) and
+  `opencode.ai` (the provider). With the catalog baked into the image, only
+  `opencode.ai`. Nothing else was downloaded at runtime.
+- Config precedence: `OPENCODE_DISABLE_PROJECT_CONFIG=true` drops the
+  workspace `opencode.json`, `.opencode/`, and `AGENTS.md`. The value `1`
+  does not. The image's root-owned config is merged after anything the agent
+  can write, and its deny rule held in a live check (item 96).
+- OpenCode's private server binds to loopback only, so agent containers on
+  the shared internal network cannot reach each other's sessions.
+- A single argument over 128 KiB fails in a Linux container, so prompts go on
+  stdin (item 97).
+
+**What runs where.** All four OpenCode callers go through the same
+container path: synthesis, application, repair, and the triage classifier.
+Each session is one container with the mounts in §3.2: `/workspace`,
+`/harness`, `/state`, `/session`, `/opt/checker-framework`, and
+`/gradle-ro`. Agents reach the provider through a per-process tinyproxy on the
+internal network `lltas-agents` (item 94). Helper scripts use container
+paths, `--offline` Gradle from the read-only shared home, and the
+benchmark's `runtime_jdk`. On the host they are unchanged.
+
+**End-to-end run.** `synthetic-id-swap` with `--backend docker --build-jobs 1`
+(run `970c75c8`): full_success, 0 remaining errors, 5 minutes. Every stage
+ran its agent in a container. Synthesis compiled its qualifiers with the
+image's `javac`, application ran `run-compile.sh`, and repair ran
+`run-checker.sh`, all offline. cmsx was not re-run (about an hour per run).
+
+**What the canary found.** The first canary run reported the project root
+mounted at `/opt/checker-framework`, because a blank
+`checker_framework_home` resolves to the working directory. Startup now
+refuses it (item 100). The rest of the first run's reports were test errors,
+fixed before the canary passed.
+
+#### Known gaps (Phase 2)
+
+- **The application agent can run the checker by hand.** In run `970c75c8`
+  it copied the environment from `run-compile.sh` and ran `./gradlew
+  :checkerPass --init-script /harness/checker.init.gradle`. The init script
+  registers `checkerPass` in every build, so this was equally possible on
+  the host (where it reads `../.pipeline-init`). Containers do not change it.
+  It matters for the `prompt.tell_non_triviality_error` ablation, which
+  assumes the agent cannot see checker errors. Not addressed: the fix
+  changes what the application agent can do, which is an experiment-design
+  decision.
+- **Agent memory is not governed across containers.** Each agent container
+  is limited to `execution.agent_memory`, but `concurrency.agents` times that
+  limit is not checked against the VM, and agent-side checker runs share no
+  semaphore (§3.10). Phase 3.
+- **A crashed process leaves its proxy and agent containers.** The shutdown
+  hook removes them on a normal exit or Ctrl+C. Removing containers whose
+  owner process is dead is Phase 3, as for build containers.
+- **The allowlist is per host.** An agent can fetch any HTTPS URL on
+  `opencode.ai`, not only the API; tinyproxy sees only the `CONNECT` host.
+- **Host-mode agents load the user's Claude Code skills.** On the host,
+  OpenCode reads `~/.claude/` (Claude Code skills and `CLAUDE.md`) and
+  `~/.config/opencode/AGENTS.md` into every local-backend session. Containers
+  set `OPENCODE_DISABLE_CLAUDE_CODE=true` and have neither. The local backend
+  is unchanged.
+- **Scratch cleanup leaves the repair workspace's test tree.** The export
+  makes test sources read-only, and `RuntimeCleanup` does not make them
+  writable before deleting them. This affects host runs too (`8af2409c`).
+- **Triage's step-cap message.** `OpenCodeSingleShotLlmClient` labels a
+  step-cap kill by exit code 130. A container killed by `docker rm -f` is
+  not guaranteed to exit with 130 (not yet observed), in which case the
+  failure is reported as "no message". The run fails the same way either way.
 
 ### Containment canary test
 

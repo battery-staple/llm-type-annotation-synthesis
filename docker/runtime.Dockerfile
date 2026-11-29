@@ -1,6 +1,7 @@
-# Runtime image for harness builds (Dockerization plan, sections 3.2-3.5).
+# Runtime image for harness builds and agent sessions (Dockerization plan,
+# sections 3.2-3.7).
 #
-#   docker build -f docker/runtime.Dockerfile -t lltas-runtime:0.1 docker
+#   docker build -f docker/runtime.Dockerfile -t lltas-runtime:0.2 docker
 #
 # Every JDK a build may need, at fixed paths, so toolchains never come from
 # the host or from a download. The base images are pinned by multi-arch
@@ -8,10 +9,11 @@
 # taken from. The pipeline reads the labels below at startup instead of
 # hard-coding this layout, and records the image ID with every run.
 #
-# Phase 1 runs only Gradle here. OpenCode, ripgrep, and the Checker Framework
-# at /opt/checker-framework arrive with agent containers in Phase 2; until
-# then build containers mount the vendored Checker Framework read-only at its
-# host path, so both backends use the same jars.
+# Build containers run Gradle; agent containers run OpenCode, whose tools
+# (shell, edit, ...) execute inside the container. Neither gets its own copy
+# of the Checker Framework: builds mount the vendored one read-only at its
+# host path and agents at /opt/checker-framework, so every backend and the
+# agents' helpers use the same jars.
 
 # eclipse-temurin:8-jdk-noble   (jdk8u512-b09)
 FROM eclipse-temurin@sha256:b8a2bc97792c866eb8c96981fbc18eb4d141df8a27cfc28f825b2372fcea6359 AS jdk8
@@ -29,10 +31,52 @@ FROM eclipse-temurin@sha256:a09e64f4976df9c4f2029c6abe64fc26f069a342ec9a7f147dce
 # git during configuration (JSqlParser's `git describe`), and curl plus the
 # common archive formats for scripts that fetch and unpack a toolchain
 # (Agrona's native library bootstraps Zig from a .tar.xz).
+# ripgrep backs OpenCode's search tools; tinyproxy is the agent egress proxy.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       git curl ca-certificates xz-utils bzip2 zstd unzip zip \
+      ripgrep tinyproxy \
  && rm -rf /var/lib/apt/lists/*
+
+# OpenCode, pinned by version and per-architecture SHA-256 (release
+# SHA256SUMS). It must match the host's OpenCode: each agent database is
+# seeded from the host's global one (schema, migrations, credentials), and
+# the pipeline refuses to start on a mismatch.
+ARG OPENCODE_VERSION=2.3.2
+ARG OPENCODE_SHA256_ARM64=9d10185acdb72336e086e699ca363a6065f410fd3c1caed0dc8046e95ac06ccb
+ARG OPENCODE_SHA256_AMD64=563b5d663637226b6e3bb4bb6803281bc39b0d2cd88db06d674b6420aab009b0
+ARG TARGETARCH
+RUN set -eu; \
+    case "$TARGETARCH" in \
+      arm64) asset=opencode-linux-arm64.tar.gz; sha="$OPENCODE_SHA256_ARM64" ;; \
+      amd64) asset=opencode-linux-x64.tar.gz;   sha="$OPENCODE_SHA256_AMD64" ;; \
+      *) echo "unsupported architecture: $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL -o /tmp/opencode.tar.gz \
+      "https://github.com/anomalyco/opencode/releases/download/v${OPENCODE_VERSION}/${asset}"; \
+    echo "$sha  /tmp/opencode.tar.gz" | sha256sum -c -; \
+    tar -xzf /tmp/opencode.tar.gz -C /usr/local/bin opencode; \
+    chmod 755 /usr/local/bin/opencode; \
+    rm /tmp/opencode.tar.gz; \
+    opencode --version | grep -qx "opencode v${OPENCODE_VERSION}"
+
+# The model catalog OpenCode otherwise downloads at every start. Fetched once
+# here, so agents need no network beyond the LLM provider and every session
+# of an image sees the same catalog; the image ID records which one.
+ARG OPENCODE_MODELS_URL=https://models.opencode.ai/experimental/v2.0/api.json
+RUN mkdir -p /opt/opencode \
+ && curl -fsSL -o /opt/opencode/models.json "$OPENCODE_MODELS_URL" \
+ && sha256sum /opt/opencode/models.json > /opt/opencode/models.json.sha256
+
+# Agent configuration, root-owned so the agent cannot change it: web tools
+# are denied (the second layer behind the egress proxy). OpenCode merges this
+# file after any global config the agent could write, and the last matching
+# permission rule wins.
+COPY agent/opencode.json /etc/lltas/opencode.json
+COPY agent/tinyproxy.conf /etc/lltas/tinyproxy.conf
+COPY agent/lltas-egress-proxy /usr/local/bin/lltas-egress-proxy
+RUN chmod 644 /etc/lltas/opencode.json /etc/lltas/tinyproxy.conf \
+ && chmod 755 /usr/local/bin/lltas-egress-proxy
 
 COPY --from=jdk8  /opt/java/openjdk /opt/java/8
 COPY --from=jdk11 /opt/java/openjdk /opt/java/11
@@ -56,12 +100,17 @@ ENV JAVA_HOME=/opt/java/21 \
     PATH=/opt/java/21/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     GRADLE_USER_HOME=/gradle-home \
     HOME=/home/lltas \
-    LANG=C.UTF-8
+    LANG=C.UTF-8 \
+    OPENCODE_CONFIG=/etc/lltas/opencode.json \
+    OPENCODE_MODELS_PATH=/opt/opencode/models.json \
+    OPENCODE_DISABLE_MODELS_FETCH=true \
+    OPENCODE_DISABLE_AUTOUPDATE=true
 
 LABEL lltas.jdks="8,11,17,21,25" \
       lltas.jdk_root="/opt/java" \
       lltas.gradle_home="/gradle-home" \
-      lltas.home="/home/lltas"
+      lltas.home="/home/lltas" \
+      lltas.opencode="${OPENCODE_VERSION}"
 
 USER lltas
 WORKDIR /home/lltas

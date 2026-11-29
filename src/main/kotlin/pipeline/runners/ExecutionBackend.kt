@@ -47,6 +47,8 @@ data class RuntimeImage(
     val gradleHome: String,
     /** `HOME` for the container user. */
     val home: String,
+    /** OpenCode version installed for agent containers; null in a build-only image. */
+    val opencodeVersion: String? = null,
 ) {
     fun jdkHome(version: String): String = jdks[version]
         ?: throw IllegalArgumentException(
@@ -58,11 +60,12 @@ data class RuntimeImage(
         const val LABEL_JDK_ROOT = "lltas.jdk_root"
         const val LABEL_GRADLE_HOME = "lltas.gradle_home"
         const val LABEL_HOME = "lltas.home"
+        const val LABEL_OPENCODE = "lltas.opencode"
 
         /** Parses the `|`-separated output of [DockerBackend.INSPECT_FORMAT]. */
         fun parseInspect(output: String): RuntimeImage {
             val parts = output.trim().split('|')
-            require(parts.size == 5) { "unexpected docker image inspect output: '$output'" }
+            require(parts.size == 6) { "unexpected docker image inspect output: '$output'" }
             fun label(i: Int, name: String): String = parts[i].trim().takeUnless { it.isEmpty() || it == "<no value>" }
                 ?: throw IllegalStateException("runtime image ${parts[0]} has no '$name' label; rebuild it from docker/runtime.Dockerfile")
             val root = label(2, LABEL_JDK_ROOT).trimEnd('/')
@@ -72,6 +75,7 @@ data class RuntimeImage(
                 jdks = versions.associateWith { "$root/$it" },
                 gradleHome = label(3, LABEL_GRADLE_HOME),
                 home = label(4, LABEL_HOME),
+                opencodeVersion = parts[5].trim().takeUnless { it.isEmpty() || it == "<no value>" },
             )
         }
     }
@@ -138,17 +142,25 @@ class DockerBackend(
 
     /** The full `docker run` command line; pure, so tests can check it. */
     fun runArgs(spec: ExecSpec, name: String): List<String> = buildList {
+        val options = spec.container
         add(docker); add("run"); add("--rm"); add("--init")
+        if (options.interactive) add("--interactive")
         add("--name"); add(name)
         add("--label"); add("$LABEL_OWNER_PID=$ownerPid")
         add("--label"); add("$LABEL_KIND=${spec.kind}")
-        add("--memory"); add(memory)
+        add("--memory"); add(options.memory ?: memory)
         add("--cpus"); add(cpus.toString())
-        add("--mount"); add("type=volume,source=$GRADLE_HOME_VOLUME,target=${image.gradleHome}")
-        normalizeMounts(spec.mounts).forEach { mount ->
+        options.network?.let { add("--network"); add(it) }
+        add("--mount"); add(
+            options.gradleHomeReadOnlyAt
+                ?.let { "type=volume,source=$GRADLE_HOME_VOLUME,target=$it,readonly" }
+                ?: "type=volume,source=$GRADLE_HOME_VOLUME,target=${image.gradleHome}"
+        )
+        val (samePath, targeted) = spec.mounts.partition { it.target == null }
+        (normalizeMounts(samePath) + targeted.sortedBy { it.target }).forEach { mount ->
             add("--mount"); add(bindMountSpec(mount))
         }
-        add("--workdir"); add(spec.cwd.absoluteFile.toPath().normalize().toString())
+        add("--workdir"); add(options.workdir ?: spec.cwd.absoluteFile.toPath().normalize().toString())
         spec.environment.toSortedMap().forEach { (key, value) ->
             require(key.isNotBlank() && '=' !in key) { "invalid environment variable name '$key'" }
             add("--env"); add("$key=$value")
@@ -178,7 +190,8 @@ class DockerBackend(
             "{{.Id}}|{{index .Config.Labels \"${RuntimeImage.LABEL_JDKS}\"}}" +
                 "|{{index .Config.Labels \"${RuntimeImage.LABEL_JDK_ROOT}\"}}" +
                 "|{{index .Config.Labels \"${RuntimeImage.LABEL_GRADLE_HOME}\"}}" +
-                "|{{index .Config.Labels \"${RuntimeImage.LABEL_HOME}\"}}"
+                "|{{index .Config.Labels \"${RuntimeImage.LABEL_HOME}\"}}" +
+                "|{{index .Config.Labels \"${RuntimeImage.LABEL_OPENCODE}\"}}"
 
         /**
          * Absolute, normalized, de-duplicated mounts. A path requested both
@@ -203,11 +216,11 @@ class DockerBackend(
 
         /** `--mount` value; fields containing a comma or quote are CSV-quoted, as docker parses them. */
         internal fun bindMountSpec(mount: Mount): String {
-            val path = mount.path.path
-            fun field(name: String) = "$name=$path".let { f ->
+            val source = mount.path.path
+            fun field(name: String, value: String) = "$name=$value".let { f ->
                 if (',' in f || '"' in f) "\"" + f.replace("\"", "\"\"") + "\"" else f
             }
-            return listOf("type=bind", field("source"), field("target")).joinToString(",") +
+            return listOf("type=bind", field("source", source), field("target", mount.target ?: source)).joinToString(",") +
                 if (mount.readOnly) ",readonly" else ""
         }
 

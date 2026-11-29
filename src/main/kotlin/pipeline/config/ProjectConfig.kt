@@ -190,15 +190,17 @@ enum class ExecutionBackendKind {
 }
 
 /**
- * Where harness builds run (Dockerization plan, section 3.1). `local` runs
- * Gradle on the host as before; `docker` runs each Gradle invocation in its
- * own container from [image]. Agents still run on the host until Phase 2.
+ * Where harness builds and agent sessions run (Dockerization plan, section
+ * 3.1). `local` runs Gradle and OpenCode on the host as before; `docker` runs
+ * each Gradle invocation and each agent session in its own container from
+ * [image]. Agent containers reach only [agentEgressHosts] through a proxy,
+ * unless `repair.internet_access` is true (plan section 3.7).
  */
 @Serializable
 data class ExecutionSection(
     val backend: ExecutionBackendKind = ExecutionBackendKind.LOCAL,
     /** Image reference (tag or ID) for build containers. */
-    val image: String = "lltas-runtime:0.1",
+    val image: String = "lltas-runtime:0.2",
     /**
      * The image's ID. Blank: resolved from [image] at startup and recorded
      * here, so the run's config snapshot names the exact image. Set: startup
@@ -208,12 +210,26 @@ data class ExecutionSection(
     /** Memory limit per build container (`docker run --memory`). */
     @SerialName("build_memory") val buildMemory: String = "6g",
     /** CPU limit per build container (`docker run --cpus`). */
-    val cpus: Double = 4.0
+    val cpus: Double = 4.0,
+    /** Memory limit per agent container, including the checker runs its helpers start. */
+    @SerialName("agent_memory") val agentMemory: String = "6g",
+    /**
+     * Hosts agent containers may reach (HTTPS only, exact names): the LLM
+     * provider. The `opencode-go` models are served by opencode.ai.
+     */
+    @SerialName("agent_egress_hosts") val agentEgressHosts: List<String> = listOf("opencode.ai"),
 ) {
     init {
         require(cpus > 0) { "execution.cpus must be positive" }
-        require(Regex("""\d+[bkmg]?""", RegexOption.IGNORE_CASE).matches(buildMemory)) {
-            "execution.build_memory must look like 6g or 6144m, got '$buildMemory'"
+        listOf("build_memory" to buildMemory, "agent_memory" to agentMemory).forEach { (key, value) ->
+            require(Regex("""\d+[bkmg]?""", RegexOption.IGNORE_CASE).matches(value)) {
+                "execution.$key must look like 6g or 6144m, got '$value'"
+            }
+        }
+        agentEgressHosts.forEach { host ->
+            require(Regex("""[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+""").matches(host)) {
+                "execution.agent_egress_hosts entries must be plain host names, got '$host'"
+            }
         }
     }
 }

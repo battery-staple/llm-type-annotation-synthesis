@@ -25,6 +25,7 @@ import pipeline.db.GuardrailEventRecord
 import pipeline.db.TelemetryProjection
 import pipeline.db.TestExecutionRecord
 import pipeline.db.TestRunRecord
+import pipeline.ports.AgentLayout
 import pipeline.ports.AgentRunner
 import pipeline.ports.BuildRunner
 import pipeline.ports.DatabasePort
@@ -102,7 +103,7 @@ class ApplicationStage(
             sampleTemperature = ctx.sampleTemperature,
         )
         val workspace = ctx.agentWorkspaceDir.resolve("application_${ctx.runId}")
-        prepareWorkspace(worktree, workspace, lattice, ctx)
+        prepareWorkspace(worktree, workspace, lattice, ctx, agentRunner.layout)
 
         val builtin = builtinCheckerOf(lattice)
         val basePrompt = applicationPrompt(template, lattice, ctx)
@@ -195,7 +196,7 @@ class ApplicationStage(
                     diagnostics = violations.joinToString("\n"),
                 )
                 resetWorktree(worktree)
-                prepareWorkspace(worktree, workspace, lattice, ctx)
+                prepareWorkspace(worktree, workspace, lattice, ctx, agentRunner.layout)
                 continue
             }
             val metrics = BuildMetrics(ctx, buildRunner)
@@ -210,7 +211,7 @@ class ApplicationStage(
                     diagnostics = compile.output,
                 )
                 resetWorktree(worktree)
-                prepareWorkspace(worktree, workspace, lattice, ctx)
+                prepareWorkspace(worktree, workspace, lattice, ctx, agentRunner.layout)
                 continue
             }
             val tests = metrics.tests("pre-existing suite", worktree, null, lattice.toCheckerConfig())
@@ -285,7 +286,7 @@ class ApplicationStage(
                     diagnostics = tests.output,
                 )
                 resetWorktree(worktree)
-                prepareWorkspace(worktree, workspace, lattice, ctx)
+                prepareWorkspace(worktree, workspace, lattice, ctx, agentRunner.layout)
                 continue
             }
             val checker = metrics.checker(
@@ -348,7 +349,7 @@ class ApplicationStage(
                     diagnostics = checkerLog + "\n" + checker.diagnostics.joinToString("\n") { it.message },
                 )
                 resetWorktree(worktree)
-                prepareWorkspace(worktree, workspace, lattice, ctx)
+                prepareWorkspace(worktree, workspace, lattice, ctx, agentRunner.layout)
                 continue
             }
             if (checker.errorCount == 0) {
@@ -546,7 +547,13 @@ internal fun resetWorktree(worktree: File) {
     if (clean.exitCode != 0) throw RuntimeException("git clean -fdx failed: ${clean.output.takeLast(2000)}")
 }
 
-internal fun prepareWorkspace(worktree: File, workspace: File, lattice: SynthesizedLattice, ctx: RunContext) {
+internal fun prepareWorkspace(
+    worktree: File,
+    workspace: File,
+    lattice: SynthesizedLattice,
+    ctx: RunContext,
+    layout: AgentLayout = AgentLayout.HOST,
+) {
     FileOps.exportSanitized(
         worktree, workspace, excludeTests = false,
         testRoots = ctx.testRoots
@@ -570,7 +577,7 @@ internal fun prepareWorkspace(worktree: File, workspace: File, lattice: Synthesi
             StandardCopyOption.COPY_ATTRIBUTES,
         )
     }
-    writeRunCompileScript(workspace, lattice.toCheckerConfig(), ctx)
+    writeRunCompileScript(workspace, lattice.toCheckerConfig(), ctx, layout)
     writeCheckerInitScript(workspace)
     Git.initSnapshot(workspace)
 }
@@ -583,7 +590,12 @@ internal fun prepareWorkspace(worktree: File, workspace: File, lattice: Synthesi
  * is decided by the stage, and showing the agent those errors would let it
  * steer placements by them (see `prompt.tell_non_triviality_error`).
  */
-internal fun writeRunCompileScript(workspace: File, checker: CheckerConfig, ctx: RunContext) {
+internal fun writeRunCompileScript(
+    workspace: File,
+    checker: CheckerConfig,
+    ctx: RunContext,
+    layout: AgentLayout = AgentLayout.HOST,
+) {
     val helper = workspace.resolve("run-compile.sh")
     val tasks = listOf(ctx.build.compileTask, "compileTestJava")
         .distinct()
@@ -597,8 +609,8 @@ internal fun writeRunCompileScript(workspace: File, checker: CheckerConfig, ctx:
         SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
         cd "${'$'}SCRIPT_DIR"
         $HARNESS_ENV_PLACEHOLDER
-        exec ${ctx.build.wrapperExecutable} $tasks --init-script "${'$'}SCRIPT_DIR/../.pipeline-init/checker.init.gradle" --console=plain
-        """.trimIndent().replace(HARNESS_ENV_PLACEHOLDER, harnessEnvExports(checker, ctx)),
+        exec ${ctx.build.wrapperExecutable} $tasks --init-script "${layout.initScript}" --console=plain${agentGradleArgs(layout)}
+        """.trimIndent().replace(HARNESS_ENV_PLACEHOLDER, harnessEnvExports(checker, ctx, layout)),
     )
     helper.setExecutable(true)
 }

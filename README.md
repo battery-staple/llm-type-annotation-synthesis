@@ -171,21 +171,21 @@ and it runs with `--no-build-cache`, so the full suite really runs even in
 projects that enable Gradle's build cache. The other stages keep the project's
 cache setting.
 
-### Builds in Docker (optional)
+### Builds and agents in Docker (optional)
 
 `execution.backend: docker` (or `--backend docker` on `run`, `preflight`, and
-`init`) runs every harness Gradle invocation in its own container from a pinned
-runtime image, instead of on the host (`docs/dockerization_plan.md`, Phase 1).
-Agents still run on the host. Build the image once:
+`init`) runs every harness Gradle invocation and every agent session in its
+own container from a pinned runtime image, instead of on the host
+(`docs/dockerization_plan.md`, Phases 1 and 2). Build the image once:
 
 ```bash
-docker build -f docker/runtime.Dockerfile -t lltas-runtime:0.1 docker
+docker build -f docker/runtime.Dockerfile -t lltas-runtime:0.2 docker
 ```
 
 The image holds Temurin JDKs 8, 11, 17, 21, and 25. Gradle runs on the JDK
 named by the benchmark's `build.runtime_jdk` (default `"21"`; the local backend
 ignores it), and toolchains come only from the image, never from a download. A
-container sees the worktree (writable), the Git mirror and harness files such
+build container sees the worktree (writable), the Git mirror and harness files such
 as the init script, qualifier jar, and Checker Framework (read-only, at their
 host paths), and a shared Gradle home in the Docker volume
 `lltas-gradle-home`, but not the project root, `data/`, `.cache/`, `.env`, or
@@ -195,6 +195,20 @@ snapshot (`execution.image_id`). Docker-mode results get their own cache keys.
 Each container is limited to `execution.build_memory` (default `6g`) and
 `execution.cpus` (default 4); with a Docker VM of about 8 GB, use
 `--build-jobs 1`.
+
+Agent sessions (synthesis, application, repair, and the triage classifier)
+run OpenCode inside an agent container, so its tools cannot reach the host.
+An agent container sees its workspace at `/workspace` (writable), the checker
+init script at `/harness`, the Checker Framework, and the shared Gradle home
+(all read-only), and its private OpenCode database at `/session`; its
+helpers run Gradle `--offline`. Its only network route is a proxy that allows
+HTTPS to `execution.agent_egress_hosts` (default `opencode.ai`, which serves
+the `opencode-go` models); with `repair.internet_access: true` it uses the
+default bridge network instead. Project-level OpenCode config and instruction
+files are ignored, and the image's config denies the web tools. The image's
+OpenCode must be the host's version (2.3.2), because each session's database
+is seeded from the host's; startup refuses a mismatch. Agent containers are
+limited to `execution.agent_memory` (default `6g`).
 
 ### Crawler mode
 

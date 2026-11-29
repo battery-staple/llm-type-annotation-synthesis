@@ -120,6 +120,69 @@ class CheckerInitScriptTest {
         }
     }
 
+    @Test
+    fun `host helpers keep the harness next to the workspace and pass no extra Gradle arguments`() {
+        val root = Files.createTempDirectory("helpers-host").toFile()
+        try {
+            val workspace = root.resolve("workspace").also { it.mkdirs() }
+            val ctx = context(root, workspace, BuildSection())
+            writeRunCheckerScript(workspace, checker(root), ctx)
+            writeRunCompileScript(workspace, checker(root), ctx)
+            val checkerScript = workspace.resolve("run-checker.sh").readText()
+            val compileScript = workspace.resolve("run-compile.sh").readText()
+            assertContains(checkerScript, "COUNT_DIR=\"\$SCRIPT_DIR/../.checker-invocations\"")
+            assertTrue(checkerScript.trimEnd().endsWith("--init-script \"\$SCRIPT_DIR/../.pipeline-init/checker.init.gradle\""), checkerScript)
+            assertTrue(compileScript.trimEnd().endsWith("--init-script \"\$SCRIPT_DIR/../.pipeline-init/checker.init.gradle\" --console=plain"), compileScript)
+            listOf(checkerScript, compileScript).forEach { script ->
+                assertFalse("JAVA_HOME" in script || "--offline" in script || "/gradle-ro" in script, script)
+                assertContains(script, "export CHECKERFRAMEWORK_HOME=\"${ctx.config.environment.checkerFrameworkHome}\"")
+            }
+        } finally {
+            FileOps.deleteRecursively(root)
+        }
+    }
+
+    @Test
+    fun `container helpers use container paths, the runtime JDK, and offline Gradle`() {
+        val root = Files.createTempDirectory("helpers-container").toFile()
+        try {
+            val workspace = root.resolve("workspace").also { it.mkdirs() }
+            val ctx = context(root, workspace, BuildSection(subproject = "core", runtimeJdk = "17"))
+            val layout = pipeline.ports.AgentLayout(
+                initScript = "/harness/checker.init.gradle",
+                counterDir = "/state/checker-invocations",
+                checkerFrameworkHome = "/opt/checker-framework",
+                jdkHomes = mapOf("17" to "/opt/java/17", "21" to "/opt/java/21"),
+                gradleArgs = listOf("--offline", "-Porg.gradle.java.installations.paths=/opt/java/17,/opt/java/21"),
+                gradlePrelude = "echo prelude",
+                workspacePath = "/workspace",
+            )
+            writeRunCheckerScript(workspace, checker(root), ctx, layout)
+            writeRunCompileScript(workspace, checker(root), ctx, layout)
+            val checkerScript = workspace.resolve("run-checker.sh").readText()
+            val compileScript = workspace.resolve("run-compile.sh").readText()
+            assertContains(checkerScript, "COUNT_DIR=\"/state/checker-invocations\"")
+            assertContains(
+                checkerScript,
+                "exec ./gradlew :core:checkerPass --init-script \"/harness/checker.init.gradle\" '--offline' " +
+                    "'-Porg.gradle.java.installations.paths=/opt/java/17,/opt/java/21'"
+            )
+            assertContains(compileScript, "--init-script \"/harness/checker.init.gradle\" --console=plain '--offline'")
+            listOf(checkerScript, compileScript).forEach { script ->
+                assertTrue(script.startsWith("#!/usr/bin/env bash\n"), script)
+                assertContains(script, "\nexport CHECKERFRAMEWORK_HOME=\"/opt/checker-framework\"\n")
+                assertContains(script, "\nexport JAVA_HOME=\"/opt/java/17\"\n")
+                assertContains(script, "\necho prelude\n")
+                assertFalse(root.path in script, "no host path reaches a container helper:\n$script")
+            }
+            // The prelude runs after the exports and before Gradle.
+            assertTrue(checkerScript.indexOf("export JAVA_HOME") < checkerScript.indexOf("echo prelude"))
+            assertTrue(checkerScript.indexOf("echo prelude") < checkerScript.indexOf("exec ./gradlew"))
+        } finally {
+            FileOps.deleteRecursively(root)
+        }
+    }
+
     private fun checker(root: File) = CheckerConfig(
         customQualsJar = File(root, "custom-quals.jar"),
         processor = "org.checkerframework.common.subtyping.SubtypingChecker",
