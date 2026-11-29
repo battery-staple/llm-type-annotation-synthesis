@@ -834,12 +834,17 @@ internal fun repairCastRule(policy: CastPolicy): String = when (policy) {
             "  diagnostic. An annotated cast is a checker bypass, not a repair; the `CAST`\n" +
             "  guard rejects added `castNonNull`/`NullnessUtil` calls and method references."
     CastPolicy.ALLOWED ->
-        "- Casts are permitted only as a narrow repair inside method bodies: you may add\n" +
-            "  an annotated cast such as `(@Qualifier Type) expr` when the checker\n" +
-            "  diagnostics justify the qualifier and no declaration-level edit is needed.\n" +
-            "  Keep the cast as local as possible; do not use it to disable a check you\n" +
-            "  cannot justify. Suppressions, `@AssumeAssertion`, and edits to declarations,\n" +
-            "  tests, or build files remain forbidden."
+        "- Casts are a last resort: first change method-body logic so the qualifier\n" +
+            "  follows from the code. A diagnostic's `required` type is what the checker\n" +
+            "  could not prove, not evidence that the qualifier is true. Use a cast only\n" +
+            "  to restate a fact established by an earlier check in the same method; a\n" +
+            "  cast that merely changes the qualifier on an already-typed value is an\n" +
+            "  unchecked assertion, not a repair. If you find yourself adding casts at\n" +
+            "  several call sites to clear a batch of diagnostics, stop — casts are not a\n" +
+            "  general repair strategy. If the fact is not established or a `cast.unsafe`\n" +
+            "  warning appears, revert the cast and leave the diagnostic unresolved.\n" +
+            "  Suppressions, `@AssumeAssertion`, and edits to declarations, tests, or\n" +
+            "  build files remain forbidden."
 }
 
 /** Records one guardrail event per violation; violations are treated opaquely as text. */

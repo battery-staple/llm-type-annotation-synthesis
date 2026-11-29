@@ -60,5 +60,6 @@ only body statements/expressions. Do not spend turns reverse-engineering the
 guards.
 
 Resolve every fixable diagnostic from the selected processor by changing method
-body logic so the confused values no longer flow where they must not. When the
-checker reports zero errors, stop.
+body logic so the confused values no longer flow where they must not. Zero
+checker errors alone is not success: stop only when the qualifiers follow from
+the code you wrote. A diagnostic you can only silence is unresolved.

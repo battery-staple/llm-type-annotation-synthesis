@@ -34,7 +34,7 @@ class RepairPromptTest {
     private val allowedLocalRule = "type-use qualifiers on local-variable types"
     private val castRuleOwnsCastQualifiers = "Qualifiers on cast expressions inside method bodies are governed by the cast rule below."
     private val frozenCastRule = "NEVER add a type-annotated cast"
-    private val allowedCastRule = "Casts are permitted only as a narrow repair inside method bodies"
+    private val allowedCastRule = "Casts are a last resort: first change method-body logic so the qualifier"
 
     /** Collapse wrapping and indentation so prose checks survive harmless reformatting. */
     private fun String.normalized(): String = replace(Regex("\\s+"), " ")
@@ -46,6 +46,13 @@ class RepairPromptTest {
         assertTrue("{{cast_rule}}" in template)
         assertFalse("castNonNull" in template, "the cast ban must not be hard-coded in the template")
         assertFalse("local-variable types" in template, "the local rule must not be hard-coded in the template")
+    }
+
+    @Test
+    fun `template does not equate zero checker errors with a fix`() {
+        val template = PromptTemplates.load("repair.md")
+        assertTrue("Zero checker errors alone is not success" in template.normalized(), template)
+        assertFalse("When the checker reports zero errors, stop." in template.normalized(), template)
     }
 
     @Test
@@ -78,6 +85,15 @@ class RepairPromptTest {
         // The frozen local rule is scoped to declarations; it must not re-ban a
         // type-use qualifier on a cast that the cast rule explicitly permits.
         assertFalse(blanketQualifierBan in prompt, prompt)
+    }
+
+    @Test
+    fun `allowed cast rule requires an established fact and a stop rule`() {
+        val prompt = render(LocalAnnotationPolicy.ALLOWED, CastPolicy.ALLOWED)
+        assertTrue("not evidence that the qualifier is true" in prompt.normalized(), prompt)
+        assertTrue("unchecked assertion, not a repair" in prompt.normalized(), prompt)
+        assertTrue("several call sites" in prompt.normalized(), prompt)
+        assertTrue("`cast.unsafe`" in prompt, prompt)
     }
 
     @Test
