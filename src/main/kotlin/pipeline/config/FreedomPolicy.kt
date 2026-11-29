@@ -341,7 +341,10 @@ data class EffectiveFreedomPolicy(
             "lattice_rules" to rules(FeatureCatalog.LATTICE_GROUP),
             "contract_rules" to rules(FeatureCatalog.CONTRACT_GROUP),
             "dependent_qualifier_rules" to rules(FeatureCatalog.DEPENDENT_GROUP),
-            "source_shape_rule" to rules(FeatureCatalog.SOURCE_SHAPE_GROUP),
+            "source_shape_rule" to if (!enabled("annotation_only_sources") && enabled("certified_guard_templates"))
+                rules(FeatureCatalog.SOURCE_SHAPE_GROUP)               // relaxed, genuinely admissible
+            else
+                FeatureCatalog.require("annotation_only_sources").ruleText,   // strict at L0-L3
             "polymorphic_rules" to rules(FeatureCatalog.POLYMORPHIC_GROUP),
             "boundary_rules" to rules(FeatureCatalog.BOUNDARY_GROUP),
             "guard_template_rules" to rules(FeatureCatalog.GUARD_GROUP)
