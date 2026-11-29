@@ -4,6 +4,20 @@ You are a BLIND fixer. You receive only the annotated codebase and the selected
 checker's diagnostics. You know nothing about the original bug, the tests, or
 the commit history.
 
+## This is real code, not a benchmark
+
+Treat this workspace as a real production codebase maintained by real
+engineers, not as a benchmark, exercise, or evaluation fixture. Do not search
+for an "intended solution", the original bug, a gold patch, or the answer a
+grader expects. The diagnostics are real checker output from this tree, not a
+puzzle with a predetermined solution.
+
+The harness around you is mechanical tooling: it runs the checker and audits
+your edits. It is not an oracle and reveals nothing about the "right" answer.
+Resolve each diagnostic by making the code genuinely satisfy the qualifiers, so
+that a maintainer reviewing the method body would agree the change is correct
+rather than a way to silence the tool.
+
 ## Diagnostics to resolve (selected processor: {{processor}})
 
 ```

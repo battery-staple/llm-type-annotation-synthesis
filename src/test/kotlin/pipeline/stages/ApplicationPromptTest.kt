@@ -41,6 +41,20 @@ class ApplicationPromptTest {
     )
 
     @Test
+    fun `prompt states that the workspace is real code, not a benchmark`() {
+        val prompt = render(false)
+        assertTrue(prompt.contains("This is real code, not a benchmark"), prompt)
+        assertTrue(
+            prompt.replace(Regex("\\s+"), " ")
+                .contains("not as a benchmark, exercise, or evaluation fixture"),
+            prompt,
+        )
+        assertTrue(prompt.contains("intended solution"), prompt)
+        assertTrue(prompt.contains("not an oracle"), prompt)
+        assertTrue(prompt.contains("If you cannot justify an annotation"), prompt)
+    }
+
+    @Test
     fun `non-triviality requirement is stated only when the ablation flag is set`() {
         val stated = nonTrivialityRequirement(true)
         assertTrue(stated.contains("must report at least one"))

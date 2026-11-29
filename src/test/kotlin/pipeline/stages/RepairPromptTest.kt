@@ -49,6 +49,16 @@ class RepairPromptTest {
     }
 
     @Test
+    fun `prompt states that the workspace is real code, not a benchmark`() {
+        val prompt = render(LocalAnnotationPolicy.FROZEN, CastPolicy.FROZEN).normalized()
+        assertTrue("This is real code, not a benchmark" in prompt, prompt)
+        assertTrue("not as a benchmark, exercise, or evaluation fixture" in prompt, prompt)
+        assertTrue("intended solution" in prompt, prompt)
+        assertTrue("not an oracle" in prompt, prompt)
+        assertTrue("genuinely satisfy the qualifiers" in prompt, prompt)
+    }
+
+    @Test
     fun `template does not equate zero checker errors with a fix`() {
         val template = PromptTemplates.load("repair.md")
         assertTrue("Zero checker errors alone is not success" in template.normalized(), template)
