@@ -102,8 +102,12 @@ class FreedomPolicyTest {
         assertEquals(0, FeatureLevel.LEVEL_0.rank)
         assertEquals(1, FeatureLevel.LEVEL_1.rank)
         assertEquals(2, FeatureLevel.LEVEL_2.rank)
+        assertEquals(3, FeatureLevel.LEVEL_3.rank)
+        assertEquals(4, FeatureLevel.LEVEL_4.rank)
         assertTrue(FeatureLevel.LEVEL_0.rank < FeatureLevel.LEVEL_1.rank)
         assertTrue(FeatureLevel.LEVEL_1.rank < FeatureLevel.LEVEL_2.rank)
+        assertTrue(FeatureLevel.LEVEL_2.rank < FeatureLevel.LEVEL_3.rank)
+        assertTrue(FeatureLevel.LEVEL_3.rank < FeatureLevel.LEVEL_4.rank)
     }
 
     @Test
@@ -157,7 +161,8 @@ class FreedomPolicyTest {
             setOf(
                 "freedom_level", "capabilities_enabled", "capabilities_disabled",
                 "restrictions_enforced", "restrictions_lifted", "lattice_rules",
-                "contract_rules", "dependent_qualifier_rules", "source_shape_rule"
+                "contract_rules", "dependent_qualifier_rules", "source_shape_rule",
+                "polymorphic_rules", "boundary_rules", "guard_template_rules"
             ),
             level0.keys
         )
@@ -259,5 +264,88 @@ class FreedomPolicyTest {
             ).fingerprint(),
             policy.fingerprint()
         )
+    }
+
+    @Test
+    fun `new capabilities are off through level2 and on at their default ceilings`() {
+        val level2 = EffectiveFreedomPolicy(FreedomLevel.LEVEL_2, emptyMap())
+        assertFalse(level2.enabled("polymorphic_qualifiers"))
+        assertFalse(level2.enabled("external_boundary_astubs"))
+        assertFalse(level2.enabled("certified_guard_templates"))
+
+        val level3 = EffectiveFreedomPolicy(FreedomLevel.LEVEL_3, emptyMap())
+        assertTrue(level3.enabled("polymorphic_qualifiers"))
+        assertTrue(level3.enabled("external_boundary_astubs"))
+        assertFalse(level3.enabled("certified_guard_templates"))
+
+        val level4 = EffectiveFreedomPolicy(FreedomLevel.LEVEL_4, emptyMap())
+        assertTrue(level4.enabled("polymorphic_qualifiers"))
+        assertTrue(level4.enabled("external_boundary_astubs"))
+        assertTrue(level4.enabled("certified_guard_templates"))
+    }
+
+    @Test
+    fun `sensitiveNames never participate in enablement`() {
+        val polymorphic = FeatureCatalog.require("polymorphic_qualifiers")
+        val guard = FeatureCatalog.require("certified_guard_templates")
+        assertTrue(polymorphic.sensitiveNames.containsAll(polymorphic.nameHints))
+        assertTrue(guard.sensitiveNames.contains("org.checkerframework.dataflow.qual.Pure"))
+        assertTrue(guard.sensitiveNames.contains("org.checkerframework.dataflow.qual.SideEffectFree"))
+        assertTrue(guard.nameHints.isEmpty())
+        assertTrue(
+            FeatureCatalog.features.all {
+                it.sensitiveNames.isEmpty() || it.id in setOf("polymorphic_qualifiers", "certified_guard_templates")
+            }
+        )
+
+        val level4 = EffectiveFreedomPolicy(FreedomLevel.LEVEL_4, emptyMap())
+        guard.sensitiveNames.forEach { name -> assertFalse(level4.enabled(name)) }
+        assertFailsWith<IllegalArgumentException> {
+            EffectiveFreedomPolicy(FreedomLevel.LEVEL_4, mapOf(guard.sensitiveNames.first() to FeatureLevel.LEVEL_0))
+        }
+    }
+
+    @Test
+    fun `new group rules are always present and only render when enabled`() {
+        val level2 = EffectiveFreedomPolicy(FreedomLevel.LEVEL_2, emptyMap()).promptVariables()
+        assertEquals("", level2.getValue("polymorphic_rules"))
+        assertEquals("", level2.getValue("boundary_rules"))
+        assertEquals("", level2.getValue("guard_template_rules"))
+
+        val level3 = EffectiveFreedomPolicy(FreedomLevel.LEVEL_3, emptyMap()).promptVariables()
+        assertTrue(level3.getValue("polymorphic_rules").contains("@PolymorphicQualifier"))
+        assertTrue(level3.getValue("boundary_rules").contains(".astub"))
+        assertEquals("", level3.getValue("guard_template_rules"))
+
+        val level4 = EffectiveFreedomPolicy(FreedomLevel.LEVEL_4, emptyMap()).promptVariables()
+        assertTrue(level4.getValue("guard_template_rules").contains("@Pure"))
+        assertTrue(level4.getValue("polymorphic_rules").contains("@SubtypeOf"))
+        assertFalse(level4.getValue("polymorphic_rules").contains("@PolyQualifier"))
+    }
+
+    @Test
+    fun `config-only overrides move new features between levels`() {
+        val promoted = EffectiveFreedomPolicy(
+            FreedomLevel.LEVEL_2,
+            mapOf("polymorphic_qualifiers" to FeatureLevel.LEVEL_2)
+        )
+        assertTrue(promoted.enabled("polymorphic_qualifiers"))
+        assertTrue(promoted.promptVariables().getValue("polymorphic_rules").contains("@PolymorphicQualifier"))
+
+        val suppressed = EffectiveFreedomPolicy(
+            FreedomLevel.LEVEL_4,
+            mapOf("certified_guard_templates" to FeatureLevel.DISABLED)
+        )
+        assertFalse(suppressed.enabled("certified_guard_templates"))
+        assertEquals("", suppressed.promptVariables().getValue("guard_template_rules"))
+
+        val fromConfig = EffectiveFreedomPolicy.from(
+            SynthesisSection(
+                freedomLevel = FreedomLevel.LEVEL_4,
+                featureLevels = mapOf("external_boundary_astubs" to "level4")
+            )
+        )
+        assertTrue(fromConfig.enabled("external_boundary_astubs"))
+        assertEquals("level4", fromConfig.promptVariables().getValue("freedom_level"))
     }
 }

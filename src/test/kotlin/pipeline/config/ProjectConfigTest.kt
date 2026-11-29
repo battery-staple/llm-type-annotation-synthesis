@@ -250,13 +250,13 @@ class ProjectConfigTest {
         """
         synthesis:
           feature_levels:
-            marker_lattice: "level3"
+            marker_lattice: "level5"
         """
     ) { file ->
         val error = assertFailsWith<IllegalArgumentException> { ProjectConfig.load(file) }
 
-        assertTrue(error.message.orEmpty().contains("invalid level 'level3'"), error.message)
-        assertTrue(error.message.orEmpty().contains("level0, level1, level2, disabled"), error.message)
+        assertTrue(error.message.orEmpty().contains("invalid level 'level5'"), error.message)
+        assertTrue(error.message.orEmpty().contains("level0, level1, level2, level3, level4, disabled"), error.message)
     }
 
     @Test
@@ -433,6 +433,60 @@ class ProjectConfigTest {
             "level2",
             synthesis.getValue("feature_levels").jsonObject.getValue("ensures_qualifier").toString().trim('"')
         )
+    }
+
+    @Test
+    fun `level3 config parses and gates the new capabilities`() = withTempConfig(
+        """
+        synthesis:
+          freedom_level: "level3"
+          feature_levels:
+            polymorphic_qualifiers: "level3"
+            external_boundary_astubs: "level3"
+        """
+    ) { file ->
+        val config = ProjectConfig.load(file)
+        assertEquals(FreedomLevel.LEVEL_3, config.synthesis.freedomLevel)
+        val policy = config.effectiveFreedomPolicy()
+        assertTrue(policy.enabled("polymorphic_qualifiers"))
+        assertTrue(policy.enabled("external_boundary_astubs"))
+        assertFalse(policy.enabled("certified_guard_templates"))
+        assertEquals(
+            EffectiveFreedomPolicy(
+                FreedomLevel.LEVEL_3,
+                mapOf(
+                    "polymorphic_qualifiers" to FeatureLevel.LEVEL_3,
+                    "external_boundary_astubs" to FeatureLevel.LEVEL_3
+                )
+            ).fingerprint(),
+            policy.fingerprint()
+        )
+    }
+
+    @Test
+    fun `level4 config parses and enables certified guard templates`() = withTempConfig(
+        """
+        synthesis:
+          freedom_level: "level4"
+          feature_levels:
+            certified_guard_templates: "level4"
+        """
+    ) { file ->
+        val config = ProjectConfig.load(file)
+        assertEquals(FreedomLevel.LEVEL_4, config.synthesis.freedomLevel)
+        val policy = config.effectiveFreedomPolicy()
+        assertTrue(policy.enabled("certified_guard_templates"))
+        assertEquals("level4", policy.promptVariables().getValue("freedom_level"))
+    }
+
+    @Test
+    fun `rejects unknown freedom level`() = withTempConfig(
+        """
+        synthesis:
+          freedom_level: "level5"
+        """
+    ) { file ->
+        assertFailsWith<Exception> { ProjectConfig.load(file) }
     }
 }
 

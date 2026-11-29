@@ -181,7 +181,9 @@ enum class RuleCategory {
 enum class FreedomLevel {
     @SerialName("level0") LEVEL_0,
     @SerialName("level1") LEVEL_1,
-    @SerialName("level2") LEVEL_2
+    @SerialName("level2") LEVEL_2,
+    @SerialName("level3") LEVEL_3,
+    @SerialName("level4") LEVEL_4
 }
 
 @Serializable

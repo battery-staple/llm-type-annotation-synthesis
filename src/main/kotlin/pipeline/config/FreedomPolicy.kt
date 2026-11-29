@@ -9,6 +9,8 @@ enum class FeatureLevel(val wireName: String, val rank: Int) {
     @SerialName("level0") LEVEL_0("level0", 0),
     @SerialName("level1") LEVEL_1("level1", 1),
     @SerialName("level2") LEVEL_2("level2", 2),
+    @SerialName("level3") LEVEL_3("level3", 3),
+    @SerialName("level4") LEVEL_4("level4", 4),
     @SerialName("disabled") DISABLED("disabled", Int.MAX_VALUE)
 }
 
@@ -28,6 +30,8 @@ data class FeatureSpec(
     val validatorRuleId: String? = null,
     /** Annotation names used for matching, not for decoding config; all exist in vendored CF 3.42.0. */
     val nameHints: List<String> = emptyList(),
+    /** Sensitive annotation names reserved for diagnostic redaction only; never part of AST allowlists. */
+    val sensitiveNames: List<String> = emptyList(),
     val requiredProcessor: String? = null
 )
 
@@ -36,6 +40,9 @@ object FeatureCatalog {
     const val CONTRACT_GROUP = "contract"
     const val DEPENDENT_GROUP = "dependent"
     const val SOURCE_SHAPE_GROUP = "source_shape"
+    const val POLYMORPHIC_GROUP = "polymorphic"
+    const val BOUNDARY_GROUP = "boundary"
+    const val GUARD_GROUP = "guard"
 
     val features: List<FeatureSpec> = listOf(
         FeatureSpec(
@@ -156,6 +163,56 @@ object FeatureCatalog {
             validatorRuleId = "dependent.key_for",
             nameHints = listOf("org.checkerframework.checker.nullness.qual.KeyFor"),
             requiredProcessor = "org.checkerframework.checker.nullness.NullnessChecker"
+        ),
+        FeatureSpec(
+            id = "polymorphic_qualifiers",
+            kind = FeatureKind.CAPABILITY,
+            defaultLevel = FeatureLevel.LEVEL_3,
+            label = "Polymorphic qualifier declarations",
+            group = POLYMORPHIC_GROUP,
+            ruleText = "- Custom polymorphic qualifiers are declared as annotation types meta-annotated with\n" +
+                "     `@PolymorphicQualifier(...)` from org.checkerframework.framework.qual.\n" +
+                "     A companion `@QualifierForLiterals(...)` declaration may supply the default qualifier for literal expressions.\n" +
+                "     A polymorphic qualifier MUST NOT carry `@SubtypeOf` and MUST NOT appear in any `@SubtypeOf` annotation.\n" +
+                "     Polymorphic qualifiers belong in method signatures and bodies and in generic type arguments;\n" +
+                "     they do not belong on type-variable declarations or on classes.",
+            validatorRuleId = "lattice.polymorphic",
+            nameHints = listOf(
+                "org.checkerframework.framework.qual.PolymorphicQualifier",
+                "org.checkerframework.framework.qual.QualifierForLiterals"
+            ),
+            sensitiveNames = listOf(
+                "org.checkerframework.framework.qual.PolymorphicQualifier",
+                "org.checkerframework.framework.qual.QualifierForLiterals"
+            )
+        ),
+        FeatureSpec(
+            id = "external_boundary_astubs",
+            kind = FeatureKind.CAPABILITY,
+            defaultLevel = FeatureLevel.LEVEL_3,
+            label = "External boundary stub specifications",
+            group = BOUNDARY_GROUP,
+            ruleText = "- Harness-owned `.astub` boundary stubs are active for this run and are supplied with\n" +
+                "     `-Astubs=<paths>`. Every annotation used in a stub must be imported, and stub declarations\n" +
+                "     override the annotations found in bytecode. Agents MUST NOT create or edit `.astub` files;\n" +
+                "     stubs are authored and owned exclusively by the harness.",
+            validatorRuleId = "boundary.astub"
+        ),
+        FeatureSpec(
+            id = "certified_guard_templates",
+            kind = FeatureKind.CAPABILITY,
+            defaultLevel = FeatureLevel.LEVEL_4,
+            label = "Certified guard templates",
+            group = GUARD_GROUP,
+            ruleText = "- Guard helpers may only be instantiated from registered certified templates, and every\n" +
+                "     instantiation must pass literal arguments. Helpers must be harness-authored methods\n" +
+                "     annotated `@Pure` or `@SideEffectFree` (org.checkerframework.dataflow.qual).\n" +
+                "     Purity is annotation-based verification, not a formal proof.",
+            validatorRuleId = "guard.certified_template",
+            sensitiveNames = listOf(
+                "org.checkerframework.dataflow.qual.Pure",
+                "org.checkerframework.dataflow.qual.SideEffectFree"
+            )
         )
     )
 
@@ -166,7 +223,9 @@ object FeatureCatalog {
     private val levelNames: Map<FreedomLevel, String> = mapOf(
         FreedomLevel.LEVEL_0 to FeatureLevel.LEVEL_0.wireName,
         FreedomLevel.LEVEL_1 to FeatureLevel.LEVEL_1.wireName,
-        FreedomLevel.LEVEL_2 to FeatureLevel.LEVEL_2.wireName
+        FreedomLevel.LEVEL_2 to FeatureLevel.LEVEL_2.wireName,
+        FreedomLevel.LEVEL_3 to FeatureLevel.LEVEL_3.wireName,
+        FreedomLevel.LEVEL_4 to FeatureLevel.LEVEL_4.wireName
     )
 
     fun find(id: String): FeatureSpec? = byId[id]
@@ -203,7 +262,9 @@ object FreedomPolicy {
 private val ceilingRanks: Map<FreedomLevel, Int> = mapOf(
     FreedomLevel.LEVEL_0 to 0,
     FreedomLevel.LEVEL_1 to 1,
-    FreedomLevel.LEVEL_2 to 2
+    FreedomLevel.LEVEL_2 to 2,
+    FreedomLevel.LEVEL_3 to 3,
+    FreedomLevel.LEVEL_4 to 4
 )
 
 data class EffectiveFreedomPolicy(
@@ -264,7 +325,10 @@ data class EffectiveFreedomPolicy(
             "lattice_rules" to rules(FeatureCatalog.LATTICE_GROUP),
             "contract_rules" to rules(FeatureCatalog.CONTRACT_GROUP),
             "dependent_qualifier_rules" to rules(FeatureCatalog.DEPENDENT_GROUP),
-            "source_shape_rule" to rules(FeatureCatalog.SOURCE_SHAPE_GROUP)
+            "source_shape_rule" to rules(FeatureCatalog.SOURCE_SHAPE_GROUP),
+            "polymorphic_rules" to rules(FeatureCatalog.POLYMORPHIC_GROUP),
+            "boundary_rules" to rules(FeatureCatalog.BOUNDARY_GROUP),
+            "guard_template_rules" to rules(FeatureCatalog.GUARD_GROUP)
         )
     }
 
