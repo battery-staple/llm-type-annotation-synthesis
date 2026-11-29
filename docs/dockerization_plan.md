@@ -694,7 +694,7 @@ The exit criteria are met on branch `dockerization`; `deviations.md` items
 80–94 record the decisions. Image `lltas-runtime:0.1` =
 `sha256:7939b5b2…`. Local runs used Corretto 21.0.13.1 as `JAVA_HOME`; the
 image's JDK 21 is Temurin 21.0.13 (same release, different vendor build;
-item 91).
+item 94).
 
 **Full-run parity.** Each benchmark ran once per backend, independently
 (stage cache off, Docker with `--build-jobs 1`):
@@ -817,18 +817,18 @@ was written:
 - Config precedence: `OPENCODE_DISABLE_PROJECT_CONFIG=true` drops the
   workspace `opencode.json`, `.opencode/`, and `AGENTS.md`. The value `1`
   does not. The image's root-owned config is merged after anything the agent
-  can write, and its deny rule held in a live check (item 96).
+  can write, and its deny rule held in a live check (item 99).
 - OpenCode's private server binds to loopback only, so agent containers on
   the shared internal network cannot reach each other's sessions.
 - A single argument over 128 KiB fails in a Linux container, so prompts go on
-  stdin (item 97).
+  stdin (item 100).
 
 **What runs where.** All four OpenCode callers go through the same
 container path: synthesis, application, repair, and the triage classifier.
 Each session is one container with the mounts in §3.2: `/workspace`,
 `/harness`, `/state`, `/session`, `/opt/checker-framework`, and
 `/gradle-ro`. Agents reach the provider through a per-process tinyproxy on the
-internal network `lltas-agents` (item 94). Helper scripts use container
+internal network `lltas-agents` (item 97). Helper scripts use container
 paths, `--offline` Gradle from the read-only shared home, and the
 benchmark's `runtime_jdk`. On the host they are unchanged.
 
@@ -841,7 +841,7 @@ image's `javac`, application ran `run-compile.sh`, and repair ran
 **What the canary found.** The first canary run reported the project root
 mounted at `/opt/checker-framework`, because a blank
 `checker_framework_home` resolves to the working directory. Startup now
-refuses it (item 100). The rest of the first run's reports were test errors,
+refuses it (item 103). The rest of the first run's reports were test errors,
 fixed before the canary passed.
 
 #### Known gaps (Phase 2)
