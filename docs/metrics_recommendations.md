@@ -344,7 +344,7 @@ empty.
   rate.
 - **Expected learnings.** (h1) type-conflation bugs show the highest `observed_preventable` rate, matching the proposal's heuristic, which names conflation first; (h2, only if `predicted_preventable` is collected) the prediction
   over-predicts, so the agreement table is asymmetric with false prevents dominating. A surprising pattern would be `observed_preventable == 0` for an entire class despite successful synthesis: that
-  implicates `synthesis.freedom_level` rather than the bug, and would justify descoping that class or moving to Level 3 wrapper records (design §7.2). Example: 4-by-2 table of class by observed label, split by
+  implicates `synthesis.freedom_level` rather than the bug, and would justify descoping that class or moving to a higher expressiveness tier (design §7.2). Levels 3 and 4 are now implemented — polymorphic qualifiers with harness-owned `.astub` boundary stubs, and certified guard templates — so the remaining deferred tiers are Level 5 (algorithmic helpers) and Level 6 (nominal refactoring). Example: 4-by-2 table of class by observed label, split by
   `synthesis.checker_category`.
 - **Reporting.** Report per-class preventability with Wilson intervals and a bootstrap clustered by commit; test predicted-versus-observed agreement with McNemar and report Cohen's kappa only when both labels exist (otherwise mark that analysis blocked). Threat: `observed_preventable` is mediated by synthesis and placement quality, so a low rate confounds inherent infeasibility with an underpowered Step 3 that hit its `agent.steps.synthesis` cap.
 
@@ -1803,7 +1803,7 @@ Several metrics are deliberately adjacent, and the boundary matters:
 | Qualifier hierarchy | The set of type qualifiers and `@SubtypeOf` relations synthesized by S3. |
 | `custom_qualifier_hierarchy` | A run in which S3 synthesizes its own qualifiers (as opposed to selecting a built-in checker). |
 | `builtin_checker` | A run in which S3 selects a built-in Checker Framework checker such as Nullness, Index, Regex, FormatString, or Value. Dependent qualifiers stay gated by the effective feature policy. |
-| Effective freedom policy | The `synthesis.freedom_level` ceiling plus per-feature `synthesis.feature_levels` thresholds: capabilities enable when the ceiling reaches their rank, restrictions apply while the ceiling stays at or below their rank, and `disabled` is always off. Levels 0–2 are implemented; Levels 3–6 are future work. See `docs/freedom_levels.md`. |
+| Effective freedom policy | The `synthesis.freedom_level` ceiling plus per-feature `synthesis.feature_levels` thresholds: capabilities enable when the ceiling reaches their rank, restrictions apply while the ceiling stays at or below their rank, and `disabled` is always off. Levels 0–4 are implemented; Levels 5–6 are future work. See `docs/freedom_levels.md`. |
 | `guardrails.mode` | `disabled` (accepted but inert: guards still run), `lenient` (partial enforcement), or `strict` (enforcement of the implemented vector subset; a subset of vectors fully today). |
 | `repair.cast_policy` | `frozen` (default: repair casts/coercions banned by the guard and prompt) or `allowed` (narrow repair-stage casts permitted; all other guards unchanged). `strict` still adds `-Alint=cast:unsafe`. |
 | active defense matrix | The attack and evasion vectors enumerated in `design_plan.md` §4. |

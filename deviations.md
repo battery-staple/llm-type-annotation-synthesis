@@ -385,7 +385,7 @@ the crawler) are not listed unless the code had to interpret the plan.
     `decision_source`, `decision_rationale`, and `fallback_occurred` telemetry
     columns, with a migration for legacy databases.
 
-## Freedom policy (Levels 0–2)
+## Freedom policy (Levels 0–4)
 
 58. **`synthesis.feature_levels` is validated structurally and semantically.**
     The plan exposes a single `synthesis.freedom_level`; the implementation adds
