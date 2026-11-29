@@ -155,6 +155,9 @@ enum class DiscardReason(val wireName: String, val dbTriageStatus: String?) {
     @SerialName("invalid_test_patch") INVALID_TEST_PATCH("invalid_test_patch", "discarded_invalid_test_patch"),
     @SerialName("regression_does_not_pass_on_fixed_commit") REGRESSION_DOES_NOT_PASS_ON_FIXED_COMMIT("regression_does_not_pass_on_fixed_commit", "discarded_regression_not_passing_on_fixed_commit"),
     @SerialName("fixed_commit_unavailable") FIXED_COMMIT_UNAVAILABLE("fixed_commit_unavailable", "discarded_fixed_commit_unavailable"),
+    @SerialName("invalid_test_support_patch") INVALID_TEST_SUPPORT_PATCH("invalid_test_support_patch", "discarded_invalid_test_support_patch"),
+    /** The regression environment is unusable (linkage error or failed control). */
+    @SerialName("unusable_regression_environment") UNUSABLE_REGRESSION_ENVIRONMENT("unusable_regression_environment", "discarded_unusable_regression_environment"),
     @SerialName("not_bugfix") NOT_BUGFIX("not_bugfix", "non_bugfix"),
     @SerialName("diff_too_large") DIFF_TOO_LARGE("diff_too_large", "discarded_diff_too_large"),
     @SerialName("merge_commit") MERGE_COMMIT("merge_commit", "discarded_merge_commit")
@@ -383,6 +386,12 @@ data class PreflightInput(
     val configuredSourceLevel: String,
     /** Test classes P6 may run, in preference order; chosen from the test sources when none exists at C-1. */
     val testClasses: List<Fqcn> = emptyList(),
+    /** T_reg to screen in P8; absent for crawler targets discovered later. */
+    val regressionTest: TestCoordinate? = null,
+    /** The test-only patch applied by P8 at clean C-1. */
+    val testPatchFile: File? = null,
+    /** The build/config patch applied by P8 before the test patch. */
+    val testSupportPatch: String? = null,
 )
 
 /** Reason codes, the closed vocabulary of preflight failures (plan, section 7.3). */
@@ -411,6 +420,8 @@ object PreflightReason {
     const val TEST_REQUIRES_DOCKER = "test_requires_docker"
     const val SUITE_TIMEOUT = "suite_timeout"
     const val SUITE_FAILS_AT_BASELINE = "suite_fails_at_baseline"
+    /** P8: T_reg cannot run because its build/test environment is missing classes or methods. */
+    const val UNUSABLE_REGRESSION_ENVIRONMENT = "unusable_regression_environment"
     const val TIMEOUT = "timeout"
     const val UNKNOWN = "unknown"
 
@@ -420,13 +431,13 @@ object PreflightReason {
         QUALIFIER_JAR_VERSION, MODULE_MODE, WERROR_INTERACTION, FOREIGN_COMPILER_PLUGIN,
         INIT_SCRIPT_FAILURE, QUALIFIER_NOT_ON_CLASSPATH, CHECKER_CRASH, CHECKER_JDK_UNSUPPORTED,
         CHECKER_SILENT, CHECKER_PREREQUISITE_FAILED, CHECKER_MISREPORT, DIAGNOSTICS_UNPARSED, TEST_XML_MISSING,
-        TEST_REQUIRES_DOCKER, SUITE_TIMEOUT, SUITE_FAILS_AT_BASELINE, TIMEOUT, UNKNOWN,
+        TEST_REQUIRES_DOCKER, SUITE_TIMEOUT, SUITE_FAILS_AT_BASELINE, UNUSABLE_REGRESSION_ENVIRONMENT, TIMEOUT, UNKNOWN,
     )
 }
 
 @Serializable
 data class PreflightCheck(
-    /** P1 ... P7. */
+    /** P1 ... P8. */
     val id: String,
     /** "pass", "fail", or "skipped". */
     val status: String,
@@ -524,7 +535,9 @@ data class VerifiedSample(
     val commitHash: CommitHash,
     val parentHash: CommitHash,
     val regressionTest: TestCoordinate,
-    val testPatchFile: File
+    val testPatchFile: File,
+    /** Build/config changes required to run the test patch; null in legacy bundles. */
+    val testSupportPatchFile: File? = null
 )
 
 data class BugContext(

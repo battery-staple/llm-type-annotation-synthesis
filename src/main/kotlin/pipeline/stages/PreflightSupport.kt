@@ -2,6 +2,7 @@ package pipeline.stages
 
 import java.io.DataInputStream
 import java.io.File
+import pipeline.ports.TestOutcome
 import pipeline.util.Git
 import pipeline.validators.SourceRoots
 
@@ -78,6 +79,12 @@ object PreflightSupport {
         "Connection reset",
     )
 
+    /** The P8 screen: raw Gradle output plus structured JUnit failure fields. */
+    fun hasLinkageFailure(output: String, outcomes: List<TestOutcome>): Boolean =
+        TestPatchSupport.isLinkageFailure(output) || outcomes.any {
+            TestPatchSupport.isLinkageFailure(it.failureType) || TestPatchSupport.isLinkageFailure(it.failureMessage)
+        }
+
     fun isTransient(output: String): Boolean = TRANSIENT.any { it in output }
 
     fun requiresDocker(output: String): Boolean = DOCKER.any { it in output }
@@ -94,6 +101,11 @@ object PreflightSupport {
      */
     fun classify(check: String, output: String, timedOut: Boolean): String {
         if (timedOut) return if (check == "P7") PreflightReason.SUITE_TIMEOUT else PreflightReason.TIMEOUT
+        // Only P8 screens the regression environment. Letting a linkage marker
+        // override P1-P7 would mask their real reason codes (jdk_unavailable,
+        // baseline_compile_failed, checker_crash, ...). P8 detects linkage
+        // directly from its test output and JUnit XML, so this is a fallback.
+        if (check == "P8" && TestPatchSupport.isLinkageFailure(output)) return PreflightReason.UNUSABLE_REGRESSION_ENVIRONMENT
         if (JDK_UNAVAILABLE.any { it in output }) return PreflightReason.JDK_UNAVAILABLE
         if (GRADLE_RUNTIME.any { it in output }) return PreflightReason.GRADLE_RUNTIME_UNSUPPORTED
         if ("checker.init.gradle: unsupported annotation processor" in output) return PreflightReason.PROCESSOR_UNSUPPORTED

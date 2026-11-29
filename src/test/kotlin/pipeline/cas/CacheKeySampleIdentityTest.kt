@@ -248,6 +248,53 @@ class CacheKeySampleIdentityTest {
     }
 
     @Test
+    fun `verification key covers support patch bytes`() {
+        val stage = VerificationStage(noopRunner)
+        fun withSupport(text: String): VerificationInput {
+            val file = File.createTempFile("support-key", ".diff").apply { writeText(text) }
+            val input = verificationInput()
+            return input.copy(sample = input.sample.copy(testSupportPatchFile = file))
+        }
+        assertNotEquals(
+            stage.computeCacheKey(context(0), withSupport("+one\n")),
+            stage.computeCacheKey(context(0), withSupport("+two\n"))
+        )
+    }
+
+    @Test
+    fun `manifest triage key covers derived support patch bytes`() {
+        val stage = ManifestTriageStage(noopRunner)
+        fun repoWithBuildVersion(version: String): Pair<File, Pair<String, String>> {
+            val dir = Files.createTempDirectory("support-triage-key").toFile()
+            pipeline.validators.GitRepos.init(
+                dir,
+                mapOf("build.gradle" to "version = 1\n", "src/test/java/DemoTest.java" to "class DemoTest {}\n"),
+            )
+            val parent = pipeline.util.Git.revParse(dir, "HEAD")
+            File(dir, "build.gradle").writeText("version = $version\n")
+            pipeline.validators.GitRepos.runGit(dir, "add", "-A")
+            pipeline.validators.GitRepos.runGit(dir, "commit", "--no-gpg-sign", "-q", "-m", "fix")
+            return dir to (parent to pipeline.util.Git.revParse(dir, "HEAD"))
+        }
+        fun keyFor(dir: File, hashes: Pair<String, String>) = stage.computeCacheKey(
+            context(0),
+            ManifestTriageInput(
+                benchmarkId = benchmarkId,
+                worktree = IngestionWorktree(CommitHash(hashes.second), CommitHash(hashes.first), dir),
+                regressionTest = TestCoordinate(Fqcn("demo.RegressionTest"), "testBug"),
+            )
+        )
+        val first = repoWithBuildVersion("2")
+        val second = repoWithBuildVersion("3")
+        try {
+            assertNotEquals(keyFor(first.first, first.second), keyFor(second.first, second.second))
+        } finally {
+            first.first.deleteRecursively()
+            second.first.deleteRecursively()
+        }
+    }
+
+    @Test
     fun `deterministic keys cover every build setting the runner reads`() {
         val ingestion = IngestionStage(noopRunner)
         val triage = ManifestTriageStage(noopRunner)

@@ -123,13 +123,14 @@ python3 analysis/inspect_cache.py
   --stop-after triage        # ingestion + triage only
 ```
 
-The run is finalized with the database lifecycle status `stopped_after_<stage>` (the CLI prints `lifecycle_status: stopped` plus the `stopped_after` line) and records no evaluation verdict. Completed stages are still published to the CAS, so re-running the same command without the flag reuses their bundles instead of repeating the work. Accepted values are `ingestion|preflight|triage|synthesis|application|repair|verification` (`preflight` only with `--preflight`); `verification` is the same as omitting the flag, and an unknown value is rejected with that list. A discard or halt in the named stage still ends the run as `discarded`/`failed`, regardless of the stop point.
+The run is finalized with the database lifecycle status `stopped_after_<stage>` (the CLI prints `lifecycle_status: stopped` plus the `stopped_after` line) and records no evaluation verdict. Completed stages are still published to the CAS, so re-running the same command without the flag reuses their bundles instead of repeating the work. Accepted values are `ingestion|preflight|triage|synthesis|application|repair|verification` (`preflight` requires preflight to be enabled, which is the default; `--preflight` forces it on); `verification` is the same as omitting the flag, and an unknown value is rejected with that list. A discard or halt in the named stage still ends the run as `discarded`/`failed`, regardless of the stop point.
 
-### Preflight (optional stage)
+### Preflight (enabled by default)
 
-By default a run has the six stages above. `--preflight` adds a seventh,
-between ingestion and triage, that checks the build integration before any LLM
-call (checks P1-P7 in `docs/dockerization_plan.md`, section 7.3):
+A run has seven stages by default: preflight runs between ingestion and triage
+and checks the build integration before any LLM call (checks P1-P8 in
+`docs/dockerization_plan.md`, section 7.3). `--preflight` forces it on for one
+run; set `preflight.enabled: false` to skip it:
 
 ```bash
 ./build/install/pipeline/bin/pipeline run \
@@ -141,17 +142,20 @@ call (checks P1-P7 in `docs/dockerization_plan.md`, section 7.3):
 Preflight checks the environment and source level, a baseline compile, a
 compile with the harness init script and a fixed probe lattice, a
 probe-annotated compile, two checker runs (one must report exactly one planted
-error), one test class, and the full test suite under the build timeout. A
+error), one test class, the full test suite under the build timeout, and P8,
+which applies `test_support.diff` + `test_patch.diff` at C-1 and runs T_reg. A
+linkage/initialization error there is `unsupported` with reason
+`unusable_regression_environment`. A
 repository outside the supported envelope ends with lifecycle status
 `unsupported` and a reason code, recorded in `preflight_results`, and is
 excluded from evaluation metrics; the run then makes no LLM call. Results are
 cached on the build configuration, so commits that change only Java sources
 share one result.
 
-- `preflight.enabled: true` in `project_config.yaml` turns the stage on for
-  every run, as `--preflight` does for one run.
+- `preflight.enabled: false` in `project_config.yaml` turns the stage off for
+  every run; `--preflight` forces it on for one run.
 - `preflight.suite_check: false` skips P7, the full-suite check.
-- `--stop-after preflight` stops after the stage and requires `--preflight`.
+- `--stop-after preflight` stops after the stage and requires preflight to be enabled (the default; `--preflight` forces it on).
 - With preflight, every later stage's step number moves up by one (triage is
   step 3 instead of 2). Without it, step numbers are unchanged.
 

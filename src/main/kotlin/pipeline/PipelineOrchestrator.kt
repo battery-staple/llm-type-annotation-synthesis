@@ -455,13 +455,26 @@ class PipelineOrchestrator(
         resolvedMirror: File? = null
     ): PipelineRunOutcome? {
         val stage = preflight?.takeIf { preflightEnabled } ?: return null
+        // P8 needs the same two patches triage will use. Derive them from the
+        // commit before any LLM stage runs; both are content-hashed by the
+        // preflight cache key.
+        val fullDiff = runCatching {
+            Git.diffBetween(resolveMetadataRepo(entry), entry.parentHash.hash, entry.commitHash.hash)
+        }.getOrDefault("")
+        val split = TestPatchSupport.split(fullDiff, baseCtx.testRoots)
+        val testPatchFile = entry.testPatchFile ?: split.testPatch.takeIf { it.isNotBlank() }?.let {
+            worktreeBase.resolve("preflight_test.patch").also { file -> file.writeText(it) }
+        }
         val input = PreflightInput(
             benchmarkId = entry.benchmarkId,
             ingestion = worktree,
             mirror = resolveMirror(entry, resolvedMirror),
             worktreeDir = worktreeBase.resolve("preflight"),
             configuredSourceLevel = entry.sourceCompatibility,
-            testClasses = listOfNotNull(entry.preflightTestClass) + testClassCandidates
+            testClasses = listOfNotNull(entry.preflightTestClass) + testClassCandidates,
+            regressionTest = entry.regressionTest.takeUnless { it.testClass.value == "crawler.Pending" },
+            testPatchFile = testPatchFile,
+            testSupportPatch = split.supportPatch
         )
         val key = stage.computeCacheKey(baseCtx.copy(stepNumber = step(StageName.PREFLIGHT), stageName = StageName.PREFLIGHT), input)
         val cacheHit = config.cache.enabled && cas.lookup(StageName.PREFLIGHT, key) != null
@@ -743,7 +756,12 @@ class PipelineOrchestrator(
      */
     @Suppress("UNCHECKED_CAST")
     private fun <T> relocateArtifacts(data: T, dir: File): T = when (data) {
-        is VerifiedSample -> data.copy(testPatchFile = dir.resolve(pipeline.cas.ArtifactNames.TEST_PATCH)) as T
+        is VerifiedSample -> data.copy(
+            testPatchFile = dir.resolve(pipeline.cas.ArtifactNames.TEST_PATCH),
+            testSupportPatchFile = data.testSupportPatchFile?.let {
+                dir.resolve(pipeline.cas.ArtifactNames.TEST_SUPPORT_PATCH)
+            },
+        ) as T
         is SynthesizedLattice -> data.copy(
             customQualsJar = dir.resolve(pipeline.cas.ArtifactNames.CUSTOM_QUALS_JAR),
             placementGuideFile = dir.resolve(pipeline.cas.ArtifactNames.PLACEMENT_GUIDE),

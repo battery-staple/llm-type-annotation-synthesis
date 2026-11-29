@@ -49,13 +49,23 @@ class ManifestTriageStage(private val buildRunner: BuildRunner) : PipelineStage<
 
     override fun computeCacheKey(ctx: RunContext, input: ManifestTriageInput): CasKey {
         val patchHash = if (input.testPatchFile != null) contentHashOrMissing(input.testPatchFile) else "generated"
+        // The support patch is derived from the commit, so its bytes (never a
+        // path) are part of the key: a rebuild that changes build configuration
+        // must not reuse an older triage bundle.
+        val supportPatch = runCatching {
+            TestPatchSupport.split(
+                Git.diffBetween(input.worktree.repoDir, input.worktree.parentHash.hash, input.worktree.commitHash.hash),
+                ctx.testRoots,
+            ).supportPatch
+        }.getOrDefault("")
         val stageInput = mapOf(
             "benchmark_id" to input.benchmarkId.canonical,
             "commit" to input.worktree.commitHash.hash,
             "parent" to input.worktree.parentHash.hash,
             "test_class" to input.regressionTest.testClass.value,
             "test_method" to input.regressionTest.testMethod,
-            "test_patch" to patchHash
+            "test_patch" to patchHash,
+            "test_support" to Hashing.sha256Bytes(supportPatch.toByteArray(Charsets.UTF_8))
         )
         val configSlice = buildConfigSlice(ctx.build) + buildTimeoutConfig(ctx) + buildStageRetryConfig(ctx) + mapOf(
             "verification_scope" to ctx.config.verification.scope.name.lowercase(),
@@ -127,6 +137,68 @@ class ManifestTriageStage(private val buildRunner: BuildRunner) : PipelineStage<
             return PatchAudit(true, "accepted (${paths.size} test path(s))")
         }
 
+        /**
+         * Narrow allowlist for the support patch: only build-system/config
+         * paths may appear. Absolute paths, traversal, and every source path
+         * (production or test) are rejected. This audit is deliberately
+         * independent of [auditTestPatch] so neither patch can smuggle the
+         * other's content past a shared, weaker rule.
+         */
+        fun auditTestSupportPatch(patchText: String): PatchAudit {
+            val paths = extractPatchedPaths(patchText)
+            if (paths.isEmpty()) return PatchAudit(false, "support patch touches no files")
+            paths.forEach { path ->
+                if (path.startsWith("/") || Regex("^[A-Za-z]:[\\\\/]").containsMatchIn(path)) {
+                    return PatchAudit(false, "absolute path rejected: $path")
+                }
+                if (path.split('/').any { it == ".." }) {
+                    return PatchAudit(false, "path traversal rejected: $path")
+                }
+                if (!TestPatchSupport.isBuildConfigPath(path)) {
+                    return PatchAudit(false, "non-build/config path rejected (source files are not allowed in the support patch): $path")
+                }
+            }
+            return PatchAudit(true, "accepted (${paths.size} build/config path(s))")
+        }
+
+        /** A quoted token is a single Git path even when it contains spaces. */
+        private val diffPathToken = Regex("""("(?:\\.|[^"\\])*"|\S+)""")
+
+        /** Decodes Git's C-style quoted path (octal escapes included). */
+        private fun unquoteGitPath(token: String): String {
+            if (token.length < 2 || !token.startsWith("\"") || !token.endsWith("\"")) return token
+            val body = token.substring(1, token.length - 1)
+            val out = StringBuilder()
+            var i = 0
+            while (i < body.length) {
+                val c = body[i++]
+                if (c != '\\') {
+                    out.append(c)
+                    continue
+                }
+                if (i >= body.length) break
+                when (val escaped = body[i++]) {
+                    'n' -> out.append('\n')
+                    't' -> out.append('\t')
+                    'r' -> out.append('\r')
+                    '\\' -> out.append('\\')
+                    '"' -> out.append('"')
+                    in '0'..'7' -> {
+                        val octal = StringBuilder().append(escaped)
+                        while (i < body.length && octal.length < 3 && body[i] in '0'..'7') {
+                            octal.append(body[i++])
+                        }
+                        out.append(octal.toString().toInt(8).toChar())
+                    }
+                    else -> out.append(escaped)
+                }
+            }
+            return out.toString()
+        }
+
+        private fun pathTokens(text: String): List<String> =
+            diffPathToken.findAll(text).map { unquoteGitPath(it.groupValues[1]) }.toList()
+
         /** Extracts candidate touched paths from unified-diff headers. */
         fun extractPatchedPaths(patchText: String): List<String> {
             val paths = mutableListOf<String>()
@@ -134,7 +206,7 @@ class ManifestTriageStage(private val buildRunner: BuildRunner) : PipelineStage<
                 val line = raw.trimEnd()
                 when {
                     line.startsWith("diff --git ") -> {
-                        val parts = line.removePrefix("diff --git ").split(' ').filter { it.isNotEmpty() }
+                        val parts = pathTokens(line.removePrefix("diff --git "))
                         if (parts.size >= 2) {
                             val a = parts[parts.size - 2].removePrefix("a/")
                             val b = parts[parts.size - 1].removePrefix("b/")
@@ -143,15 +215,15 @@ class ManifestTriageStage(private val buildRunner: BuildRunner) : PipelineStage<
                         }
                     }
                     line.startsWith("--- ") -> {
-                        val p = line.removePrefix("--- ").split(Regex("\\s")).firstOrNull().orEmpty()
+                        val p = pathTokens(line.removePrefix("--- ")).firstOrNull().orEmpty()
                         if (p.isNotEmpty() && p != "/dev/null") paths += p.removePrefix("a/")
                     }
                     line.startsWith("+++ ") -> {
-                        val p = line.removePrefix("+++ ").split(Regex("\\s")).firstOrNull().orEmpty()
+                        val p = pathTokens(line.removePrefix("+++ ")).firstOrNull().orEmpty()
                         if (p.isNotEmpty() && p != "/dev/null") paths += p.removePrefix("b/")
                     }
-                    line.startsWith("rename from ") -> paths += line.removePrefix("rename from ").trim()
-                    line.startsWith("rename to ") -> paths += line.removePrefix("rename to ").trim()
+                    line.startsWith("rename from ") -> paths += unquoteGitPath(line.removePrefix("rename from ").trim())
+                    line.startsWith("rename to ") -> paths += unquoteGitPath(line.removePrefix("rename to ").trim())
                 }
             }
             return paths.filter { it.isNotEmpty() && it != "/dev/null" }.distinct()

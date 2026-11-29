@@ -35,6 +35,7 @@ open class DatabaseManager(private val connection: Connection) : AutoCloseable {
             statement.execute("PRAGMA busy_timeout=5000")
             statement.execute("PRAGMA foreign_keys=ON")
         }
+        migrateTestExecutionColumns()
         migrateTestRunColumns()
         migrateCheckerRunColumns()
         migrateEvaluationRunColumns()
@@ -44,6 +45,16 @@ open class DatabaseManager(private val connection: Connection) : AutoCloseable {
             // JDBC's execute() only runs the first statement in a multi-statement string.
             Schema.DDL.split(';').forEach { ddl ->
                 if (ddl.isNotBlank()) statement.execute(ddl)
+            }
+        }
+    }
+
+    /** JUnit failure types were added after the first databases were created. */
+    private fun migrateTestExecutionColumns() {
+        val columns = tableColumns("test_executions")
+        if (columns.isNotEmpty() && "failure_type" !in columns) {
+            connection.createStatement().use { statement ->
+                statement.execute("ALTER TABLE test_executions ADD COLUMN failure_type TEXT")
             }
         }
     }
@@ -61,6 +72,11 @@ open class DatabaseManager(private val connection: Connection) : AutoCloseable {
                 statement.execute("ALTER TABLE test_runs ADD COLUMN reported_failed_count INTEGER NOT NULL DEFAULT 0")
                 // Existing failed_count values already reflect the recorded outcomes.
                 statement.execute("UPDATE test_runs SET reported_failed_count = failed_count")
+            }
+            if ("linkage_failure" !in columns) {
+                // Legacy rows had no way to record this; default to false and
+                // keep their verdicts unchanged.
+                statement.execute("ALTER TABLE test_runs ADD COLUMN linkage_failure BOOLEAN NOT NULL DEFAULT 0")
             }
         }
     }

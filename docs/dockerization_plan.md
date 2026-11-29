@@ -999,9 +999,10 @@ it as unsupported with a reason, and it is excluded from evaluation metrics.
 Preflight automates the probe files used to diagnose bugs 1–4. It runs after
 ingestion and before triage, so an unsupported repository costs a few build
 minutes and no LLM tokens. It runs on either execution backend. As
-implemented, the stage is opt-in: `pipeline run --preflight` (or
-`preflight.enabled: true`) adds it, and a run without it keeps the original
-six stages and step numbers. `pipeline preflight` always runs it.
+implemented, the stage is enabled by default (`preflight.enabled: true` in
+`project_config.yaml`); `--preflight` forces it on for a single run, while
+`preflight.enabled: false` skips it and keeps the original six stages and step
+numbers. `pipeline preflight` always runs it.
 
 Checks, in order. The first failure ends preflight:
 
@@ -1014,6 +1015,7 @@ Checks, in order. The first failure ends preflight:
 | P5 Checker run | Run `checkerPass` twice: on the probe-annotated tree (must finish without a crash, with the checker invoked), then with one deliberately ill-typed assignment (must report exactly one error at the expected location) | `checker_crash`, `checker_jdk_unsupported`, `checker_silent`, `checker_prerequisite_failed`, `checker_misreport`, `diagnostics_unparsed` |
 | P6 Test harness | Run one test class with the probe jar on the classpath; JUnit XML must appear | `test_xml_missing`, `test_requires_docker` |
 | P7 Full suite | Run the full test task at clean C-1 with the init script, under the pipeline's build timeout. Application and verification both run the full suite, so a repository whose suite cannot finish or already fails cannot reach a verdict. Added in Phase 0.5; `preflight.suite_check: false` skips it | `suite_timeout`, `suite_fails_at_baseline`, `test_xml_missing`, `test_requires_docker` |
+| P8 Regression environment | Screen T_reg at clean C-1 after applying `test_support.diff` + `test_patch.diff` (the exact patches triage will use). A linkage/initialization error means the environment cannot load the test, so the repository is outside the supported envelope; skipped when there is no test patch | `unusable_regression_environment`, `test_xml_missing` |
 
 Any check can also end in `timeout`. A failure that matches no known pattern is
 `unknown`, and the raw log tail is kept. Codes added in Phase 0.5:

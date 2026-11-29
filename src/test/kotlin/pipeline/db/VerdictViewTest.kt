@@ -52,7 +52,14 @@ class VerdictViewTest {
         suiteTaskSuccess: Boolean? = null,
         suiteReportedFailureCount: Int? = null,
         suiteCompileFailed: Boolean = false,
-        suiteTimedOut: Boolean = false
+        suiteTimedOut: Boolean = false,
+        regLinkageFailure: Boolean = false,
+        suiteLinkageFailure: Boolean = false,
+        regFailureMessage: String? = null,
+        suiteFailureMessage: String? = null,
+        regFailureType: String? = null,
+        suiteFailureType: String? = null,
+        regAttemptNumber: Int = 1
     ) {
         db.recordRunStart(runRecord(runId, scope))
         val stepId = "step-${runId.value}"
@@ -101,7 +108,7 @@ class VerdictViewTest {
                             stepId = stepId,
                             stage = "verification",
                             suiteKind = "regression_test",
-                            attemptNumber = 1,
+                            attemptNumber = regAttemptNumber,
                             scope = scope,
                             // Nonzero exit from assertion failures must not imply missing evidence.
                             exitCode = if (regStatus == TestStatus.PASSED) 0 else 1,
@@ -112,7 +119,8 @@ class VerdictViewTest {
                             skippedCount = 0,
                             success = regTaskSuccess ?: (regStatus == TestStatus.PASSED),
                             xmlPath = "test.xml",
-                            timedOut = regTimedOut
+                            timedOut = regTimedOut,
+                            linkageFailure = regLinkageFailure
                         )
                     ),
                     testExecutions = listOf(
@@ -129,7 +137,8 @@ class VerdictViewTest {
                             isRegressionTest = true,
                             status = regStatus,
                             durationMs = 5,
-                            failureMessage = null
+                            failureMessage = regFailureMessage,
+                            failureType = regFailureType
                         )
                     )
                 )
@@ -158,7 +167,8 @@ class VerdictViewTest {
                             xmlPath = "suite.xml",
                             timedOut = suiteTimedOut,
                             reportedFailedCount = suiteReportedFailureCount
-                                ?: suiteStatuses.count { it == TestStatus.FAILED || it == TestStatus.ERROR }
+                                ?: suiteStatuses.count { it == TestStatus.FAILED || it == TestStatus.ERROR },
+                            linkageFailure = suiteLinkageFailure
                         )
                     ),
                     testExecutions = suiteStatuses.mapIndexed { i, status ->
@@ -175,7 +185,8 @@ class VerdictViewTest {
                             isRegressionTest = false,
                             status = status,
                             durationMs = 5,
-                            failureMessage = null
+                            failureMessage = suiteFailureMessage,
+                            failureType = suiteFailureType
                         )
                     }
                 )
@@ -410,9 +421,136 @@ class VerdictViewTest {
                 }
                 assertTrue("timed_out" in columns)
                 assertTrue("reported_failed_count" in columns)
+                assertTrue("linkage_failure" in columns)
+                // The verdict view is rebuilt on open, so the new evidence rule
+                // reaches databases created by the previous schema version.
+                db.connectionForReads().createStatement().use { statement ->
+                    statement.executeQuery(
+                        "SELECT sql FROM sqlite_master WHERE type='view' AND name='v_evaluation_verdicts'"
+                    ).use { rs ->
+                        assertTrue(rs.next())
+                        assertTrue(rs.getString(1).contains("linkage_failure"))
+                    }
+                }
             }
         } finally {
             dir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun `linkage failures in a valid report map to verification_missing`() = withDb { db ->
+        val flagged = RunId("linkage-flagged")
+        seedRun(
+            db, flagged, VerificationScope.FULL_SUITE, checkerErrors = 0,
+            regStatus = TestStatus.FAILED, suiteStatuses = listOf(TestStatus.PASSED),
+            regLinkageFailure = true,
+        )
+        assertEquals(EvalVerdict.VERIFICATION_MISSING, db.readVerdict(flagged))
+        assertEquals(null, readNullableBoolean(db, flagged, "reg_test_passed"))
+
+        // Legacy rows have no flag; their persisted failure messages still
+        // identify the unusable environment.
+        val legacy = RunId("linkage-message")
+        seedRun(
+            db, legacy, VerificationScope.FULL_SUITE, checkerErrors = 0,
+            regStatus = TestStatus.FAILED, suiteStatuses = listOf(TestStatus.PASSED),
+            regFailureMessage = "java.lang.NoClassDefFoundError: jakarta/ws/rs/ClientErrorException",
+        )
+        assertEquals(EvalVerdict.VERIFICATION_MISSING, db.readVerdict(legacy))
+        assertEquals(null, readNullableBoolean(db, legacy, "reg_test_passed"))
+        // The suite itself is clean here, so its evidence remains usable.
+        assertEquals(true, readNullableBoolean(db, legacy, "unit_tests_passed"))
+    }
+
+    @Test
+    fun `legacy linkage in a suite execution makes unit tests unknown`() = withDb { db ->
+        val runId = RunId("legacy-suite-linkage")
+        seedRun(
+            db, runId, VerificationScope.FULL_SUITE, checkerErrors = 0,
+            regStatus = TestStatus.PASSED, suiteStatuses = listOf(TestStatus.PASSED),
+            suiteFailureMessage = "java.lang.NoClassDefFoundError: jakarta/ws/rs/ClientErrorException",
+        )
+        assertEquals(EvalVerdict.VERIFICATION_MISSING, db.readVerdict(runId))
+        assertEquals(null, readNullableBoolean(db, runId, "unit_tests_passed"))
+    }
+
+    @Test
+    fun `linkage detected only in a failure type is still missing evidence`() = withDb { db ->
+        val runId = RunId("linkage-type-only")
+        seedRun(
+            db, runId, VerificationScope.FULL_SUITE, checkerErrors = 0,
+            regStatus = TestStatus.FAILED, suiteStatuses = listOf(TestStatus.PASSED),
+            regFailureType = "java.lang.NoClassDefFoundError",
+            regFailureMessage = "could not initialize test class",
+        )
+        assertEquals(EvalVerdict.VERIFICATION_MISSING, db.readVerdict(runId))
+        assertEquals(null, readNullableBoolean(db, runId, "reg_test_passed"))
+    }
+
+    @Test
+    fun `an older attempt with linkage does not poison the latest clean attempt`() = withDb { db ->
+        val runId = RunId("stale-linkage")
+        seedRun(
+            db, runId, VerificationScope.FULL_SUITE, checkerErrors = 0,
+            regStatus = TestStatus.PASSED, suiteStatuses = listOf(TestStatus.PASSED),
+            regTaskSuccess = true, suiteTaskSuccess = true, regAttemptNumber = 2,
+        )
+        val stepId = "step-${runId.value}"
+        db.recordStageTelemetry(
+            TelemetryProjection(
+                testRuns = listOf(
+                    TestRunRecord(
+                        testRunId = "stale-reg-${runId.value}",
+                        runId = runId,
+                        stepId = stepId,
+                        stage = "verification",
+                        suiteKind = "regression_test",
+                        attemptNumber = 1,
+                        scope = VerificationScope.FULL_SUITE,
+                        exitCode = 1,
+                        compileFailed = false,
+                        testsFound = 1,
+                        passedCount = 0,
+                        failedCount = 1,
+                        skippedCount = 0,
+                        success = false,
+                        xmlPath = "stale.xml",
+                        linkageFailure = true,
+                    )
+                ),
+                testExecutions = listOf(
+                    TestExecutionRecord(
+                        executionId = "stale-exec-${runId.value}",
+                        runId = runId,
+                        stepId = stepId,
+                        testRunId = "stale-reg-${runId.value}",
+                        stage = "verification",
+                        turnIndex = null,
+                        testSuite = "com.example",
+                        testClass = "com.example.FooTest",
+                        testMethod = "testBar",
+                        isRegressionTest = true,
+                        status = TestStatus.ERROR,
+                        durationMs = 5,
+                        failureMessage = "java.lang.NoClassDefFoundError: missing",
+                    )
+                )
+            )
+        )
+        assertEquals(EvalVerdict.FULL_SUCCESS, db.readVerdict(runId))
+        assertEquals(true, readNullableBoolean(db, runId, "reg_test_passed"))
+    }
+
+    @Test
+    fun `assertion failures remain substantive verdicts`() = withDb { db ->
+        val runId = RunId("assertion-failure")
+        seedRun(
+            db, runId, VerificationScope.FULL_SUITE, checkerErrors = 0,
+            regStatus = TestStatus.FAILED, suiteStatuses = listOf(TestStatus.PASSED),
+            regFailureMessage = "expected:<true> but was:<false>",
+        )
+        assertEquals(EvalVerdict.TYPE_SUCCESS_RUNTIME_FAIL, db.readVerdict(runId))
+        assertEquals(false, readNullableBoolean(db, runId, "reg_test_passed"))
     }
 }

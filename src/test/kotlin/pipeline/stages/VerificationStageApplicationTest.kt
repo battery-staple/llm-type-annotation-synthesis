@@ -1,0 +1,274 @@
+package pipeline.stages
+
+import java.io.File
+import java.nio.file.Files
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import pipeline.cas.ArtifactNames
+import pipeline.config.BuildSection
+import pipeline.config.ProjectConfig
+import pipeline.db.EvaluationRunRecord
+import pipeline.db.StepTrajectoryRecord
+import pipeline.db.TelemetryProjection
+import pipeline.ports.BuildResult
+import pipeline.ports.BuildRunner
+import pipeline.ports.CheckerResult
+import pipeline.ports.DatabasePort
+import pipeline.ports.TestOutcome
+import pipeline.ports.TestRunResult
+import pipeline.ports.TestStatus
+import pipeline.util.Git
+import pipeline.util.PipelineJson
+
+/** Focused coverage for the test-side patch application and linkage evidence gate. */
+class VerificationStageApplicationTest {
+
+    private class RecordingDatabase : DatabasePort {
+        override suspend fun recordRunStart(run: EvaluationRunRecord) = Unit
+        override suspend fun recordStep(step: StepTrajectoryRecord) = Unit
+        override suspend fun recordStageTelemetry(projection: TelemetryProjection) = Unit
+        override suspend fun recordVerdict(runId: RunId, verdict: EvalVerdict) = Unit
+        override suspend fun finishRun(runId: RunId, status: String) = Unit
+        override suspend fun readVerdict(runId: RunId): EvalVerdict? = null
+        override suspend fun recordRetry(event: pipeline.db.RetryEvent) = Unit
+        override suspend fun recordSubprocess(metric: pipeline.db.SubprocessMetricRecord) = Unit
+        override suspend fun recordDiscardedAttempt(record: pipeline.db.DiscardedAttemptRecord) = Unit
+        override suspend fun readDiscardedAttempts(
+            runId: RunId,
+            stage: String?,
+            stageAttemptNumber: Int?,
+            internalAttemptNumber: Int?
+        ): List<pipeline.db.DiscardedAttemptRecord> = emptyList()
+        override suspend fun updateCommit(update: pipeline.db.CommitTriageUpdate) = Unit
+    }
+
+    private val supportPatch = """
+        diff --git a/build.gradle b/build.gradle
+        new file mode 100644
+        --- /dev/null
+        +++ b/build.gradle
+        @@ -0,0 +1 @@
+        +testImplementation 'jakarta.ws.rs:jakarta.ws.rs-api:3.0.0'
+    """.trimIndent() + "\n"
+
+    private val testPatch = """
+        diff --git a/src/test/java/com/example/AppTest.java b/src/test/java/com/example/AppTest.java
+        new file mode 100644
+        --- /dev/null
+        +++ b/src/test/java/com/example/AppTest.java
+        @@ -0,0 +1 @@
+        +class AppTest {}
+    """.trimIndent() + "\n"
+
+    private fun newPatch(dir: File, name: String, text: String = ""): File =
+        File(dir, name).apply { writeText(text) }
+
+    private fun newRepo(tmp: File): File {
+        val repo = File(tmp, "repo").apply { mkdirs() }
+        fun git(vararg args: String) {
+            val result = Git.run(repo, *args)
+            require(result.exitCode == 0) { "git ${args.joinToString(" ")} failed: ${result.output}" }
+        }
+        git("init", "-q")
+        git("config", "user.email", "test@example.com")
+        git("config", "user.name", "Test User")
+        File(repo, "README.md").writeText("base\n")
+        git("add", ".")
+        git("commit", "-q", "--no-gpg-sign", "-m", "base")
+        return repo
+    }
+
+    private fun newContext(tmp: File, repo: File): RunContext = RunContext(
+        config = ProjectConfig(),
+        build = BuildSection(),
+        sourceCompatibility = "17",
+        targetCompatibility = "17",
+        runId = RunId("verification-application"),
+        sampleIndex = 0,
+        sampleTemperature = 0.0,
+        repoDir = repo,
+        casDir = File(tmp, "cas").apply { mkdirs() },
+        worktreeDir = repo,
+        agentWorkspaceDir = File(tmp, "agent").apply { mkdirs() },
+        database = RecordingDatabase()
+    )
+
+    private fun cleanRunner(tmp: File, log: File, onTests: (File) -> Unit, linkage: Boolean): BuildRunner =
+        object : BuildRunner {
+            override suspend fun compile(
+                worktreeDir: File,
+                checker: CheckerConfig?,
+                extraClasspath: List<File>
+            ): BuildResult = BuildResult(true, 0, "ok")
+
+            override suspend fun runTests(
+                worktreeDir: File,
+                testFilter: TestCoordinate?,
+                checker: CheckerConfig?,
+                extraClasspath: List<File>
+            ): TestRunResult {
+                onTests(worktreeDir)
+                val xml = newPatch(tmp, "TEST-AppTest.xml", "<testsuite/>")
+                return TestRunResult(
+                    success = false,
+                    exitCode = 1,
+                    outcomes = listOf(
+                        TestOutcome(
+                            Fqcn("com.example.AppTest"),
+                            "testFix",
+                            TestStatus.ERROR,
+                            1L,
+                            if (linkage) "could not initialize" else "expected:<true> but was:<false>",
+                            if (linkage) "java.lang.NoClassDefFoundError" else null
+                        )
+                    ),
+                    xmlPaths = listOf(xml),
+                    compileFailed = false,
+                    testsFound = 1,
+                    output = ""
+                )
+            }
+
+            override suspend fun runChecker(
+                worktreeDir: File,
+                checkerHome: File,
+                customQualsJar: File,
+                processor: String,
+                quals: List<Fqcn>,
+                checkerCategory: CheckerCategory,
+                guardrailsMode: GuardrailsMode
+            ): CheckerResult = CheckerResult(
+                success = true,
+                exitCode = 0,
+                checkerInvoked = true,
+                errorCount = 0,
+                warningCount = 0,
+                diagnostics = emptyList(),
+                diagnosticsLog = log
+            )
+        }
+
+    private fun newInput(
+        tmp: File,
+        repo: File,
+        support: File,
+        test: File
+    ): VerificationInput = VerificationInput(
+        sample = VerifiedSample(
+            benchmarkId = BenchmarkId.of("demo", CommitHash("a".repeat(40))),
+            commitHash = CommitHash("a".repeat(40)),
+            parentHash = CommitHash("b".repeat(40)),
+            regressionTest = TestCoordinate(Fqcn("com.example.AppTest"), "testFix"),
+            testPatchFile = test,
+            testSupportPatchFile = support
+        ),
+        repair = RepairResult(
+            repairPatch = newPatch(tmp, "repair.patch"),
+            finalCheckerErrorsLog = newPatch(tmp, "checker-errors.log"),
+            antiCheatAuditFile = newPatch(tmp, "anticheat.json"),
+            guardrailEventsFile = newPatch(tmp, "guardrails.json"),
+            remainingTypeErrors = 0
+        ),
+        lattice = SynthesizedLattice(
+            customQualsJar = newPatch(tmp, "quals.jar"),
+            placementGuideFile = newPatch(tmp, "guide.json"),
+            customQualsSrcDir = newPatch(tmp, "quals-src"),
+            qualifierClassNames = emptyList(),
+            qualifiersCount = 0,
+            processor = "org.checkerframework.checker.nullness.NullnessChecker",
+            checkerCategory = CheckerCategory.BUILTIN_CHECKER
+        ),
+        annotationsPatch = newPatch(tmp, "annotations.patch"),
+        worktreeDir = repo,
+        verificationScope = VerificationScope.REGRESSION_ONLY
+    )
+
+    @Test
+    fun `verification applies support before test and linkage is missing evidence`() = runBlocking {
+        val tmp = Files.createTempDirectory("verification-application-").toFile()
+        try {
+            val repo = newRepo(tmp)
+            val ctx = newContext(tmp, repo)
+            val log = newPatch(tmp, "checker.log", "no checker diagnostics\n")
+            val runner = cleanRunner(tmp, log, onTests = { dir ->
+                // Both patches must already be applied at test time.
+                assertTrue(File(dir, "build.gradle").readText().contains("jakarta.ws.rs-api"))
+                assertTrue(File(dir, "src/test/java/com/example/AppTest.java").isFile)
+            }, linkage = true)
+            val stage = VerificationStage(runner)
+            val result = stage.execute(
+                ctx,
+                newInput(
+                    tmp,
+                    repo,
+                    newPatch(tmp, ArtifactNames.TEST_SUPPORT_PATCH, supportPatch),
+                    newPatch(tmp, ArtifactNames.TEST_PATCH, testPatch)
+                )
+            )
+            assertTrue(result is StageResult.Success, "verification should complete: $result")
+            assertEquals(EvalVerdict.VERIFICATION_MISSING, result.data.verdict)
+            assertNull(result.data.regressionTestPassed)
+            val summary = PipelineJson.json.parseToJsonElement(
+                result.data.verificationSummaryFile.readText()
+            ) as JsonObject
+            assertEquals(true, summary["regression_linkage_error"]?.toString()?.toBoolean())
+            assertEquals(JsonNull, summary["regression_test_passed"])
+        } finally {
+            tmp.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `test patch is applied after the support patch it depends on`() = runBlocking {
+        val tmp = Files.createTempDirectory("verification-order-").toFile()
+        try {
+            val repo = newRepo(tmp)
+            val ctx = newContext(tmp, repo)
+            val log = newPatch(tmp, "checker.log", "no checker diagnostics\n")
+            var ran = false
+            val runner = cleanRunner(tmp, log, onTests = { dir ->
+                ran = true
+                val text = File(dir, "build.gradle").readText()
+                assertTrue(text.contains("plugins { }"))
+                assertTrue(text.contains("dependencies { }"), "test hunk must be applied after the support hunk")
+            }, linkage = false)
+            // The test hunk's context is the line created by the support patch,
+            // so applying it first would make `git apply --check` fail.
+            val support = """
+                diff --git a/build.gradle b/build.gradle
+                new file mode 100644
+                --- /dev/null
+                +++ b/build.gradle
+                @@ -0,0 +1 @@
+                +plugins { }
+            """.trimIndent() + "\n"
+            val test = """
+                diff --git a/build.gradle b/build.gradle
+                --- a/build.gradle
+                +++ b/build.gradle
+                @@ -1 +1,2 @@
+                 plugins { }
+                +dependencies { }
+            """.trimIndent() + "\n"
+            val result = VerificationStage(runner).execute(
+                ctx,
+                newInput(
+                    tmp,
+                    repo,
+                    newPatch(tmp, ArtifactNames.TEST_SUPPORT_PATCH, support),
+                    newPatch(tmp, ArtifactNames.TEST_PATCH, test)
+                )
+            )
+            assertTrue(result is StageResult.Success, "verification should complete: $result")
+            assertTrue(ran, "T_reg must run when the patches apply in the required order")
+            assertEquals(EvalVerdict.TYPE_SUCCESS_RUNTIME_FAIL, result.data.verdict)
+        } finally {
+            tmp.deleteRecursively()
+        }
+    }
+}

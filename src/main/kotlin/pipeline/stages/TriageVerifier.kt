@@ -19,6 +19,7 @@ import pipeline.ports.TestRunResult
 import pipeline.ports.TestStatus
 import pipeline.util.FileOps
 import pipeline.util.Git
+import pipeline.util.Hashing
 import pipeline.util.PipelineJson
 
 /**
@@ -33,6 +34,8 @@ internal object TriageVerifier {
         val worktree: IngestionWorktree,
         val regressionTest: TestCoordinate,
         val testPatchFile: File? = null,
+        /** Build/config subset of the commit diff; derived from [commitDiff] when absent. */
+        val testSupportPatch: String? = null,
         /** Full C-1..C diff, when the caller already computed it (crawler mode). */
         val commitDiff: String? = null,
         val cacheKey: CasKey,
@@ -49,18 +52,27 @@ internal object TriageVerifier {
         req: VerificationRequest
     ): StageResult<VerifiedSample> {
         val repoAnchor = req.worktree.repoDir
+        // Both patch artifacts come from the same full C-1..C diff so their
+        // paths can never overlap: build/config hunks go to the support patch,
+        // test hunks to the test patch, production hunks to the control diff.
+        val commitDiff = fullCommitDiff(req)
+        val split = commitDiff?.let { TestPatchSupport.split(it, ctx.testRoots) }
+        val supportPatch = req.testSupportPatch ?: split?.supportPatch.orEmpty()
+        val productionPatch = split?.productionPatch.orEmpty()
         val triageRoot = ctx.worktreeDir.parentFile.resolve("triage_${ctx.runId}")
         val c1Sandbox = triageRoot.resolve("c1")
         val cSandbox = triageRoot.resolve("c")
+        val controlSandbox = triageRoot.resolve("production_control")
 
         FileOps.deleteRecursively(c1Sandbox)
         FileOps.deleteRecursively(cSandbox)
+        FileOps.deleteRecursively(controlSandbox)
         log.info { "Triage ${req.benchmarkId}: materializing C-1 sandbox for ${req.regressionTest}" }
         try {
             Git.addWorktree(repoAnchor, c1Sandbox, req.worktree.parentHash.hash, File(ctx.build.wrapperExecutable).name)
         } catch (t: Throwable) {
             return discardFromVerification(
-                ctx, req, null, DiscardReason.FIXED_COMMIT_UNAVAILABLE,
+                ctx, req, null, supportPatch, DiscardReason.FIXED_COMMIT_UNAVAILABLE,
                 "Cannot materialize C-1 sandbox: ${t.message}"
             )
         }
@@ -69,25 +81,26 @@ internal object TriageVerifier {
             val patchBytes: ByteArray = if (req.testPatchFile != null) {
                 req.testPatchFile.readBytes()
             } else {
-                val generated = runCatching {
-                    val specs = pipeline.validators.SourceRoots.gitPathspecs(ctx.testRoots)
-                    Git.diffBetween(
-                        repoAnchor,
-                        req.worktree.parentHash.hash,
-                        req.worktree.commitHash.hash,
-                        listOf("--") + specs
-                    )
-                }.getOrElse {
-                    return discardFromVerification(
-                        ctx, req, null, DiscardReason.NO_TEST_FOUND,
-                        "Cannot derive test patch from ${req.worktree.parentHash}..${req.worktree.commitHash}: ${it.message}"
-                    )
-                }
+                val generated = split?.testPatch?.takeIf { it.isNotBlank() }
+                    ?: runCatching {
+                        val specs = pipeline.validators.SourceRoots.gitPathspecs(ctx.testRoots)
+                        Git.diffBetween(
+                            repoAnchor,
+                            req.worktree.parentHash.hash,
+                            req.worktree.commitHash.hash,
+                            listOf("--") + specs
+                        )
+                    }.getOrElse {
+                        return discardFromVerification(
+                            ctx, req, null, supportPatch, DiscardReason.NO_TEST_FOUND,
+                            "Cannot derive test patch from ${req.worktree.parentHash}..${req.worktree.commitHash}: ${it.message}"
+                        )
+                    }
                 generated.toByteArray(Charsets.UTF_8)
             }
             if (patchBytes.isEmpty() || String(patchBytes, Charsets.UTF_8).isBlank()) {
                 return discardFromVerification(
-                    ctx, req, null, DiscardReason.NO_TEST_FOUND,
+                    ctx, req, null, supportPatch, DiscardReason.NO_TEST_FOUND,
                     "Test patch is empty; no regression test found"
                 )
             }
@@ -97,9 +110,19 @@ internal object TriageVerifier {
             if (!audit.valid) {
                 log.warn { "Triage ${req.benchmarkId}: invalid test patch: ${audit.reason}" }
                 return discardFromVerification(
-                    ctx, req, patchBytes, DiscardReason.INVALID_TEST_PATCH,
+                    ctx, req, patchBytes, supportPatch, DiscardReason.INVALID_TEST_PATCH,
                     audit.reason, pathAudit = "rejected: ${audit.reason}"
                 )
+            }
+            if (supportPatch.isNotBlank()) {
+                val supportAudit = ManifestTriageStage.auditTestSupportPatch(supportPatch)
+                if (!supportAudit.valid) {
+                    log.warn { "Triage ${req.benchmarkId}: invalid support patch: ${supportAudit.reason}" }
+                    return discardFromVerification(
+                        ctx, req, patchBytes, supportPatch, DiscardReason.INVALID_TEST_SUPPORT_PATCH,
+                        supportAudit.reason, pathAudit = "rejected: ${supportAudit.reason}"
+                    )
+                }
             }
 
             log.info { "Triage ${req.benchmarkId}: compiling unpatched C-1 sandbox" }
@@ -118,19 +141,26 @@ internal object TriageVerifier {
                     )
                 )
                 return discardFromVerification(
-                    ctx, req, patchBytes, DiscardReason.BUILD_BROKEN_UNPATCHED,
+                    ctx, req, patchBytes, supportPatch, DiscardReason.BUILD_BROKEN_UNPATCHED,
                     "Unpatched C-1 does not compile: ${c1Build.output.take(2000)}",
                     c1BuildStatus = "build_broken_unpatched"
                 )
             }
 
-            val patchFile = c1Sandbox.resolve("triage_test.patch").also { it.writeBytes(patchBytes) }
-            val applied = Git.applyPatch(c1Sandbox, patchFile)
-            patchFile.delete()
-            if (applied.exitCode != 0) {
+            // Apply both patches symmetrically: build/config first, then test
+            // source. Triage and verification must see the same tree shape.
+            val supportFailure = applyPatchText(c1Sandbox, "support", supportPatch)
+            if (supportFailure != null) {
                 return discardFromVerification(
-                    ctx, req, patchBytes, DiscardReason.INVALID_TEST_PATCH,
-                    "Test patch does not apply to C-1: ${applied.output.take(2000)}"
+                    ctx, req, patchBytes, supportPatch, DiscardReason.INVALID_TEST_SUPPORT_PATCH,
+                    "Test support patch does not apply to C-1: ${supportFailure.take(2000)}"
+                )
+            }
+            val testFailure = applyPatchText(c1Sandbox, "test", patchText)
+            if (testFailure != null) {
+                return discardFromVerification(
+                    ctx, req, patchBytes, supportPatch, DiscardReason.INVALID_TEST_PATCH,
+                    "Test patch does not apply to C-1: ${testFailure.take(2000)}"
                 )
             }
 
@@ -140,16 +170,25 @@ internal object TriageVerifier {
             if (c1Result.timedOut) return StageResult.TransientFailure(
                 RuntimeException("C-1 regression test timed out: ${c1Result.output.take(2000)}"), 0, req.transcript
             )
+            // A linkage/initialization error means T_reg never ran: it is not
+            // evidence that the bug reproduced, so the benchmark is unusable.
+            if (TestPatchSupport.hasLinkageFailure(c1Result)) {
+                return discardFromVerification(
+                    ctx, req, patchBytes, supportPatch, DiscardReason.UNUSABLE_REGRESSION_ENVIRONMENT,
+                    "T_reg on C-1 failed with a linkage/initialization error: ${linkageDetail(c1Result)}",
+                    c1BuildStatus = "ok", c1TestStatus = "linkage_error"
+                )
+            }
             if (c1Result.compileFailed) {
                 return discardFromVerification(
-                    ctx, req, patchBytes, DiscardReason.TEST_COMPILATION_FAILURE,
+                    ctx, req, patchBytes, supportPatch, DiscardReason.TEST_COMPILATION_FAILURE,
                     "Test patch does not compile on C-1: ${c1Result.output.take(2000)}",
                     c1BuildStatus = "ok", c1TestStatus = "test_compilation_failure"
                 )
             }
             if (c1Result.testsFound == 0) {
                 return discardFromVerification(
-                    ctx, req, patchBytes, DiscardReason.NO_TEST_FOUND,
+                    ctx, req, patchBytes, supportPatch, DiscardReason.NO_TEST_FOUND,
                     "No tests found for ${req.regressionTest} on C-1",
                     c1BuildStatus = "ok", c1TestStatus = "no_test_found"
                 )
@@ -159,7 +198,7 @@ internal object TriageVerifier {
             if (!c1Failed) {
                 val status = if (c1Passed) "test_passes_unpatched" else "skipped_only"
                 return discardFromVerification(
-                    ctx, req, patchBytes, DiscardReason.TEST_PASSES_UNPATCHED,
+                    ctx, req, patchBytes, supportPatch, DiscardReason.TEST_PASSES_UNPATCHED,
                     "T_reg does not fail on C-1 (status=$status)",
                     c1BuildStatus = "ok", c1TestStatus = status
                 )
@@ -170,7 +209,7 @@ internal object TriageVerifier {
                 Git.addWorktree(repoAnchor, cSandbox, req.worktree.commitHash.hash, File(ctx.build.wrapperExecutable).name)
             } catch (t: Throwable) {
                 return discardFromVerification(
-                    ctx, req, patchBytes, DiscardReason.FIXED_COMMIT_UNAVAILABLE,
+                    ctx, req, patchBytes, supportPatch, DiscardReason.FIXED_COMMIT_UNAVAILABLE,
                     "Cannot materialize C sandbox: ${t.message}",
                     c1BuildStatus = "ok", c1TestStatus = "failed_as_expected"
                 )
@@ -183,17 +222,76 @@ internal object TriageVerifier {
             val cPassed = cResult.outcomes.any { it.status == TestStatus.PASSED }
             val cFailed = cResult.outcomes.any { it.status == TestStatus.FAILED || it.status == TestStatus.ERROR }
             val cStatus = when {
+                TestPatchSupport.hasLinkageFailure(cResult) -> "linkage_error"
                 cResult.compileFailed -> "compile_failed"
                 cResult.testsFound == 0 -> "no_test_found"
                 cResult.exitCode != 0 -> "gradle_failed"
                 cPassed && !cFailed -> "passed"
                 else -> "failed"
             }
+            if (TestPatchSupport.hasLinkageFailure(cResult)) {
+                return discardFromVerification(
+                    ctx, req, patchBytes, supportPatch, DiscardReason.UNUSABLE_REGRESSION_ENVIRONMENT,
+                    "T_reg on C failed with a linkage/initialization error: ${linkageDetail(cResult)}",
+                    c1BuildStatus = "ok", c1TestStatus = "failed_as_expected", cTestStatus = cStatus
+                )
+            }
             if (!(cPassed && !cFailed && cResult.exitCode == 0)) {
                 return discardFromVerification(
-                    ctx, req, patchBytes, DiscardReason.REGRESSION_DOES_NOT_PASS_ON_FIXED_COMMIT,
+                    ctx, req, patchBytes, supportPatch, DiscardReason.REGRESSION_DOES_NOT_PASS_ON_FIXED_COMMIT,
                     "T_reg does not pass on C (status=$cStatus)",
                     c1BuildStatus = "ok", c1TestStatus = "failed_as_expected", cTestStatus = cStatus
+                )
+            }
+
+            // Positive control: C-1 must pass T_reg once the support patch,
+            // test patch, and C's production-only changes are all present.
+            // A failure here means the benchmark's regression environment is
+            // not reproducible from the pieces the pipeline hands downstream.
+            log.info { "Triage ${req.benchmarkId}: running positive control on C-1 + support + test + production diff" }
+            try {
+                Git.addWorktree(repoAnchor, controlSandbox, req.worktree.parentHash.hash, File(ctx.build.wrapperExecutable).name)
+            } catch (t: Throwable) {
+                return discardFromVerification(
+                    ctx, req, patchBytes, supportPatch, DiscardReason.UNUSABLE_REGRESSION_ENVIRONMENT,
+                    "Cannot materialize positive-control sandbox: ${t.message}",
+                    c1BuildStatus = "ok", c1TestStatus = "failed_as_expected", cTestStatus = "passed"
+                )
+            }
+            val controlFailures = listOfNotNull(
+                applyPatchText(controlSandbox, "support", supportPatch)?.let { "support: $it" },
+                applyPatchText(controlSandbox, "test", patchText)?.let { "test: $it" },
+                applyPatchText(controlSandbox, "production", productionPatch)?.let { "production: $it" },
+            )
+            if (controlFailures.isNotEmpty()) {
+                return discardFromVerification(
+                    ctx, req, patchBytes, supportPatch, DiscardReason.UNUSABLE_REGRESSION_ENVIRONMENT,
+                    "Positive control patches do not apply to C-1: ${controlFailures.joinToString("; ").take(2000)}",
+                    c1BuildStatus = "ok", c1TestStatus = "failed_as_expected", cTestStatus = "passed",
+                    controlTestStatus = "patch_apply_failed"
+                )
+            }
+            val controlResult = metrics.tests("positive control", controlSandbox, testFilter = req.regressionTest)
+            recordTriageTestTelemetry(ctx, req, controlResult, suiteKind = "positive_control", xmlPath = null)
+            if (controlResult.timedOut) return StageResult.TransientFailure(
+                RuntimeException("Positive control timed out: ${controlResult.output.take(2000)}"), 0, req.transcript
+            )
+            val controlPassed = controlResult.outcomes.any { it.status == TestStatus.PASSED } &&
+                controlResult.outcomes.none { it.status == TestStatus.FAILED || it.status == TestStatus.ERROR } &&
+                !controlResult.compileFailed && controlResult.exitCode == 0
+            val controlStatus = when {
+                TestPatchSupport.hasLinkageFailure(controlResult) -> "linkage_error"
+                controlResult.compileFailed -> "compile_failed"
+                controlResult.testsFound == 0 -> "no_test_found"
+                controlPassed -> "passed"
+                else -> "failed"
+            }
+            if (!controlPassed) {
+                return discardFromVerification(
+                    ctx, req, patchBytes, supportPatch, DiscardReason.UNUSABLE_REGRESSION_ENVIRONMENT,
+                    "Positive control does not pass (status=$controlStatus): ${controlResult.output.take(2000)}",
+                    c1BuildStatus = "ok", c1TestStatus = "failed_as_expected", cTestStatus = "passed",
+                    controlTestStatus = controlStatus
                 )
             }
 
@@ -209,7 +307,7 @@ internal object TriageVerifier {
             writeTriageTranscript(writer, req.transcript)
             writer.writeBytes(ArtifactNames.TEST_PATCH, patchBytes)
             val patchFileRef = stagingDir.resolve(ArtifactNames.TEST_PATCH)
-            val commitDiff = fullCommitDiff(req)
+            val supportFileRef = writer.writeText(ArtifactNames.TEST_SUPPORT_PATCH, supportPatch)
             commitDiff?.let { writer.writeText(ArtifactNames.COMMIT_DIFF, it) }
             writer.writeJson(
                 ArtifactNames.TRIAGE_METADATA,
@@ -222,6 +320,8 @@ internal object TriageVerifier {
                     put("c1_build_status", JsonPrimitive("ok"))
                     put("c1_test_status", JsonPrimitive("failed_as_expected"))
                     put("c_test_status", JsonPrimitive("passed"))
+                    put("positive_control_status", JsonPrimitive("passed"))
+                    put("support_patch_sha", JsonPrimitive(Hashing.sha256Bytes(supportPatch.toByteArray(Charsets.UTF_8))))
                     commitDiff?.let { put("commit_diff_lines", JsonPrimitive(it.lineSequence().count())) }
                     put("regression_test_class", JsonPrimitive(req.regressionTest.testClass.value))
                     put("regression_test_method", JsonPrimitive(req.regressionTest.testMethod))
@@ -247,7 +347,8 @@ internal object TriageVerifier {
                     commitHash = req.worktree.commitHash,
                     parentHash = req.worktree.parentHash,
                     regressionTest = req.regressionTest,
-                    testPatchFile = patchFileRef
+                    testPatchFile = patchFileRef,
+                    testSupportPatchFile = supportFileRef
                 ),
                 casKey = req.cacheKey,
                 artifactsManifest = manifest,
@@ -258,6 +359,8 @@ internal object TriageVerifier {
                 .onFailure { log.warn(it) { "Triage ${req.benchmarkId}: cannot remove C-1 sandbox $c1Sandbox" } }
             runCatching { Git.removeWorktree(repoAnchor, cSandbox) }
                 .onFailure { log.warn(it) { "Triage ${req.benchmarkId}: cannot remove C sandbox $cSandbox" } }
+            runCatching { Git.removeWorktree(repoAnchor, controlSandbox) }
+                .onFailure { log.warn(it) { "Triage ${req.benchmarkId}: cannot remove control sandbox $controlSandbox" } }
             log.info { "Triage ${req.benchmarkId}: sandboxes cleaned" }
         }
     }
@@ -277,12 +380,14 @@ internal object TriageVerifier {
         ctx: RunContext,
         req: VerificationRequest,
         patchBytes: ByteArray?,
+        testSupportPatch: String,
         reason: DiscardReason,
         details: String,
         pathAudit: String = "accepted",
         c1BuildStatus: String? = null,
         c1TestStatus: String? = null,
-        cTestStatus: String? = null
+        cTestStatus: String? = null,
+        controlTestStatus: String? = null
     ): StageResult.Discard = discard(
         ctx = ctx,
         benchmarkId = req.benchmarkId,
@@ -295,6 +400,7 @@ internal object TriageVerifier {
         sampleIndex = req.sampleIndex,
         sampleTemperature = req.sampleTemperature,
         patchBytes = patchBytes,
+        testSupportPatch = testSupportPatch,
         commitDiff = fullCommitDiff(req),
         transcript = req.transcript,
         extraMetadata = buildMap {
@@ -303,11 +409,28 @@ internal object TriageVerifier {
             if (c1BuildStatus != null) put("c1_build_status", JsonPrimitive(c1BuildStatus))
             if (c1TestStatus != null) put("c1_test_status", JsonPrimitive(c1TestStatus))
             if (cTestStatus != null) put("c_test_status", JsonPrimitive(cTestStatus))
+            if (controlTestStatus != null) put("positive_control_status", JsonPrimitive(controlTestStatus))
             put("regression_test_class", JsonPrimitive(req.regressionTest.testClass.value))
             put("regression_test_method", JsonPrimitive(req.regressionTest.testMethod))
             putAll(req.extraMetadata)
         }
     )
+
+    /** Applies a textual patch to a sandbox; returns the failure output, or null on success. */
+    private fun applyPatchText(dir: File, label: String, text: String): String? {
+        if (text.isBlank() || !TestPatchSupport.hasChanges(text)) return null
+        val file = dir.resolve("triage_$label.patch").also { it.writeText(text) }
+        val result = Git.applyPatch(dir, file)
+        file.delete()
+        return if (result.exitCode == 0) null else result.output
+    }
+
+    /** Short, human-readable reason for a linkage/initialization discard. */
+    private fun linkageDetail(result: pipeline.ports.TestRunResult): String =
+        result.outcomes.firstOrNull { TestPatchSupport.isLinkageFailure(it.failureMessage) }
+            ?.failureMessage?.take(400)
+            ?: result.output.lineSequence().firstOrNull { TestPatchSupport.isLinkageFailure(it) }?.take(400)
+            ?: "linkage/initialization error in test output"
 
     private fun writeTriageTranscript(writer: StageArtifactWriter, transcript: List<AgentTranscriptEvent>) {
         if (transcript.isEmpty()) return
@@ -329,6 +452,7 @@ internal object TriageVerifier {
         sampleIndex: Int = ctx.sampleIndex,
         sampleTemperature: Double = ctx.sampleTemperature,
         patchBytes: ByteArray? = null,
+        testSupportPatch: String? = null,
         commitDiff: String? = null,
         extraMetadata: Map<String, JsonPrimitive> = emptyMap(),
         transcript: List<AgentTranscriptEvent> = emptyList()
@@ -353,6 +477,9 @@ internal object TriageVerifier {
         writeTriageTranscript(writer, transcript)
         if (patchBytes != null) {
             writer.writeBytes(ArtifactNames.TEST_PATCH, patchBytes)
+        }
+        if (testSupportPatch != null) {
+            writer.writeText(ArtifactNames.TEST_SUPPORT_PATCH, testSupportPatch)
         }
         if (commitDiff != null) {
             writer.writeText(ArtifactNames.COMMIT_DIFF, commitDiff)
@@ -395,7 +522,10 @@ internal object TriageVerifier {
                     testClass = Fqcn(field("regression_test_class")),
                     testMethod = field("regression_test_method")
                 ),
-                testPatchFile = patchFile
+                testPatchFile = patchFile,
+                // Legacy bundles predate the support artifact; treating it as
+                // absent is equivalent to an empty support patch.
+                testSupportPatchFile = bundleDir.resolve(ArtifactNames.TEST_SUPPORT_PATCH).takeIf { it.isFile }
             )
         }.getOrElse {
             log.warn { "Triage: restoreCached failed: ${it.message}" }
@@ -446,7 +576,8 @@ internal object TriageVerifier {
                     outcome.testMethod == req.regressionTest.testMethod,
                 status = outcome.status,
                 durationMs = outcome.durationMs,
-                failureMessage = outcome.failureMessage
+                failureMessage = outcome.failureMessage,
+                failureType = outcome.failureType
             )
         }
         ctx.database.recordStageTelemetry(TelemetryProjection(testRuns = listOf(testRun), testExecutions = executions))

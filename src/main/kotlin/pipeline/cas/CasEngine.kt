@@ -24,6 +24,8 @@ object ArtifactNames {
     /** Full C-1..C diff recorded by triage; TEST_PATCH is its test-only subset. */
     const val COMMIT_DIFF = "commit.diff"
     const val TEST_PATCH = "test_patch.diff"
+    /** Build/config subset of the commit diff, applied alongside TEST_PATCH. */
+    const val TEST_SUPPORT_PATCH = "test_support.diff"
     const val TRIAGE_METADATA = "triage_metadata.json"
     const val TRIAGE_TRANSCRIPT = "triage_transcript.json"
 

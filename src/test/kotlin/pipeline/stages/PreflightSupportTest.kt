@@ -9,6 +9,8 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import pipeline.ports.TestOutcome
+import pipeline.ports.TestStatus
 import pipeline.util.FileOps
 import pipeline.util.Git
 import pipeline.validators.GitRepos
@@ -145,8 +147,34 @@ class PreflightSupportTest {
     }
 
     @Test
+    fun `P8 linkage failures are an unusable regression environment`() {
+        val output = "java.lang.NoClassDefFoundError: jakarta/ws/rs/ClientErrorException"
+        assertEquals(PreflightReason.UNUSABLE_REGRESSION_ENVIRONMENT, PreflightSupport.classify("P8", output, false))
+        // The screen is P8-only: earlier checks must keep their own reason codes.
+        assertEquals(PreflightReason.UNKNOWN, PreflightSupport.classify("P7", output, false))
+        assertEquals(PreflightReason.BASELINE_COMPILE_FAILED, PreflightSupport.classify("P2", output, false))
+        assertEquals(PreflightReason.UNKNOWN, PreflightSupport.classify("P8", "expected true but was false", false))
+        assertTrue(PreflightReason.UNUSABLE_REGRESSION_ENVIRONMENT in PreflightReason.ALL)
+    }
+
+    @Test
+    fun `P8 screen detects linkage in output and in JUnit failure type`() {
+        val outcome = TestOutcome(
+            Fqcn("com.example.AppTest"),
+            "testFix",
+            TestStatus.ERROR,
+            1L,
+            "could not initialize test class",
+            "java.lang.NoClassDefFoundError",
+        )
+        assertTrue(PreflightSupport.hasLinkageFailure("", listOf(outcome)))
+        assertTrue(PreflightSupport.hasLinkageFailure("java.lang.UnsatisfiedLinkError: native", emptyList()))
+        assertFalse(PreflightSupport.hasLinkageFailure("BUILD SUCCESSFUL", emptyList()))
+    }
+
+    @Test
     fun `every classification is a known reason code`() {
-        listOf("P1", "P2", "P3", "P4", "P5", "P6", "P7").forEach { check ->
+        listOf("P1", "P2", "P3", "P4", "P5", "P6", "P7", "P8").forEach { check ->
             listOf("", "bad class file wrong version", "warnings found and -Werror specified").forEach { output ->
                 assertTrue(PreflightSupport.classify(check, output, false) in PreflightReason.ALL)
             }

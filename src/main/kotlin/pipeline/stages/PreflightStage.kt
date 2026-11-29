@@ -28,7 +28,7 @@ private val logger = KotlinLogging.logger {}
 /**
  * Build-integration preflight (Dockerization plan, section 7.3).
  *
- * Runs checks P1-P7 at clean C-1 in its own worktree and stops at the first
+ * Runs checks P1-P8 at clean C-1 in its own worktree and stops at the first
  * failure. A repository outside the supported envelope is not a stage failure:
  * the stage succeeds with an `unsupported` [PreflightReport] carrying the
  * failed check and a reason code, and the orchestrator ends the run with
@@ -63,6 +63,9 @@ class PreflightStage(
             "production_roots" to ctx.productionRoots.sorted(),
             "test_roots" to ctx.testRoots.sorted(),
         )
+        val testPatchHash = input.testPatchFile?.takeIf { it.isFile }
+            ?.let { runCatching { Hashing.sha256Bytes(it.readBytes()) }.getOrDefault("missing") }
+            ?: "missing"
         val configSlice = buildConfigSlice(ctx.build) + buildTimeoutConfig(ctx) + mapOf(
             "suite_check" to ctx.config.preflight.suiteCheck,
             "guardrails_mode" to ctx.config.guardrails.mode.name.lowercase(),
@@ -78,7 +81,14 @@ class PreflightStage(
             upstreamKeys = emptyList(),
             configSlice = configSlice,
             promptTemplate = null,
-            extra = mapOf("probe_templates" to PROBE_TEMPLATES_SHA),
+            extra = mapOf(
+                "probe_templates" to PROBE_TEMPLATES_SHA,
+                "test_patch" to testPatchHash,
+                "test_support_patch" to (
+                    input.testSupportPatch?.let { Hashing.sha256Bytes(it.toByteArray(Charsets.UTF_8)) }
+                        ?: "missing"
+                    ),
+            ),
             includeSampleIdentity = !isDeterministic,
         )
     }
@@ -159,6 +169,7 @@ class PreflightStage(
             } else {
                 checks += PreflightCheck("P7", "skipped", detail = "preflight.suite_check is false")
             }
+            p8()
             return finish()
         }
 
@@ -505,6 +516,80 @@ class PreflightStage(
                     pass("P7", duration, "${outcomes.size} tests in ${duration / 1000} s")
                     true
                 }
+            }
+        }
+
+        // --- P8 Regression environment -------------------------------------
+
+        /**
+         * Screens T_reg at clean C-1 with the exact patches triage will apply.
+         * A missing class, method, or native library means the benchmark cannot
+         * yield test evidence; that is an unsupported environment, not a
+         * failing assertion. Without a test patch (standalone preflight) there
+         * is no T_reg to screen and the check is skipped.
+         */
+        private suspend fun p8(): Boolean {
+            val testPatchFile = input.testPatchFile
+            if (testPatchFile == null || !testPatchFile.isFile || testPatchFile.readText().isBlank()) {
+                checks += PreflightCheck("P8", "skipped", detail = "no test patch available for the regression screen")
+                return true
+            }
+            resetWorktree()
+            try {
+                val testPatchText = testPatchFile.readText()
+                val supportPatch = input.testSupportPatch.orEmpty()
+                val testAudit = ManifestTriageStage.auditTestPatch(testPatchText, ctx.testRoots)
+                if (!testAudit.valid) {
+                    return fail("P8", PreflightReason.UNUSABLE_REGRESSION_ENVIRONMENT, "invalid test patch: ${testAudit.reason}")
+                }
+                if (supportPatch.isNotBlank()) {
+                    val supportAudit = ManifestTriageStage.auditTestSupportPatch(supportPatch)
+                    if (!supportAudit.valid) {
+                        return fail("P8", PreflightReason.UNUSABLE_REGRESSION_ENVIRONMENT, "invalid support patch: ${supportAudit.reason}")
+                    }
+                }
+                fun applyPatchText(text: String, label: String): String? {
+                    if (text.isBlank() || !TestPatchSupport.hasChanges(text)) return null
+                    val patch = harnessDir().resolve("p8-$label.patch").also { it.writeText(text) }
+                    val result = Git.applyPatch(worktree, patch)
+                    return if (result.exitCode == 0) null else result.output
+                }
+                val supportFailure = applyPatchText(supportPatch, "support")
+                if (supportFailure != null) {
+                    return fail("P8", PreflightReason.UNUSABLE_REGRESSION_ENVIRONMENT,
+                        "test support patch does not apply: ${supportFailure.take(400)}", supportFailure)
+                }
+                val testFailure = applyPatchText(testPatchText, "test")
+                if (testFailure != null) {
+                    return fail("P8", PreflightReason.UNUSABLE_REGRESSION_ENVIRONMENT,
+                        "test patch does not apply: ${testFailure.take(400)}", testFailure)
+                }
+                val coordinate = input.regressionTest ?: VerificationStage.testsAddedByPatch(testPatchFile).firstOrNull()
+                val filter = coordinate?.gradleFilter ?: chooseTestClass(worktree, ctx, input)?.first?.value
+                if (filter == null) {
+                    return fail("P8", PreflightReason.TEST_XML_MISSING, "no test coordinate to run in P8")
+                }
+                clearTestResults()
+                val (result, duration) = gradle(
+                    "P8-regression",
+                    listOf(task("clean" + ctx.build.testTask.replaceFirstChar { it.uppercaseChar() }), task(ctx.build.testTask), "--tests", filter),
+                )
+                val outcomes = findTestXml(worktree).flatMap { parseTestXml(it) }
+                val linkageFailure = PreflightSupport.hasLinkageFailure(result.output, outcomes)
+                if (linkageFailure) {
+                    return fail("P8", PreflightReason.UNUSABLE_REGRESSION_ENVIRONMENT,
+                        "T_reg $filter failed with a linkage/initialization error", result.output, duration)
+                }
+                if (outcomes.isEmpty()) {
+                    val reason = PreflightSupport.classify("P8", result.output, result.timedOut).let {
+                        if (it == PreflightReason.UNKNOWN) PreflightReason.TEST_XML_MISSING else it
+                    }
+                    return fail("P8", reason, "T_reg $filter produced no JUnit XML (exit ${result.exitCode})", result.output, duration)
+                }
+                pass("P8", duration, "$filter: ${outcomes.size} outcomes, ${failing(outcomes).size} failing")
+                return true
+            } finally {
+                resetWorktree()
             }
         }
 

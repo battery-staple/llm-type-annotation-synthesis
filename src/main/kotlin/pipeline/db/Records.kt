@@ -216,7 +216,9 @@ data class TestRunRecord(
     val xmlPath: String?,
     val timedOut: Boolean = false,
     /** Failures in the raw JUnit report, before any regression-test filtering. */
-    val reportedFailedCount: Int = failedCount
+    val reportedFailedCount: Int = failedCount,
+    /** True when the invocation failed because the test environment could not link/initialize. */
+    val linkageFailure: Boolean = false
 )
 
 data class TestExecutionRecord(
@@ -232,7 +234,9 @@ data class TestExecutionRecord(
     val isRegressionTest: Boolean,
     val status: TestStatus,
     val durationMs: Long,
-    val failureMessage: String?
+    val failureMessage: String?,
+    /** JUnit failure/error type (e.g. `java.lang.NoClassDefFoundError`). */
+    val failureType: String? = null
 )
 
 data class LlmInvocationRecord(

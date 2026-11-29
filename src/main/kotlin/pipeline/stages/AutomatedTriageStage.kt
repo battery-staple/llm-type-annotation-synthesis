@@ -11,6 +11,7 @@ import pipeline.ports.BuildRunner
 import pipeline.ports.SingleShotLlmClient
 import pipeline.ports.SingleShotLlmException
 import pipeline.util.Git
+import pipeline.util.Hashing
 
 /**
  * Automated commit-crawler triage stage (design plan §7.4).
@@ -34,11 +35,20 @@ class AutomatedTriageStage(
 
     override fun computeCacheKey(ctx: RunContext, input: AutomatedTriageInput): CasKey {
         val template = PromptTemplates.load("triage.md")
+        // Hash the derived support patch bytes so a change in build/config
+        // cannot be served from a stale triage bundle.
+        val supportPatch = runCatching {
+            TestPatchSupport.split(
+                Git.diffBetween(input.worktree.repoDir, input.worktree.parentHash.hash, input.worktree.commitHash.hash),
+                ctx.testRoots,
+            ).supportPatch
+        }.getOrDefault("")
         val stageInput = mapOf(
             "benchmark_id" to input.benchmarkId.canonical,
             "commit" to input.worktree.commitHash.hash,
             "parent" to input.worktree.parentHash.hash,
-            "mode" to TriageMode.CRAWLER.name.lowercase()
+            "mode" to TriageMode.CRAWLER.name.lowercase(),
+            "test_support" to Hashing.sha256Bytes(supportPatch.toByteArray(Charsets.UTF_8))
         )
         val configSlice = mapOf(
             "triage_mode" to ctx.config.triage.mode.name.lowercase(),
@@ -66,6 +76,10 @@ class AutomatedTriageStage(
         val commitHash = input.worktree.commitHash
         val parentHash = input.worktree.parentHash
 
+        // The cache key commits to the derived support bytes, so every discard
+        // bundle must carry the same artifact as a verified bundle.
+        fun supportPatchOf(diff: String): String = TestPatchSupport.split(diff, ctx.testRoots).supportPatch
+
         if (input.commitMetadata.parents.size != 1) {
             return TriageVerifier.discard(
                 ctx = ctx,
@@ -75,7 +89,10 @@ class AutomatedTriageStage(
                 cacheKey = key,
                 reason = DiscardReason.MERGE_COMMIT,
                 details = "Commit ${commitHash.abbreviated} has ${input.commitMetadata.parents.size} parents (not a single-parent commit)",
-                sourceProvenance = TriageMode.CRAWLER
+                sourceProvenance = TriageMode.CRAWLER,
+                testSupportPatch = runCatching {
+                    supportPatchOf(Git.diffBetween(input.worktree.repoDir, parentHash.hash, commitHash.hash))
+                }.getOrDefault("")
             )
         }
 
@@ -100,7 +117,8 @@ class AutomatedTriageStage(
                 reason = DiscardReason.DIFF_TOO_LARGE,
                 details = "Commit diff is $diffLines lines (exceeds $MAX_DIFF_LINES line limit)",
                 sourceProvenance = TriageMode.CRAWLER,
-                commitDiff = fullDiff
+                commitDiff = fullDiff,
+                testSupportPatch = supportPatchOf(fullDiff)
             )
         }
 
@@ -193,6 +211,7 @@ class AutomatedTriageStage(
                 details = "Classified as non-bugfix (isBugfix=${classification.isBugfix}, score=${classification.bugfixScore}, threshold=$threshold): ${classification.rationale}",
                 sourceProvenance = TriageMode.CRAWLER,
                 commitDiff = fullDiff,
+                testSupportPatch = supportPatchOf(fullDiff),
                 extraMetadata = extraMeta,
                 transcript = transcript
             )
@@ -209,6 +228,7 @@ class AutomatedTriageStage(
                 details = "LLM classified commit as bugfix (score=${classification.bugfixScore}) but identified no regressionTest: ${classification.rationale}",
                 sourceProvenance = TriageMode.CRAWLER,
                 commitDiff = fullDiff,
+                testSupportPatch = supportPatchOf(fullDiff),
                 extraMetadata = extraMeta,
                 transcript = transcript
             )

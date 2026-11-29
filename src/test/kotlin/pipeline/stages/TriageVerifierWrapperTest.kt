@@ -213,10 +213,10 @@ class TriageVerifierWrapperTest {
             val (parent, commit) = initRepo(repo, "gradlew")
             var sabotaged = false
             val runner = successRunner { dir ->
-                // Both sandboxes have been materialized by the time C's tests
-                // run. Removing the anchor repo makes the finally-block's
+                // All sandboxes have been materialized by the time the positive
+                // control runs. Removing the anchor repo makes the finally-block's
                 // Git.removeWorktree calls fail without affecting verify itself.
-                if (dir.name == "c" && !sabotaged) {
+                if (dir.name == "production_control" && !sabotaged) {
                     sabotaged = true
                     repo.deleteRecursively()
                 }
@@ -235,6 +235,172 @@ class TriageVerifierWrapperTest {
             val warnings = appender.list.filter { it.level == Level.WARN }.map { it.formattedMessage }
             assertTrue(warnings.any { it.contains("cannot remove C-1 sandbox") }, warnings.toString())
             assertTrue(warnings.any { it.contains("cannot remove C sandbox") }, warnings.toString())
+        } finally {
+            tmp.deleteRecursively()
+        }
+    }
+
+    private fun configurableRunner(
+        fails: (String) -> Boolean,
+        failureMessage: (String) -> String? = { null }
+    ): BuildRunner = object : BuildRunner {
+        override suspend fun compile(
+            worktreeDir: File,
+            checker: CheckerConfig?,
+            extraClasspath: List<File>
+        ): BuildResult = BuildResult(true, 0, "ok")
+
+        override suspend fun runTests(
+            worktreeDir: File,
+            testFilter: TestCoordinate?,
+            checker: CheckerConfig?,
+            extraClasspath: List<File>
+        ): TestRunResult {
+            val failed = fails(worktreeDir.name)
+            return TestRunResult(
+                success = !failed,
+                exitCode = if (failed) 1 else 0,
+                outcomes = listOf(
+                    TestOutcome(
+                        Fqcn("com.example.AppTest"),
+                        "testFix",
+                        if (failed) TestStatus.FAILED else TestStatus.PASSED,
+                        5L,
+                        if (failed) failureMessage(worktreeDir.name) else null
+                    )
+                ),
+                xmlPaths = emptyList(),
+                compileFailed = false,
+                testsFound = 1,
+                output = ""
+            )
+        }
+
+        override suspend fun runChecker(
+            worktreeDir: File,
+            checkerHome: File,
+            customQualsJar: File,
+            processor: String,
+            quals: List<Fqcn>,
+            checkerCategory: CheckerCategory,
+            guardrailsMode: GuardrailsMode
+        ): CheckerResult = error("unused")
+    }
+
+    private val newBuildFilePatch = """
+        diff --git a/build.gradle b/build.gradle
+        new file mode 100644
+        --- /dev/null
+        +++ b/build.gradle
+        @@ -0,0 +1 @@
+        +version = 2
+    """.trimIndent() + "\n"
+
+    @Test
+    fun `support patch is applied written to the bundle and restored`() = runBlocking {
+        val tmp = Files.createTempDirectory("triage-support-").toFile()
+        try {
+            val repo = tmp.resolve("repo")
+            val (parent, commit) = initRepo(repo, "gradlew")
+            val req = request(repo, parent, commit).copy(testSupportPatch = newBuildFilePatch)
+            val result = TriageVerifier.verify(
+                makeContext(tmp, repo, "./gradlew"), configurableRunner(fails = { it == "c1" }), req
+            )
+            assertTrue(result is StageResult.Success, "verify should succeed: $result")
+            val sample = result.data
+            val supportFile = sample.testSupportPatchFile!!
+            assertTrue(supportFile.isFile)
+            assertEquals(newBuildFilePatch, supportFile.readText())
+            assertTrue(result.artifactsManifest!!.artifacts.any { it.path == pipeline.cas.ArtifactNames.TEST_SUPPORT_PATCH })
+            val restored = TriageVerifier.restoreCached(result.bundleDir!!, result.artifactsManifest!!)
+            assertTrue(restored?.testSupportPatchFile?.isFile == true)
+        } finally {
+            tmp.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `legacy bundle without a support patch restores with a null support file`() = runBlocking {
+        val tmp = Files.createTempDirectory("triage-legacy-").toFile()
+        try {
+            val repo = tmp.resolve("repo")
+            val (parent, commit) = initRepo(repo, "gradlew")
+            val result = TriageVerifier.verify(
+                makeContext(tmp, repo, "./gradlew"), configurableRunner(fails = { it == "c1" }), request(repo, parent, commit)
+            )
+            assertTrue(result is StageResult.Success)
+            result.bundleDir!!.resolve(pipeline.cas.ArtifactNames.TEST_SUPPORT_PATCH).delete()
+            val restored = TriageVerifier.restoreCached(result.bundleDir!!, result.artifactsManifest!!)
+            assertTrue(restored != null)
+            assertEquals(null, restored.testSupportPatchFile)
+        } finally {
+            tmp.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `positive control applies the derived production-only diff and test patch`() = runBlocking {
+        val tmp = Files.createTempDirectory("triage-control-diff-").toFile()
+        try {
+            val repo = tmp.resolve("repo")
+            val (parent, commit) = initRepo(repo, "gradlew")
+            val result = TriageVerifier.verify(
+                makeContext(tmp, repo, "./gradlew"),
+                successRunner { dir ->
+                    if (dir.name == "production_control") {
+                        // The control tree must carry C's production-only change
+                        // as well as the derived test patch.
+                        assertTrue(
+                            File(dir, "src/main/java/com/example/App.java").readText().contains("return 2"),
+                            "production-only hunk was not applied to the control tree"
+                        )
+                        assertTrue(
+                            File(dir, "src/test/java/com/example/AppTest.java").readText().contains("testFix"),
+                            "test hunk was not applied to the control tree"
+                        )
+                    }
+                },
+                request(repo, parent, commit).copy(commitDiff = null),
+            )
+            assertTrue(result is StageResult.Success, "verify should succeed: $result")
+        } finally {
+            tmp.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `a failing positive control discards the benchmark as unusable`() = runBlocking {
+        val tmp = Files.createTempDirectory("triage-control-").toFile()
+        try {
+            val repo = tmp.resolve("repo")
+            val (parent, commit) = initRepo(repo, "gradlew")
+            val result = TriageVerifier.verify(
+                makeContext(tmp, repo, "./gradlew"),
+                configurableRunner(fails = { it == "c1" || it == "production_control" }),
+                request(repo, parent, commit),
+            )
+            assertTrue(result is StageResult.Discard, "$result")
+            assertEquals(DiscardReason.UNUSABLE_REGRESSION_ENVIRONMENT, result.reason)
+        } finally {
+            tmp.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `a linkage error on C-1 is not accepted as regression evidence`() = runBlocking {
+        val tmp = Files.createTempDirectory("triage-linkage-").toFile()
+        try {
+            val repo = tmp.resolve("repo")
+            val (parent, commit) = initRepo(repo, "gradlew")
+            val result = TriageVerifier.verify(
+                makeContext(tmp, repo, "./gradlew"),
+                configurableRunner(fails = { it == "c1" }) {
+                    "java.lang.NoClassDefFoundError: jakarta/ws/rs/ClientErrorException"
+                },
+                request(repo, parent, commit),
+            )
+            assertTrue(result is StageResult.Discard, "$result")
+            assertEquals(DiscardReason.UNUSABLE_REGRESSION_ENVIRONMENT, result.reason)
         } finally {
             tmp.deleteRecursively()
         }

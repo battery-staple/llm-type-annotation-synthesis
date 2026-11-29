@@ -59,7 +59,13 @@ class VerificationStage(private val buildRunner: BuildRunner) : PipelineStage<Ve
             "test_class" to input.sample.regressionTest.testClass.value,
             "test_method" to input.sample.regressionTest.testMethod,
             "test_patch" to contentHashOrMissing(input.sample.testPatchFile),
-            "verification_scope" to input.verificationScope.name.lowercase()
+            // An empty support artifact and a legacy bundle with no artifact
+            // are applied identically; share their key instead of fragmenting
+            // otherwise byte-for-byte equivalent verification results.
+            "test_support" to input.sample.testSupportPatchFile.let { file ->
+                if (file != null && file.isFile && file.length() > 0L) contentHashOrMissing(file) else "missing"
+            },
+            "verification_scope" to input.verificationScope.name.lowercase(),
         )
         val configSlice = buildConfigSlice(ctx.build) + buildTimeoutConfig(ctx) + buildStageRetryConfig(ctx) + mapOf(
             "verification_scope" to ctx.config.verification.scope.name.lowercase(),
@@ -100,6 +106,18 @@ class VerificationStage(private val buildRunner: BuildRunner) : PipelineStage<Ve
         applyPatchOrHalt(worktree, input.repair.repairPatch, "repair.patch")
         log.info { "Verification: repair.patch applied" }
 
+        // Test-side patches are applied in the same order as triage (support
+        // before test) and before any checker/test invocation. A patch that
+        // does not apply degrades to missing evidence rather than halting.
+        val supportPatchOk = applyPatchOrWarn(
+            worktree, input.sample.testSupportPatchFile, ArtifactNames.TEST_SUPPORT_PATCH
+        )
+        val testPatchOk = supportPatchOk &&
+            applyPatchOrWarn(worktree, input.sample.testPatchFile, ArtifactNames.TEST_PATCH)
+        if (!testPatchOk) {
+            log.warn { "Verification: test-side patches do not apply; regression evidence missing" }
+        }
+
         val cas = CasEngine(ctx.casDir)
         val stagingDir = cas.createStagingDir(stageName)
         val writer = StageArtifactWriter(
@@ -135,14 +153,10 @@ class VerificationStage(private val buildRunner: BuildRunner) : PipelineStage<Ve
         val checkerMissing = !checker.checkerInvoked || !checker.success
         val remainingCheckerErrors: Int? = if (checkerMissing) null else checker.errorCount
 
-        // c. Apply the test patch, then run T_reg.
-        val testPatchOk = Git.checkPatch(worktree, input.sample.testPatchFile).exitCode == 0 &&
-            Git.applyPatch(worktree, input.sample.testPatchFile).exitCode == 0
-        if (!testPatchOk) {
-            log.warn { "Verification: test patch does not apply; regression evidence missing" }
-        }
+        // c. Run T_reg on the tree assembled above.
         var regPassed = false
         var regEvidenceMissing = true
+        var regLinkageError = false
         var regResult: TestRunResult? = null
         var regXmlName: String? = null
         if (testPatchOk) {
@@ -153,8 +167,10 @@ class VerificationStage(private val buildRunner: BuildRunner) : PipelineStage<Ve
             val hasFailure = result.outcomes.any { it.status == TestStatus.FAILED || it.status == TestStatus.ERROR }
             regPassed = hasPassed && !hasFailure
             // A nonzero exit is valid evidence only when the report contains
-            // test failures; compile failures and timeouts remain incomplete.
-            regEvidenceMissing = regressionEvidenceMissing(result)
+            // test failures; compile failures, timeouts and linkage errors
+            // (the test never actually ran) remain incomplete.
+            regLinkageError = TestPatchSupport.hasLinkageFailure(result)
+            regEvidenceMissing = regressionEvidenceMissing(result) || regLinkageError
             regXmlName = snapshotXml(writer, result, ArtifactNames.TEST_RESULTS_XML, input.sample.regressionTest.testClass.value)
             recordTestTelemetry(
                 ctx,
@@ -162,7 +178,8 @@ class VerificationStage(private val buildRunner: BuildRunner) : PipelineStage<Ve
                 result,
                 suiteKind = "regression_test",
                 xmlArtifactName = regXmlName,
-                isRegressionRun = true
+                isRegressionRun = true,
+                linkageFailure = regLinkageError
             )
             if (result.timedOut) return StageResult.TransientFailure(
                 RuntimeException("Verification regression test timed out"), 0, emptyList()
@@ -176,6 +193,7 @@ class VerificationStage(private val buildRunner: BuildRunner) : PipelineStage<Ve
         // d. Pre-existing suite (full_suite only).
         var suitePassed: Boolean? = null
         var suiteReportMissing = false
+        var suiteLinkageError = false
         var suiteExecuted = 0
         var suiteFailed = 0
         var suiteXmlName: String? = null
@@ -213,11 +231,14 @@ class VerificationStage(private val buildRunner: BuildRunner) : PipelineStage<Ve
             suiteFailed = filtered.count { it.status == TestStatus.FAILED || it.status == TestStatus.ERROR }
             // Apply the same evidence rule as T_reg, using raw outcomes to
             // retain failures from the excluded regression test as evidence.
+            // A linkage marker in a patch-added test is not evidence about the
+            // pre-existing suite, so screen the filtered outcomes only.
+            suiteLinkageError = TestPatchSupport.hasLinkageFailure(filtered)
             suiteReportMissing = suiteEvidenceMissing(
                 suiteResult,
                 suiteExecuted,
                 regressionTestFailed = !regPassed
-            )
+            ) || suiteLinkageError
             suitePassed = if (suiteReportMissing || suiteExecuted == 0) null else suiteFailed == 0
             suiteXmlName = snapshotXml(writer, suiteResult, ArtifactNames.SUITE_RESULTS_XML, preferredClass = null)
             // Record telemetry on the filtered (non-regression) outcomes; T_reg
@@ -235,9 +256,10 @@ class VerificationStage(private val buildRunner: BuildRunner) : PipelineStage<Ve
                 xmlArtifactName = suiteXmlName,
                 reportedFailedCount = suiteResult.outcomes.count {
                     it.status == TestStatus.FAILED || it.status == TestStatus.ERROR
-                }
+                },
+                linkageFailure = suiteLinkageError
             )
-            log.info { "Verification: suite executed=$suiteExecuted failed=$suiteFailed reportMissing=$suiteReportMissing" }
+            log.info { "Verification: suite executed=$suiteExecuted failed=$suiteFailed reportMissing=$suiteReportMissing linkageError=$suiteLinkageError" }
         }
 
         // e. Verdict precedence (exact order). A failed task is accepted as
@@ -267,6 +289,8 @@ class VerificationStage(private val buildRunner: BuildRunner) : PipelineStage<Ve
                 put("regression_test_passed", JsonPrimitive(regPassed))
             }
             put("regression_test_evidence_present", JsonPrimitive(!regEvidenceMissing))
+            put("regression_linkage_error", JsonPrimitive(regLinkageError))
+            put("suite_linkage_error", JsonPrimitive(suiteLinkageError))
             if (suitePassed == null) {
                 put("original_tests_passed", JsonNull)
             } else {
@@ -365,6 +389,20 @@ class VerificationStage(private val buildRunner: BuildRunner) : PipelineStage<Ve
         }
     }
 
+    /** Applies a test-side artifact, tolerating a missing/empty patch as a no-op. */
+    private fun applyPatchOrWarn(worktree: File, patch: File?, name: String): Boolean {
+        if (patch == null || !patch.isFile) return true
+        if (patch.length() == 0L) return true
+        val text = patch.readText()
+        if (text.isBlank() || !TestPatchSupport.hasChanges(text)) return true
+        val check = Git.checkPatch(worktree, patch)
+        if (check.exitCode != 0) {
+            log.warn { "Verification: $name does not apply cleanly: ${check.output.take(500)}" }
+            return false
+        }
+        return Git.applyPatch(worktree, patch).exitCode == 0
+    }
+
     /**
      * Copies the most relevant JUnit XML into the CAS bundle immediately, so a
      * later test task cannot overwrite the report directory first. With
@@ -449,7 +487,8 @@ class VerificationStage(private val buildRunner: BuildRunner) : PipelineStage<Ve
         suiteKind: String,
         xmlArtifactName: String?,
         isRegressionRun: Boolean = false,
-        reportedFailedCount: Int? = null
+        reportedFailedCount: Int? = null,
+        linkageFailure: Boolean = false
     ) {
         val outcomes = result.outcomes
         val (passed, failed, skipped) = countStatuses(outcomes)
@@ -471,7 +510,8 @@ class VerificationStage(private val buildRunner: BuildRunner) : PipelineStage<Ve
             success = result.success,
             xmlPath = xmlArtifactName,
             timedOut = result.timedOut,
-            reportedFailedCount = reportedFailedCount ?: failed
+            reportedFailedCount = reportedFailedCount ?: failed,
+            linkageFailure = linkageFailure
         )
         val executions = outcomes.map { outcome ->
             TestExecutionRecord(
@@ -491,7 +531,8 @@ class VerificationStage(private val buildRunner: BuildRunner) : PipelineStage<Ve
                         ),
                 status = outcome.status,
                 durationMs = outcome.durationMs,
-                failureMessage = outcome.failureMessage
+                failureMessage = outcome.failureMessage,
+                failureType = outcome.failureType
             )
         }
         ctx.database.recordStageTelemetry(TelemetryProjection(testRuns = listOf(testRun), testExecutions = executions))

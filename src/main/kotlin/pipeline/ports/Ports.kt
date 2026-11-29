@@ -118,7 +118,9 @@ data class TestOutcome(
     val testMethod: String,
     val status: TestStatus,
     val durationMs: Long,
-    val failureMessage: String? = null
+    val failureMessage: String? = null,
+    /** JUnit `<failure type="...">` / `<error type="...">`, kept separate from the message. */
+    val failureType: String? = null
 )
 
 data class TestRunResult(

@@ -400,6 +400,7 @@ internal fun parseTestXml(file: File): List<TestOutcome> {
         val timeMs = node.getAttribute("time").toDoubleOrNull()?.let { (it * 1000).toLong() } ?: 0L
         var status = TestStatus.PASSED
         var failureMessage: String? = null
+        var failureType: String? = null
         val children = node.childNodes
         for (j in 0 until children.length) {
             val child = children.item(j) as? Element ?: continue
@@ -407,10 +408,12 @@ internal fun parseTestXml(file: File): List<TestOutcome> {
                 "failure" -> {
                     status = TestStatus.FAILED
                     failureMessage = child.getAttribute("message").ifEmpty { child.textContent.trim() }
+                    failureType = child.getAttribute("type").ifEmpty { null }
                 }
                 "error" -> {
                     status = TestStatus.ERROR
                     failureMessage = child.getAttribute("message").ifEmpty { child.textContent.trim() }
+                    failureType = child.getAttribute("type").ifEmpty { null }
                 }
                 "skipped" -> status = TestStatus.SKIPPED
             }
@@ -421,7 +424,8 @@ internal fun parseTestXml(file: File): List<TestOutcome> {
                 testMethod = method,
                 status = status,
                 durationMs = timeMs,
-                failureMessage = failureMessage?.take(4000)
+                failureMessage = failureMessage?.take(4000),
+                failureType = failureType?.take(400)
             )
         )
     }

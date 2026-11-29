@@ -159,8 +159,8 @@ class StopAfterTest {
     }
 
     @Test
-    fun `preflight is off unless enabled`() {
-        assertFalse(pipeline.config.ProjectConfig().preflight.enabled)
+    fun `preflight is enabled by default`() {
+        assertTrue(pipeline.config.ProjectConfig().preflight.enabled)
     }
 
     @Test

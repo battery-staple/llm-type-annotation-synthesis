@@ -196,6 +196,9 @@ CREATE TABLE IF NOT EXISTS test_runs (
     success BOOLEAN NOT NULL DEFAULT 0,
     timed_out BOOLEAN NOT NULL DEFAULT 0,
     reported_failed_count INTEGER NOT NULL DEFAULT 0,
+    -- Test task failed because the environment could not link/initialize the
+    -- tests, so the failure says nothing about the program under test.
+    linkage_failure BOOLEAN NOT NULL DEFAULT 0,
     xml_path TEXT,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
@@ -320,6 +323,8 @@ CREATE TABLE IF NOT EXISTS test_executions (
     status TEXT NOT NULL,
     duration_ms INTEGER NOT NULL,
     failure_message TEXT,
+    -- JUnit failure/error type, often the only place a linkage error appears.
+    failure_type TEXT,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -469,10 +474,11 @@ WITH latest_final_checker AS (
     WHERE rn = 1
 ),
 latest_regression_run AS (
-    SELECT run_id, test_run_id, success, tests_found, compile_failed, timed_out, reported_failed_count
+    SELECT run_id, test_run_id, success, tests_found, compile_failed, timed_out, reported_failed_count,
+           linkage_failure
     FROM (
         SELECT run_id, test_run_id, success, tests_found, compile_failed, timed_out,
-               reported_failed_count, attempt_number,
+               reported_failed_count, linkage_failure, attempt_number,
                ROW_NUMBER() OVER (
                    PARTITION BY run_id
                    ORDER BY attempt_number DESC, created_at DESC, test_run_id DESC
@@ -483,10 +489,11 @@ latest_regression_run AS (
     WHERE rn = 1
 ),
 latest_suite_run AS (
-    SELECT run_id, test_run_id, success, tests_found, compile_failed, timed_out, reported_failed_count
+    SELECT run_id, test_run_id, success, tests_found, compile_failed, timed_out, reported_failed_count,
+           linkage_failure
     FROM (
         SELECT run_id, test_run_id, success, tests_found, compile_failed, timed_out,
-               reported_failed_count, attempt_number,
+               reported_failed_count, linkage_failure, attempt_number,
                ROW_NUMBER() OVER (
                    PARTITION BY run_id
                    ORDER BY attempt_number DESC, created_at DESC, test_run_id DESC
@@ -496,17 +503,53 @@ latest_suite_run AS (
     )
     WHERE rn = 1
 ),
+-- Legacy rows predate the linkage_failure flag, so also inspect the failure
+-- messages and types that are already persisted for verification executions.
+-- Only the latest attempt of each suite counts, matching latest_regression_run
+-- and latest_suite_run: a stale linkage error must not poison a clean retry.
+linkage_failures AS (
+    SELECT DISTINCT latest.run_id, latest.test_run_id
+    FROM (
+        SELECT run_id, test_run_id FROM latest_regression_run
+        UNION ALL
+        SELECT run_id, test_run_id FROM latest_suite_run
+    ) latest
+    JOIN test_executions te ON te.test_run_id = latest.test_run_id
+    WHERE
+        te.failure_message LIKE '%NoClassDefFoundError%' OR
+        te.failure_message LIKE '%ClassNotFoundException%' OR
+        te.failure_message LIKE '%UnsatisfiedLinkError%' OR
+        te.failure_message LIKE '%ExceptionInInitializerError%' OR
+        te.failure_message LIKE '%NoSuchMethodError%' OR
+        te.failure_message LIKE '%NoSuchFieldError%' OR
+        te.failure_message LIKE '%AbstractMethodError%' OR
+        te.failure_message LIKE '%IncompatibleClassChangeError%' OR
+        te.failure_message LIKE '%LinkageError%' OR
+        te.failure_type LIKE '%NoClassDefFoundError%' OR
+        te.failure_type LIKE '%ClassNotFoundException%' OR
+        te.failure_type LIKE '%UnsatisfiedLinkError%' OR
+        te.failure_type LIKE '%ExceptionInInitializerError%' OR
+        te.failure_type LIKE '%NoSuchMethodError%' OR
+        te.failure_type LIKE '%NoSuchFieldError%' OR
+        te.failure_type LIKE '%AbstractMethodError%' OR
+        te.failure_type LIKE '%IncompatibleClassChangeError%' OR
+        te.failure_type LIKE '%LinkageError%'
+),
 regression AS (
     SELECT lr.run_id,
+           lr.test_run_id AS test_run_id,
            lr.success AS run_success,
            lr.tests_found AS tests_found,
            lr.compile_failed AS compile_failed,
            lr.timed_out AS timed_out,
            lr.reported_failed_count AS reported_failed_count,
+           lr.linkage_failure AS linkage_failure,
            COUNT(te.execution_id) AS result_rows,
            CASE
                WHEN lr.tests_found = 0 OR lr.compile_failed = 1 OR lr.timed_out = 1
                     OR (lr.success = 0 AND lr.reported_failed_count = 0)
+                    OR lr.linkage_failure = 1
+                    OR lr.test_run_id IN (SELECT test_run_id FROM linkage_failures)
                     OR COUNT(te.execution_id) = 0 THEN NULL
                WHEN COUNT(*) FILTER (WHERE te.status IN ('FAILED', 'ERROR')) > 0 THEN 0
                WHEN COUNT(*) FILTER (WHERE te.status = 'PASSED') > 0 THEN 1
@@ -515,22 +558,24 @@ regression AS (
     FROM latest_regression_run lr
     LEFT JOIN test_executions te
       ON te.test_run_id = lr.test_run_id AND te.is_regression_test = 1
-    GROUP BY lr.run_id, lr.success, lr.tests_found, lr.compile_failed, lr.timed_out, lr.reported_failed_count
+    GROUP BY lr.run_id, lr.test_run_id, lr.success, lr.tests_found, lr.compile_failed, lr.timed_out, lr.reported_failed_count, lr.linkage_failure
 ),
 unit AS (
     SELECT ls.run_id,
+           ls.test_run_id AS test_run_id,
            ls.success AS run_success,
            ls.tests_found AS tests_found,
            ls.compile_failed AS compile_failed,
            ls.timed_out AS timed_out,
            ls.reported_failed_count AS reported_failed_count,
+           ls.linkage_failure AS linkage_failure,
            COUNT(*) FILTER (WHERE te.status IN ('PASSED', 'FAILED', 'ERROR')) AS executed,
            COUNT(*) FILTER (WHERE te.status IN ('FAILED', 'ERROR')) AS failed,
            COUNT(*) FILTER (WHERE te.status = 'SKIPPED') AS skipped
     FROM latest_suite_run ls
     LEFT JOIN test_executions te
       ON te.test_run_id = ls.test_run_id AND te.is_regression_test = 0
-    GROUP BY ls.run_id, ls.success, ls.tests_found, ls.compile_failed, ls.timed_out, ls.reported_failed_count
+    GROUP BY ls.run_id, ls.test_run_id, ls.success, ls.tests_found, ls.compile_failed, ls.timed_out, ls.reported_failed_count, ls.linkage_failure
 )
 SELECT
     r.run_id,
@@ -548,6 +593,8 @@ SELECT
     fc.error_count AS remaining_type_errors,
     CASE
         WHEN u.executed > 0 AND u.tests_found > 0 AND u.compile_failed = 0 AND u.timed_out = 0
+             AND u.linkage_failure = 0
+             AND u.test_run_id NOT IN (SELECT test_run_id FROM linkage_failures)
              AND (u.run_success = 1 OR u.reported_failed_count > 0 OR reg.reg_test_passed = 0)
         THEN (u.failed = 0)
         ELSE NULL
@@ -567,16 +614,20 @@ SELECT
              OR reg.result_rows = 0
              OR reg.compile_failed = 1
              OR reg.timed_out = 1
+             OR reg.linkage_failure = 1
              OR (reg.run_success = 0 AND reg.reported_failed_count = 0)
              THEN 'verification_missing'
         WHEN r.verification_scope = 'full_suite'
              AND (
                  u.tests_found IS NULL OR u.tests_found = 0 OR
                  u.executed IS NULL OR u.executed = 0 OR
-                 u.compile_failed = 1 OR u.timed_out = 1 OR
+                 u.compile_failed = 1 OR u.timed_out = 1 OR u.linkage_failure = 1 OR
                  (u.run_success = 0 AND u.reported_failed_count = 0 AND reg.reg_test_passed = 1)
              )
              THEN 'verification_missing'
+        -- Linkage/initialization errors are unusable evidence, never a
+        -- substantive suite or runtime verdict.
+        WHEN lf.run_id IS NOT NULL THEN 'verification_missing'
         WHEN fc.error_count > 0 THEN 'fixer_incomplete'
         WHEN r.verification_scope = 'full_suite' AND u.failed > 0 THEN 'suite_failure'
         WHEN r.verification_scope = 'regression_only'
@@ -593,7 +644,8 @@ SELECT
 FROM evaluation_runs r
 LEFT JOIN latest_final_checker fc ON r.run_id = fc.run_id
 LEFT JOIN regression reg ON r.run_id = reg.run_id
-LEFT JOIN unit u ON r.run_id = u.run_id;
+LEFT JOIN unit u ON r.run_id = u.run_id
+LEFT JOIN linkage_failures lf ON r.run_id = lf.run_id;
 
 ${STEP_SUMMARIES_VIEW_DDL}
 """

@@ -293,6 +293,10 @@ class AutomatedTriageStageTest {
             assertTrue(fullDiff.readText().contains("return 2"))
             assertTrue(fullDiff.readText().contains("testFix"))
             assertTrue(res.artifactsManifest!!.artifacts.any { it.path == ArtifactNames.COMMIT_DIFF })
+            // Even a discard bundle must carry both derived artifacts: its
+            // cache key commits to the support patch bytes.
+            assertTrue(res.bundleDir!!.resolve(ArtifactNames.TEST_SUPPORT_PATCH).isFile)
+            assertTrue(res.artifactsManifest!!.artifacts.any { it.path == ArtifactNames.TEST_SUPPORT_PATCH })
         } finally {
             tmp.deleteRecursively()
         }
