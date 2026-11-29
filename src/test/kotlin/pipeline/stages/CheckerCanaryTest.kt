@@ -336,6 +336,37 @@ class CheckerCanaryTest {
         assertNull(result.problem)
     }
 
+    @Test
+    fun `purity canary requires the exact assign-field diagnostic`() = withFakeChecker(
+        diagnostics = "SynthesisCheckerCanaryPurity.java:7: error: [purity.not.deterministic.not.sideeffectfree.assign.field] field assignment not allowed in deterministic side-effect-free method\n",
+        exitCode = 1,
+    ) { fixture ->
+        val result = CheckerCanary.runPurityCanary(
+            checkerHome = fixture.home,
+            checkerQualJar = fixture.qualJar,
+            javaHome = fixture.fakeJdk.home.absolutePath,
+        )
+        assertTrue(result.passed, result.problem ?: result.output)
+        assertNull(result.problem)
+        assertTrue(fixture.fakeJdk.recordedArgs().contains("-AcheckPurityAnnotations"))
+        assertTrue(fixture.fakeJdk.recordedArgs().any { it.contains("org.checkerframework.framework.util.PurityChecker") })
+        assertFalse(fixture.fakeJdk.recordedArgs().any { it.startsWith("-Aquals=") })
+    }
+
+    @Test
+    fun `purity canary rejects echoed categories and missing diagnostics`() = withFakeChecker(
+        diagnostics = "note: [purity.not.deterministic.not.sideeffectfree.assign.field] echoed in a note\n",
+        exitCode = 1,
+    ) { fixture ->
+        val result = CheckerCanary.runPurityCanary(
+            checkerHome = fixture.home,
+            checkerQualJar = fixture.qualJar,
+            javaHome = fixture.fakeJdk.home.absolutePath,
+        )
+        assertFalse(result.passed)
+        assertNotNull(result.problem)
+    }
+
     private inline fun withFakeChecker(
         diagnostics: String = "",
         exitCode: Int = 0,

@@ -3,6 +3,8 @@ package pipeline.stages
 import com.github.javaparser.StaticJavaParser
 import com.github.javaparser.ast.CompilationUnit
 import com.github.javaparser.ast.body.AnnotationDeclaration
+import com.github.javaparser.ast.body.ClassOrInterfaceDeclaration
+import com.github.javaparser.ast.body.MethodDeclaration
 import com.github.javaparser.ast.expr.AnnotationExpr
 import com.github.javaparser.ast.expr.MarkerAnnotationExpr
 import com.github.javaparser.ast.expr.NormalAnnotationExpr
@@ -16,6 +18,7 @@ import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.JsonElement
 import pipeline.config.BuildSection
 import pipeline.config.EffectiveFreedomPolicy
+import pipeline.config.GuardTemplateCatalog
 import pipeline.db.AgentTurnRecord
 import pipeline.db.AnnotationPlacementRecord
 import pipeline.db.LlmInvocationRecord
@@ -89,6 +92,18 @@ internal fun polymorphicRulesSection(policy: EffectiveFreedomPolicy): String =
     } else {
         "\n\n## Polymorphic qualifiers\n\n" +
             policy.promptVariables().getValue("polymorphic_rules") + "\n"
+    }
+
+/**
+ * Level 4 certified-guard rules, appended after rendering. Empty at L0-L3 so
+ * the shared template and lower-level prompts stay byte-identical.
+ */
+internal fun guardTemplateRulesSection(policy: EffectiveFreedomPolicy): String =
+    if (!policy.enabled("certified_guard_templates")) {
+        ""
+    } else {
+        "\n\n## Certified guard templates\n\n" +
+            policy.promptVariables().getValue("guard_template_rules") + "\n"
     }
 
 object TelemetryIds {
@@ -308,7 +323,11 @@ object QualifierValidator {
     /** Annotation-only sources are checked only while that restriction is enabled. */
     fun validatePureMarkerSources(sourceDir: File, policy: EffectiveFreedomPolicy): List<String> {
         if (!sourceDir.isDirectory) return listOf("custom_quals_src/ is missing")
-        if (!policy.enabled("annotation_only_sources")) return emptyList()
+        val annotationOnly = policy.enabled("annotation_only_sources")
+        // The restriction is lifted at L3/L4 by the ceiling-rank comparison, but
+        // helpers are still only admissible when a feature explicitly permits
+        // them. Otherwise L3 would silently become a general-helper level.
+        if (!annotationOnly && policy.enabled("certified_guard_templates")) return emptyList()
         val problems = mutableListOf<String>()
         val files = sourceDir.walkTopDown().filter { it.isFile && it.extension == "java" }.toList()
         if (files.isEmpty()) problems += "custom_quals_src/ contains no Java sources"
@@ -320,7 +339,11 @@ object QualifierValidator {
             if (cu.types.isEmpty()) problems += "${file.name}: contains no type declarations"
             cu.types.forEach { type ->
                 if (type !is AnnotationDeclaration) {
-                    problems += "${file.name}: top-level ${type.javaClass.simpleName} '${type.nameAsString}' is not an annotation declaration"
+                    problems += if (annotationOnly) {
+                        "${file.name}: top-level ${type.javaClass.simpleName} '${type.nameAsString}' is not an annotation declaration"
+                    } else {
+                        "${file.name}: helper declarations require the certified_guard_templates feature"
+                    }
                 } else {
                     if (type.members.isNotEmpty()) {
                         problems += "${file.name}: annotation '${type.nameAsString}' declares members; " +
@@ -331,6 +354,52 @@ object QualifierValidator {
         }
         return problems
     }
+
+    /**
+     * Level 4 admits helper declarations only when they are harness-certified
+     * guard templates: one `CertifiedGuards` class, one pure method, and a body
+     * exactly matching a registered template. Arbitrary helper code is rejected.
+     */
+    fun validateCertifiedHelpers(sourceDir: File, policy: EffectiveFreedomPolicy): List<String> {
+        if (!policy.enabled("certified_guard_templates")) return emptyList()
+        if (!sourceDir.isDirectory) return listOf("custom_quals_src/ is missing")
+        val allowedBodies = GuardTemplateCatalog.templates.map { it.body }.toSet()
+        val problems = mutableListOf<String>()
+        sourceDir.walkTopDown().filter { it.isFile && it.extension == "java" }.forEach { file ->
+            val cu = runCatching { StaticJavaParser.parse(file) }.getOrElse {
+                problems += "${file.name}: parse error: ${it.message}"
+                return@forEach
+            }
+            cu.types.filterIsInstance<ClassOrInterfaceDeclaration>().forEach { type ->
+                if (type.nameAsString != "CertifiedGuards") {
+                    problems += "${file.name}: helper class '${type.nameAsString}' is not a certified guard template"
+                    return@forEach
+                }
+                val methods = type.methods
+                if (methods.size != 1) {
+                    problems += "${file.name}: certified guards must declare exactly one helper method"
+                    return@forEach
+                }
+                val method: MethodDeclaration = methods.single()
+                val annotations = method.annotations.map { it.nameAsString.substringAfterLast('.') }.toSet()
+                if (!annotations.containsAll(setOf("Pure", "SideEffectFree"))) {
+                    problems += "${file.name}: certified helper must be @Pure and @SideEffectFree"
+                }
+                val body = method.body.map { block -> block.statements.joinToString(" ") { it.toString() } }.orElse("")
+                if (body !in allowedBodies) {
+                    problems += "${file.name}: helper body is not an instantiated certified template"
+                }
+            }
+        }
+        return problems
+    }
+
+    fun certifiedHelperCount(sourceDir: File, policy: EffectiveFreedomPolicy): Int =
+        if (!policy.enabled("certified_guard_templates") || !sourceDir.isDirectory) 0 else
+            sourceDir.walkTopDown().filter { it.isFile && it.extension == "java" }.sumOf { file ->
+                runCatching { StaticJavaParser.parse(file).types.count { it is ClassOrInterfaceDeclaration } }
+                    .getOrDefault(0)
+            }
 
     /**
      * Helpers are not admissible while annotation-only sources are enforced.

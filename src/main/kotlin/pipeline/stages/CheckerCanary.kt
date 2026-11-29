@@ -286,6 +286,107 @@ object CheckerCanary {
     }
 
     /**
+     * Proves that the pinned Checker Framework actually enforces purity annotations.
+     *
+     * Purity evidence is deliberately narrow: the exact diagnostic category for a
+     * field assignment inside a @Pure/@SideEffectFree method. Like the other
+     * inverted canaries, a genuine diagnostic exits nonzero, so no `exitCode != 0`
+     * failure rule is applied. This proves the processor/flag are live; it does not
+     * prove the purity of synthesized helpers, which is guaranteed by the certified
+     * template digest instead.
+     */
+    fun runPurityCanary(
+        checkerHome: File,
+        checkerQualJar: File,
+        javaHome: String? = null,
+        timeoutSeconds: Long = DEFAULT_TIMEOUT_SECONDS,
+    ): CheckerCanaryResult {
+        val checkerJar = File(checkerHome, "checker/dist/checker.jar")
+        if (!checkerJar.isFile) {
+            return CheckerCanaryResult(
+                invoked = false,
+                exitCode = -1,
+                output = "",
+                problem = "purity canary could not start: checker JAR ${checkerJar.absolutePath} is missing",
+                harnessFailure = true,
+            )
+        }
+        val java = javaExecutable(javaHome)
+            ?: return CheckerCanaryResult(
+                invoked = false,
+                exitCode = -1,
+                output = "",
+                problem = "purity canary could not start: Java executable is missing or not executable",
+                harnessFailure = true,
+            )
+        val workDir = Files.createTempDirectory("synthesis-purity-canary-").toFile()
+        return try {
+            val source = workDir.resolve("SynthesisCheckerCanaryPurity.java")
+            source.writeText(
+                """
+                // Harness-side purity canary; never published as part of the bundle.
+                import org.checkerframework.dataflow.qual.Pure;
+                import org.checkerframework.dataflow.qual.SideEffectFree;
+                final class SynthesisCheckerCanaryPurity {
+                    private static int changed;
+                    @Pure @SideEffectFree
+                    static boolean impure() { changed = 1; return changed == 1; }
+                }
+                """.trimIndent(),
+            )
+            val classesDir = workDir.resolve("classes").also { it.mkdirs() }
+            val command = listOf(
+                java.absolutePath,
+                "-jar", checkerJar.absolutePath,
+                "-cp", checkerQualJar.absolutePath,
+                "-processor", "org.checkerframework.framework.util.PurityChecker",
+                "-AcheckPurityAnnotations",
+                "-d", classesDir.absolutePath,
+                source.absolutePath,
+            )
+            val result = try {
+                Processes.run(command, workDir, timeoutSeconds = timeoutSeconds)
+            } catch (t: Throwable) {
+                return CheckerCanaryResult(
+                    invoked = false,
+                    exitCode = -1,
+                    output = "",
+                    problem = "purity canary could not start: invocation threw: ${t.message}",
+                    harnessFailure = true,
+                )
+            }
+            val output = result.output
+            val expected = "purity.not.deterministic.not.sideeffectfree.assign.field"
+            val observed = output.lineSequence().mapNotNull { raw ->
+                val match = checkerDiagnosticPattern.matchEntire(raw.trim()) ?: return@mapNotNull null
+                val (_, _, _, category, _) = match.destructured
+                category.takeIf { it == expected }
+            }.toSet()
+            val generic = firstGenericCompileError(output) { line ->
+                checkerDiagnosticPattern.matchEntire(line.trim()) != null
+            }
+            val problem = when {
+                result.timedOut -> "purity canary timed out after ${timeoutSeconds}s"
+                outputShowsCheckerCrash(output) -> "purity canary crashed: ${output.take(2000)}"
+                !outputShowsCheckerCrash(output) && launcherFailurePattern.containsMatchIn(output) ->
+                    "purity canary could not start: ${output.take(2000)}"
+                generic != null -> "purity canary compile error: ${generic.take(500)}"
+                observed.isEmpty() -> "purity canary did not observe $expected; output: ${output.take(1000)}"
+                else -> null
+            }
+            CheckerCanaryResult(
+                invoked = !launcherFailurePattern.containsMatchIn(output),
+                exitCode = result.exitCode,
+                output = output,
+                problem = problem,
+                harnessFailure = !outputShowsCheckerCrash(output) && launcherFailurePattern.containsMatchIn(output),
+            )
+        } finally {
+            runCatching { workDir.deleteRecursively() }
+        }
+    }
+
+    /**
      * Proves a declarative polymorphic qualifier is actually active in Checker.
      *
      * The generated source declares a poly identity method, calls it once in a

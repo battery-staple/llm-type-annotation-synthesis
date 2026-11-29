@@ -409,7 +409,10 @@ class SynthesisDecisionTest {
         val enforced = EffectiveFreedomPolicy(FreedomLevel.LEVEL_0, emptyMap())
         val relaxed = EffectiveFreedomPolicy(
             FreedomLevel.LEVEL_1,
-            mapOf("annotation_only_sources" to FeatureLevel.LEVEL_0),
+            mapOf(
+                "annotation_only_sources" to FeatureLevel.LEVEL_0,
+                "certified_guard_templates" to FeatureLevel.LEVEL_1,
+            ),
         )
         assertTrue(QualifierValidator.validatePureMarkerSources(dir, enforced).any { it.contains("not an annotation") })
         assertTrue(QualifierValidator.validatePureMarkerSources(dir, relaxed).isEmpty())

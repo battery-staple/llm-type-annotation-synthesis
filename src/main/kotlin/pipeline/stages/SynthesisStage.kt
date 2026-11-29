@@ -21,6 +21,7 @@ import pipeline.cas.CasEngine
 import pipeline.cas.StageArtifactWriter
 import pipeline.cas.createJarFromDirectory
 import pipeline.config.EffectiveFreedomPolicy
+import pipeline.config.GuardTemplateCatalog
 import pipeline.db.CompilationEventRecord
 import pipeline.db.DiscardCheck
 import pipeline.db.QualifierRecord
@@ -214,7 +215,7 @@ class SynthesisStage(
                 "builtin_checker_name" to builtinChecker.displayName,
                 "polymorphic_rules" to policyVars.getValue("polymorphic_rules"),
             ) + policyVars,
-        ) + polymorphicRulesSection(policy)
+        ) + polymorphicRulesSection(policy) + guardTemplateRulesSection(policy)
 
         val fullTranscript = state.fullTranscript
         val compilationEvents = state.compilationEvents
@@ -374,6 +375,7 @@ class SynthesisStage(
         val guideFile = workspace.resolve(ArtifactNames.PLACEMENT_GUIDE)
         val guide = PlacementGuideParser.parse(guideFile.readText())
         val helpersCount = QualifierValidator.helperCount(sourcesWorkspace, policy)
+        val templateHelpersCount = QualifierValidator.certifiedHelperCount(sourcesWorkspace, policy)
 
         val stagingJar = stagingDir.resolve(ArtifactNames.CUSTOM_QUALS_JAR)
         val stagedSrc = stagingDir.resolve(ArtifactNames.CUSTOM_QUALS_SRC_DIR)
@@ -408,6 +410,10 @@ class SynthesisStage(
                     put("agent_steps", JsonPrimitive(stepsTaken))
                     put("qualifiers_count", JsonPrimitive(qualifierNames.size))
                     put("helpers_count", JsonPrimitive(helpersCount))
+                    if (policy.enabled("certified_guard_templates")) {
+                        put("template_helpers_count", JsonPrimitive(templateHelpersCount))
+                        put("guard_template_digest", JsonPrimitive(GuardTemplateCatalog.digest()))
+                    }
                 },
             ),
         )
@@ -436,6 +442,10 @@ class SynthesisStage(
                     )
                     put("qualifiers_count", JsonPrimitive(qualifierNames.size))
                     put("helpers_count", JsonPrimitive(helpersCount))
+                    if (policy.enabled("certified_guard_templates")) {
+                        put("template_helpers_count", JsonPrimitive(templateHelpersCount))
+                        put("guard_template_digest", JsonPrimitive(GuardTemplateCatalog.digest()))
+                    }
                     put("policy_rule_count", JsonPrimitive(guide.totalRules))
                     put(
                         "rule_counts_by_category",
@@ -544,6 +554,7 @@ class SynthesisStage(
                         "under custom_quals_src/"
                 } else {
                     problems += QualifierValidator.validatePureMarkerSources(sourcesWorkspace, policy)
+                    problems += QualifierValidator.validateCertifiedHelpers(sourcesWorkspace, policy)
                     problems += QualifierValidator.validateTypeUseLattice(sourcesWorkspace, policy)
                     val stagingJar = stagingDir.resolve(ArtifactNames.CUSTOM_QUALS_JAR)
                     val classpath = if (checkerQualJar.isFile) listOf(checkerQualJar) else emptyList()
@@ -754,6 +765,51 @@ class SynthesisStage(
                                         polyCanary.problem?.let { problems += it }
                                     }
                                 }
+                            }
+
+                            // Level 4: prove that purity annotations are actually
+                            // enforced by the pinned Checker Framework before a
+                            // certified helper jar is accepted. This is a liveness
+                            // check; helper correctness comes from the template digest.
+                            if (policy.enabled("certified_guard_templates")) {
+                                val purityCanary = runCatching {
+                                    CheckerCanary.runPurityCanary(
+                                        checkerHome = File(ctx.config.environment.checkerFrameworkHome),
+                                        checkerQualJar = checkerQualJar,
+                                        javaHome = ctx.config.environment.javaHome,
+                                    )
+                                }.getOrElse { error ->
+                                    CheckerCanaryResult(
+                                        invoked = false,
+                                        exitCode = -1,
+                                        output = "",
+                                        problem = "purity canary could not start: invocation threw: ${error.message}",
+                                        harnessFailure = true,
+                                    )
+                                }
+                                compilationEvents += CompilationEventRecord(
+                                    TelemetryIds.id(),
+                                    ctx.runId,
+                                    ctx.stepId,
+                                    null,
+                                    "synthesis_purity_canary",
+                                    attempt,
+                                    purityCanary.exitCode,
+                                    buildString {
+                                        append("purity canary invoked=${purityCanary.invoked} ")
+                                        append("exit=${purityCanary.exitCode}")
+                                        if (purityCanary.problem != null) append("\nproblem=${purityCanary.problem}")
+                                        else append("\n${purityCanary.output.take(1500)}")
+                                    }.take(4000),
+                                    sessionIndex = attempt,
+                                )
+                                if (purityCanary.harnessFailure) {
+                                    val message = "purity canary harness failure: " +
+                                        (purityCanary.problem ?: purityCanary.output.take(500))
+                                    logger.error { message }
+                                    throw StageHaltException(message)
+                                }
+                                purityCanary.problem?.let { problems += it }
                             }
                         }
                     }
