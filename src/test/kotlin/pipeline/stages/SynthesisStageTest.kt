@@ -207,6 +207,40 @@ class SynthesisStageTest {
     }
 
     @Test
+    fun `level 3 polymorphic qualifier runs the polymorphism canary`() = runBlocking {
+        withFixture(
+            AllowedCheckers.CUSTOM_ONLY,
+            freedomLevel = FreedomLevel.LEVEL_3,
+            sourcesWriter = ::writePolySources,
+        ) { fixture ->
+            val result = fixture.stage.execute(fixture.context, SynthesisInput(bug))
+            assertIs<StageResult.Success<SynthesizedLattice>>(result)
+            assertTrue(
+                fixture.database.projections.single().compilationEvents.any {
+                    it.stage == "synthesis_polymorphism_canary"
+                },
+                "the polymorphism canary must run when the feature is enabled and the custom arm succeeds",
+            )
+        }
+    }
+
+    @Test
+    fun `polymorphism canary is not run at level 2`() = runBlocking {
+        withFixture(
+            AllowedCheckers.CUSTOM_ONLY,
+            sourcesWriter = ::writePolySources,
+        ) { fixture ->
+            val result = fixture.stage.execute(fixture.context, SynthesisInput(bug))
+            assertIs<StageResult.TransientFailure>(result)
+            assertTrue(
+                fixture.database.projections.single().compilationEvents.none {
+                    it.stage == "synthesis_polymorphism_canary"
+                },
+            )
+        }
+    }
+
+    @Test
     fun `builtin decision rejects custom qualifier sources`() = runBlocking {
         withFixture(AllowedCheckers.BUILTIN_ONLY, customDecision = false) { fixture ->
             val result = fixture.stage.execute(fixture.context, SynthesisInput(bug))
@@ -293,6 +327,7 @@ class SynthesisStageTest {
         canaryScript: String? = null,
         retrySessions: Int? = null,
         freedomLevel: FreedomLevel = FreedomLevel.LEVEL_0,
+        featureLevels: Map<String, String> = emptyMap(),
         sourcesWriter: ((File) -> Unit)? = null,
         block: suspend (Fixture) -> Unit,
     ) {
@@ -321,6 +356,9 @@ class SynthesisStageTest {
                         append("    echo 'SynthesisCheckerCanaryContracts.java:5: error: [contracts.precondition] p'\n")
                         append("    echo 'SynthesisCheckerCanaryContracts.java:8: error: [contracts.postcondition] p'\n")
                         append("    echo 'SynthesisCheckerCanaryContracts.java:11: error: [contracts.conditional.postcondition] p'\n")
+                        append("    exit 1;;\n")
+                        append("  *SynthesisCheckerCanaryPoly.java*)\n")
+                        append("    echo 'SynthesisCheckerCanaryPoly.java:9: error: [assignment] incompatible types'\n")
                         append("    exit 1;;\n")
                         append("esac\n")
                         append(canaryScript ?: "exit 0")
@@ -355,6 +393,7 @@ class SynthesisStageTest {
                     allowedCheckers = allowed,
                     retrySessions = retrySessions ?: base.synthesis.retrySessions,
                     freedomLevel = freedomLevel,
+                    featureLevels = featureLevels,
                 ),
             )
             val context = RunContext(
@@ -432,6 +471,49 @@ class SynthesisStageTest {
             @Retention(RetentionPolicy.RUNTIME)
             @SubtypeOf(Root.class)
             public @interface Child {}
+            """.trimIndent(),
+        )
+    }
+
+    private fun writePolySources(cwd: File) {
+        val dir = cwd.resolve("custom_quals_src")
+        dir.mkdirs()
+        val header = """
+            package demo.qual;
+            import java.lang.annotation.ElementType;
+            import java.lang.annotation.Retention;
+            import java.lang.annotation.RetentionPolicy;
+            import java.lang.annotation.Target;
+            import org.checkerframework.framework.qual.DefaultQualifierInHierarchy;
+            import org.checkerframework.framework.qual.PolymorphicQualifier;
+            import org.checkerframework.framework.qual.SubtypeOf;
+        """.trimIndent()
+        dir.resolve("Root.java").writeText(
+            """
+            $header
+            @Target(ElementType.TYPE_USE)
+            @Retention(RetentionPolicy.RUNTIME)
+            @DefaultQualifierInHierarchy
+            @SubtypeOf({})
+            public @interface Root {}
+            """.trimIndent(),
+        )
+        dir.resolve("Bottom.java").writeText(
+            """
+            $header
+            @Target(ElementType.TYPE_USE)
+            @Retention(RetentionPolicy.RUNTIME)
+            @SubtypeOf(Root.class)
+            public @interface Bottom {}
+            """.trimIndent(),
+        )
+        dir.resolve("Poly.java").writeText(
+            """
+            $header
+            @PolymorphicQualifier(Root.class)
+            @Target({ElementType.TYPE_USE, ElementType.TYPE_PARAMETER})
+            @Retention(RetentionPolicy.RUNTIME)
+            public @interface Poly {}
             """.trimIndent(),
         )
     }

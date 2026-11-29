@@ -12,6 +12,7 @@ import kotlin.test.assertTrue
 class CheckerCanaryTest {
     private val processor = "org.checkerframework.common.subtyping.SubtypingChecker"
     private val qualifier = Fqcn("demo.qual.PolicySignal")
+    private val poly = Fqcn("demo.qual.Poly")
 
     private class CanaryFixture(
         val root: File,
@@ -221,6 +222,118 @@ class CheckerCanaryTest {
         assertFalse(result.passed)
         assertNotNull(result.problem)
         assertTrue(result.problem.contains("could not start"), result.problem)
+    }
+
+    private fun polyDiagnostics(illTyped: Boolean = true, valid: Boolean = false): String = buildString {
+        if (valid) append("SynthesisCheckerCanaryPoly.java:6: error: [assignment] unexpected valid-call diagnostic\n")
+        if (illTyped) append("SynthesisCheckerCanaryPoly.java:9: error: [assignment] incompatible types\n")
+    }
+
+    private fun runPolyCanary(
+        fixture: CanaryFixture,
+        javaHome: String = fixture.fakeJdk.home.absolutePath,
+    ): CheckerCanaryResult = CheckerCanary.runPolymorphismCanary(
+        checkerHome = fixture.home,
+        customQualsJar = fixture.customJar,
+        checkerQualJar = fixture.qualJar,
+        processor = processor,
+        qualifiers = listOf(Fqcn("demo.qual.Root"), Fqcn("demo.qual.Bottom"), poly),
+        polyQualifier = poly,
+        rootQualifier = Fqcn("demo.qual.Root"),
+        bottomQualifier = Fqcn("demo.qual.Bottom"),
+        javaHome = javaHome,
+    )
+
+    @Test
+    fun `poly canary passes with ill-typed evidence despite a nonzero exit`() = withFakeChecker(
+        diagnostics = polyDiagnostics(),
+        exitCode = 1,
+    ) { fixture ->
+        val result = runPolyCanary(fixture)
+        assertTrue(result.invoked, result.problem ?: result.output)
+        assertFalse(result.harnessFailure)
+        assertEquals(1, result.exitCode)
+        assertNull(result.problem, result.problem ?: result.output)
+        assertTrue(result.passed)
+        val args = fixture.fakeJdk.recordedArgs()
+        assertTrue(args.contains("-Aquals=demo.qual.Root,demo.qual.Bottom,demo.qual.Poly"), args.toString())
+        assertTrue(args.contains("-processor"), args.toString())
+    }
+
+    @Test
+    fun `poly canary fails when the ill-typed diagnostic is missing`() = withFakeChecker(
+        diagnostics = polyDiagnostics(illTyped = false),
+    ) { fixture ->
+        val result = runPolyCanary(fixture)
+        assertFalse(result.passed)
+        assertNotNull(result.problem)
+        assertTrue(result.problem.contains("missing the expected diagnostic"), result.problem)
+    }
+
+    @Test
+    fun `poly canary fails when the valid call is diagnosed`() = withFakeChecker(
+        diagnostics = polyDiagnostics(valid = true),
+        exitCode = 1,
+    ) { fixture ->
+        val result = runPolyCanary(fixture)
+        assertFalse(result.passed)
+        assertNotNull(result.problem)
+        assertTrue(result.problem.contains("valid call"), result.problem)
+    }
+
+    @Test
+    fun `poly canary rejects an echoed source sentinel`() = withFakeChecker(
+        diagnostics = polyDiagnostics() + "${CheckerCanary.POLY_CANARY_SOURCE_SENTINEL}\n",
+        exitCode = 1,
+    ) { fixture ->
+        val result = runPolyCanary(fixture)
+        assertFalse(result.passed)
+        assertNotNull(result.problem)
+        assertTrue(result.problem.contains("echoed"), result.problem)
+    }
+
+    @Test
+    fun `poly canary rejects crash markers even with behavioral evidence`() = withFakeChecker(
+        diagnostics = polyDiagnostics() + "org.checkerframework.javacutil.TypeSystemError: broken hierarchy\n",
+        exitCode = 1,
+    ) { fixture ->
+        val result = runPolyCanary(fixture)
+        assertFalse(result.passed)
+        assertNotNull(result.problem)
+        assertTrue(result.problem.contains("crashed"), result.problem)
+        assertFalse(result.harnessFailure)
+    }
+
+    @Test
+    fun `poly canary rejects generic compile errors`() = withFakeChecker(
+        diagnostics = polyDiagnostics() + "Foo.java:2: error: cannot find symbol\n",
+        exitCode = 1,
+    ) { fixture ->
+        val result = runPolyCanary(fixture)
+        assertFalse(result.passed)
+        assertNotNull(result.problem)
+        assertTrue(result.problem.contains("compile error"), result.problem)
+    }
+
+    @Test
+    fun `poly canary rejects exit codes above one`() = withFakeChecker(
+        diagnostics = polyDiagnostics(),
+        exitCode = 2,
+    ) { fixture ->
+        val rejected = runPolyCanary(fixture)
+        assertFalse(rejected.passed)
+        assertNotNull(rejected.problem)
+        assertTrue(rejected.problem.contains("exited with code 2"), rejected.problem)
+    }
+
+    @Test
+    fun `poly canary accepts a zero exit when evidence is present`() = withFakeChecker(
+        diagnostics = polyDiagnostics(),
+        exitCode = 0,
+    ) { fixture ->
+        val result = runPolyCanary(fixture)
+        assertTrue(result.passed, result.problem ?: result.output)
+        assertNull(result.problem)
     }
 
     private inline fun withFakeChecker(

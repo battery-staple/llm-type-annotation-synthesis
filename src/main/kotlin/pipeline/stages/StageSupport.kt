@@ -74,6 +74,23 @@ object PromptTemplates {
     }
 }
 
+/**
+ * Level 3+ polymorphic-qualifier rules, appended by the stages after the shared
+ * template has been rendered.
+ *
+ * The templates deliberately contain no `{{polymorphic_rules}}` placeholder: at
+ * L0-L2 this section is the empty string, so rendered prompts stay byte-identical
+ * to their pre-Level-3 form. The stage still forwards the variable to the render
+ * map (it is simply not consumed by the template).
+ */
+internal fun polymorphicRulesSection(policy: EffectiveFreedomPolicy): String =
+    if (!policy.enabled("polymorphic_qualifiers")) {
+        ""
+    } else {
+        "\n\n## Polymorphic qualifiers\n\n" +
+            policy.promptVariables().getValue("polymorphic_rules") + "\n"
+    }
+
 object TelemetryIds {
     fun id(): String = UUID.randomUUID().toString()
 }
@@ -172,10 +189,40 @@ data class QualifierInfo(
     val isDefaultQualifier: Boolean,
     val isBottom: Boolean,
     val typeUse: Boolean,
-    val targetType: String = "java.lang.Object"
+    val targetType: String = "java.lang.Object",
+    /** Carries CF's `@PolymorphicQualifier` meta-annotation. */
+    val isPolymorphic: Boolean = false,
+    /** Qualifier named by `@PolymorphicQualifier(...)`, as written in source. */
+    val polymorphicTarget: String? = null,
+    /** Qualifier named by `@QualifierForLiterals(...)`, as written in source. */
+    val qualifierForLiterals: String = "",
 )
 
 object QualifierDiscovery {
+    private const val POLYMORPHIC_QUALIFIER =
+        "org.checkerframework.framework.qual.PolymorphicQualifier"
+    private const val QUALIFIER_FOR_LITERALS =
+        "org.checkerframework.framework.qual.QualifierForLiterals"
+
+    /** Matches a meta-annotation whether imported, simple, or fully qualified. */
+    private fun isNamed(annotation: AnnotationExpr, fqcn: String): Boolean {
+        val simple = fqcn.substringAfterLast('.')
+        val written = annotation.nameAsString
+        return written == fqcn || written == simple || written.endsWith(".$simple")
+    }
+
+    /** Extracts the qualifier class named by a meta-annotation's `value`. */
+    private fun classLiteralValue(annotation: AnnotationExpr): String? {
+        val text = when (annotation) {
+            is SingleMemberAnnotationExpr -> annotation.memberValue.toString()
+            is NormalAnnotationExpr -> annotation.pairs
+                .firstOrNull { it.nameAsString == "value" }?.value?.toString()
+            else -> null
+        } ?: return null
+        return Regex("""([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\.class""")
+            .find(text)?.groupValues?.get(1)
+    }
+
     fun discover(sourceDir: File): List<QualifierInfo> {
         if (!sourceDir.isDirectory) return emptyList()
         val discovered = sourceDir.walkTopDown()
@@ -203,6 +250,12 @@ object QualifierDiscovery {
             val isDefaultQualifier = declaration.annotations.any {
                 it.nameAsString.endsWith("DefaultQualifierInHierarchy")
             }
+            val polymorphicMeta = declaration.annotations.firstOrNull {
+                isNamed(it, POLYMORPHIC_QUALIFIER)
+            }
+            val literalsMeta = declaration.annotations.firstOrNull {
+                isNamed(it, QUALIFIER_FOR_LITERALS)
+            }
             val simple = declaration.nameAsString
             QualifierInfo(
                 fqcn = Fqcn(if (pkg.isEmpty()) simple else "$pkg.$simple"),
@@ -213,7 +266,10 @@ object QualifierDiscovery {
                 isTop = false,
                 isDefaultQualifier = isDefaultQualifier,
                 isBottom = false,
-                typeUse = typeUse
+                typeUse = typeUse,
+                isPolymorphic = polymorphicMeta != null,
+                polymorphicTarget = polymorphicMeta?.let(::classLiteralValue),
+                qualifierForLiterals = literalsMeta?.let(::classLiteralValue) ?: "",
             )
         }
     }
@@ -327,6 +383,16 @@ object QualifierValidator {
     fun validateTypeUseLattice(
         sourceDir: File,
         policy: EffectiveFreedomPolicy,
+    ): List<String> = if (policy.enabled("polymorphic_qualifiers")) {
+        validateTypeUseLatticeWithPolymorphism(sourceDir, policy)
+    } else {
+        validateTypeUseLatticeLegacy(sourceDir, policy)
+    }
+
+    /** Pre-Level-3 lattice checks. Kept byte-for-byte for the disabled feature. */
+    private fun validateTypeUseLatticeLegacy(
+        sourceDir: File,
+        policy: EffectiveFreedomPolicy,
     ): List<String> {
         if (!sourceDir.isDirectory) return listOf("custom_quals_src/ is missing")
         val all = QualifierDiscovery.discover(sourceDir)
@@ -412,6 +478,133 @@ object QualifierValidator {
             unique.forEach { qualifier ->
                 if (!reachesRoot(qualifier, byName, root)) {
                     problems += "@${qualifier.simpleName} does not reach the root qualifier @$root"
+                }
+            }
+        }
+        return problems
+    }
+
+    /**
+     * Level 3+ lattice checks: polymorphic qualifiers live outside the ordinary
+     * `@SubtypeOf` hierarchy. Checker forbids them from carrying `@SubtypeOf`, from
+     * being named in any `@SubtypeOf`, and from being the hierarchy default, but a
+     * declaration must still name a real, non-polymorphic qualifier as its target.
+     * All regular qualifiers keep the single-root/single-bottom/single-default
+     * requirements.
+     */
+    private fun validateTypeUseLatticeWithPolymorphism(
+        sourceDir: File,
+        policy: EffectiveFreedomPolicy,
+    ): List<String> {
+        if (!sourceDir.isDirectory) return listOf("custom_quals_src/ is missing")
+        val all = QualifierDiscovery.discover(sourceDir)
+        if (all.isEmpty()) return listOf("custom_quals_src/ contains no annotation declarations")
+
+        val problems = mutableListOf<String>()
+        all.filterNot { it.typeUse }.forEach {
+            problems += "@${it.simpleName} is missing @Target(ElementType.TYPE_USE)"
+        }
+        val qualifiers = all.filter { it.typeUse }
+        if (qualifiers.isEmpty()) return problems + "no TYPE_USE qualifiers discovered"
+
+        val bySimpleName = qualifiers.groupBy { it.simpleName }
+        bySimpleName.filterValues { it.size > 1 }.keys.forEach {
+            problems += "duplicate qualifier simple name '@$it'; qualifier names must be unique"
+        }
+        val unique = qualifiers.filter { bySimpleName.getValue(it.simpleName).size == 1 }
+        if (unique.isEmpty()) return problems
+
+        val poly = unique.filter { it.isPolymorphic }
+        val regular = unique.filterNot { it.isPolymorphic }
+        val regularByName = regular.associateBy { it.simpleName }
+        val polyNames = poly.map { it.simpleName }.toSet()
+
+        // The regular qualifiers must still form a strict single-root lattice.
+        // A polymorphic qualifier neither declares nor participates in @SubtypeOf.
+        regular.filterNot { it.hasSubtypeOf }.forEach {
+            problems += "@${it.simpleName} is missing @SubtypeOf; every qualifier, including the root, " +
+                "must declare it explicitly (root: @SubtypeOf({}))"
+        }
+        regular.forEach { qualifier ->
+            qualifier.subtypesOf.forEach { parent ->
+                if (parent !in regularByName && parent !in polyNames) {
+                    problems += "@${qualifier.simpleName} declares @SubtypeOf parent '$parent' " +
+                        "that is not a declared qualifier"
+                }
+            }
+        }
+        findCycle(regular, regularByName)?.let { cycle ->
+            problems += "qualifier hierarchy contains a @SubtypeOf cycle: ${cycle.joinToString(" -> ")}"
+        }
+
+        val roots = regular.filter { it.isTop }
+        when {
+            roots.isEmpty() -> problems += "no root qualifier; exactly one qualifier must declare @SubtypeOf({})"
+            roots.size > 1 -> problems += "multiple root qualifiers: " +
+                roots.joinToString(", ") { "@${it.simpleName}" } + "; exactly one is required"
+        }
+
+        val defaults = regular.filter { it.isDefaultQualifier }
+        when {
+            defaults.isEmpty() -> problems += "no default qualifier; exactly one qualifier must be " +
+                "annotated @DefaultQualifierInHierarchy"
+            defaults.size > 1 -> problems += "multiple default qualifiers: " +
+                defaults.joinToString(", ") { "@${it.simpleName}" } + "; exactly one is required"
+        }
+        if (policy.enabled("default_qualifier_must_be_root") && roots.size == 1 && defaults.size == 1 &&
+            roots.single().simpleName != defaults.single().simpleName
+        ) {
+            problems += "root qualifier @${roots.single().simpleName} must also carry " +
+                "@DefaultQualifierInHierarchy; the 'default_qualifier_must_be_root' restriction " +
+                "requires the default to be the lattice root"
+        }
+
+        val parentNames = regular.flatMap { it.subtypesOf }.toSet()
+        val bottoms = regular.filter { it.subtypesOf.isNotEmpty() && it.simpleName !in parentNames }
+        when {
+            bottoms.isEmpty() -> problems += "no bottom qualifier; a strict hierarchy needs exactly one"
+            bottoms.size > 1 -> problems += "multiple bottom qualifiers: " +
+                bottoms.joinToString(", ") { "@${it.simpleName}" } + "; exactly one is required"
+        }
+
+        if (roots.size == 1) {
+            val root = roots.single().simpleName
+            regular.forEach { qualifier ->
+                if (!reachesRoot(qualifier, regularByName, root)) {
+                    problems += "@${qualifier.simpleName} does not reach the root qualifier @$root"
+                }
+            }
+        }
+
+        // Polymorphic-specific constraints, all with distinct error text so a
+        // rejection can be attributed to the new feature rather than the lattice.
+        unique.forEach { qualifier ->
+            qualifier.subtypesOf.filter { it in polyNames }.forEach { parent ->
+                problems += "polymorphic qualifier @$parent must not be named in @SubtypeOf; " +
+                    "it was declared as a parent of @${qualifier.simpleName}"
+            }
+        }
+        poly.forEach { qualifier ->
+            if (qualifier.hasSubtypeOf) {
+                problems += "polymorphic qualifier @${qualifier.simpleName} must not declare @SubtypeOf"
+            }
+            if (qualifier.isDefaultQualifier) {
+                problems += "polymorphic qualifier @${qualifier.simpleName} must not be the default; " +
+                    "@DefaultQualifierInHierarchy belongs to a regular qualifier"
+            }
+            val target = qualifier.polymorphicTarget
+            if (target.isNullOrBlank()) {
+                problems += "polymorphic qualifier @${qualifier.simpleName} must name a qualifier " +
+                    "in @PolymorphicQualifier(...)"
+            } else {
+                val targetSimple = target.substringAfterLast('.')
+                if (targetSimple in polyNames) {
+                    problems += "polymorphic qualifier @${qualifier.simpleName} targets another " +
+                        "polymorphic qualifier '$target'; @PolymorphicQualifier must name a declared " +
+                        "non-polymorphic qualifier"
+                } else if (targetSimple !in regularByName) {
+                    problems += "polymorphic qualifier @${qualifier.simpleName} targets '$target', " +
+                        "which is not a declared non-polymorphic qualifier"
                 }
             }
         }

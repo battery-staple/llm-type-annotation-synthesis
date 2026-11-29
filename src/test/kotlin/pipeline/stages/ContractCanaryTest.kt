@@ -188,6 +188,18 @@ class ContractCanaryTest {
     }
 
     @Test
+    fun `a structured non-contract diagnostic is still a compile error`() = withFakeChecker(
+        diagnostics = contractDiagnostics() +
+            "SynthesisCheckerCanaryContracts.java:12: error: [assignment] incompatible types\n",
+        exitCode = 1,
+    ) { fixture ->
+        val result = runContractCanary(fixture)
+        assertFalse(result.passed)
+        assertNotNull(result.problem)
+        assertTrue(result.problem.contains("compile error"), result.problem)
+    }
+
+    @Test
     fun `launcher failure is a harness failure`() = withFakeChecker(
         diagnostics = "Error: Unable to access jarfile /path with space/checker.jar\n",
         exitCode = 1,

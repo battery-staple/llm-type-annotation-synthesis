@@ -212,8 +212,9 @@ class SynthesisStage(
                 "custom_processor" to ctx.config.checker.processor,
                 "builtin_checker" to builtinChecker.processor,
                 "builtin_checker_name" to builtinChecker.displayName,
+                "polymorphic_rules" to policyVars.getValue("polymorphic_rules"),
             ) + policyVars,
-        )
+        ) + polymorphicRulesSection(policy)
 
         val fullTranscript = state.fullTranscript
         val compilationEvents = state.compilationEvents
@@ -689,6 +690,69 @@ class SynthesisStage(
                                         throw StageHaltException(message)
                                     }
                                     contractCanary.problem?.let { problems += it }
+                                }
+                            }
+
+                            // A declarative poly qualifier can compile yet be silently
+                            // ignored by Checker if it is not advertised in -Aquals or if
+                            // the processor does not support its target. Run a behavioral
+                            // canary whenever the feature is enabled and the custom arm
+                            // compiled successfully; never reuse the ordinary canary's
+                            // `exitCode != 0` rule here.
+                            if (policy.enabled("polymorphic_qualifiers")) {
+                                val polyQualifiers = qualifierInfos.filter { it.isPolymorphic }
+                                if (polyQualifiers.isNotEmpty()) {
+                                    val root = qualifierInfos.singleOrNull { it.isTop }
+                                    val bottom = qualifierInfos.singleOrNull { it.isBottom }
+                                    if (root == null || bottom == null) {
+                                        problems += "polymorphism canary needs exactly one root and one bottom qualifier"
+                                    } else {
+                                        val polyCanary = runCatching {
+                                            CheckerCanary.runPolymorphismCanary(
+                                                checkerHome = File(ctx.config.environment.checkerFrameworkHome),
+                                                customQualsJar = stagingJar,
+                                                checkerQualJar = checkerQualJar,
+                                                processor = decision?.processor ?: ctx.config.checker.processor,
+                                                qualifiers = qualifiers,
+                                                polyQualifier = polyQualifiers.first().fqcn,
+                                                rootQualifier = root.fqcn,
+                                                bottomQualifier = bottom.fqcn,
+                                                javaHome = ctx.config.environment.javaHome,
+                                            )
+                                        }.getOrElse { error ->
+                                            CheckerCanaryResult(
+                                                invoked = false,
+                                                exitCode = -1,
+                                                output = "",
+                                                problem = "polymorphism canary could not start: invocation threw: ${error.message}",
+                                                harnessFailure = true,
+                                            )
+                                        }
+                                        compilationEvents += CompilationEventRecord(
+                                            TelemetryIds.id(),
+                                            ctx.runId,
+                                            ctx.stepId,
+                                            null,
+                                            "synthesis_polymorphism_canary",
+                                            attempt,
+                                            polyCanary.exitCode,
+                                            buildString {
+                                                append("polymorphism canary invoked=${polyCanary.invoked} ")
+                                                append("exit=${polyCanary.exitCode}")
+                                                append("\nquals=${qualifiers.joinToString(",") { it.value }}")
+                                                if (polyCanary.problem != null) append("\nproblem=${polyCanary.problem}")
+                                                else append("\n${polyCanary.output.take(1500)}")
+                                            }.take(4000),
+                                            sessionIndex = attempt,
+                                        )
+                                        if (polyCanary.harnessFailure) {
+                                            val message = "polymorphism canary harness failure: " +
+                                                (polyCanary.problem ?: polyCanary.output.take(500))
+                                            logger.error { message }
+                                            throw StageHaltException(message)
+                                        }
+                                        polyCanary.problem?.let { problems += it }
+                                    }
                                 }
                             }
                         }

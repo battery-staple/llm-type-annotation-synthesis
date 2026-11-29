@@ -43,6 +43,9 @@ data class CheckerCanaryResult(
 object CheckerCanary {
     const val DEFAULT_TIMEOUT_SECONDS: Long = 120L
     private const val CANARY_CLASS_NAME = "SynthesisCheckerCanary"
+    private const val POLY_CANARY_CLASS_NAME = "SynthesisCheckerCanaryPoly"
+    /** In a source comment only: genuine checker output never echoes source text. */
+    const val POLY_CANARY_SOURCE_SENTINEL = "POLY_CANARY_SOURCE_SENTINEL_7F3A2C"
 
     // Java launcher errors: the JVM never reached CheckerMain. Checker crash
     // markers take precedence, so a genuine hierarchy failure stays classified
@@ -283,6 +286,167 @@ object CheckerCanary {
     }
 
     /**
+     * Proves a declarative polymorphic qualifier is actually active in Checker.
+     *
+     * The generated source declares a poly identity method, calls it once in a
+     * type-correct context and once in a deliberately ill-typed context, and
+     * requires a diagnostic on the second call but none on the first. Like the
+     * contract canary, a pass normally exits nonzero, so no `exitCode != 0`
+     * rule is applied: only crash markers, launcher failures, timeouts, echoed
+     * source, generic compile errors, and exit codes above 1 are rejected.
+     */
+    fun runPolymorphismCanary(
+        checkerHome: File,
+        customQualsJar: File,
+        checkerQualJar: File,
+        processor: String,
+        qualifiers: List<Fqcn>,
+        polyQualifier: Fqcn,
+        rootQualifier: Fqcn,
+        bottomQualifier: Fqcn,
+        javaHome: String? = null,
+        timeoutSeconds: Long = DEFAULT_TIMEOUT_SECONDS,
+    ): CheckerCanaryResult {
+        if (qualifiers.isEmpty()) {
+            return CheckerCanaryResult(
+                invoked = false,
+                exitCode = -1,
+                output = "",
+                problem = "polymorphism canary needs at least one discovered qualifier for -Aquals",
+            )
+        }
+        val checkerJar = File(checkerHome, "checker/dist/checker.jar")
+        if (!checkerJar.isFile) {
+            return CheckerCanaryResult(
+                invoked = false,
+                exitCode = -1,
+                output = "",
+                problem = "checker canary could not start: checker JAR ${checkerJar.absolutePath} is missing",
+                harnessFailure = true,
+            )
+        }
+        val java = javaExecutable(javaHome)
+        if (java == null) {
+            return CheckerCanaryResult(
+                invoked = false,
+                exitCode = -1,
+                output = "",
+                problem = "checker canary could not start: Java executable is missing or not executable (javaHome=${javaHome ?: "<unset>"})",
+                harnessFailure = true,
+            )
+        }
+
+        val workDir = Files.createTempDirectory("synthesis-poly-canary-").toFile()
+        return try {
+            val source = workDir.resolve("$POLY_CANARY_CLASS_NAME.java")
+            val poly = polyQualifier.value
+            val root = rootQualifier.value
+            val bottom = bottomQualifier.value
+            val validCall = "Object ok = id(p);"
+            val illTypedCall = "Object bad = id(p);"
+            val sourceText = buildString {
+                append("// Harness-side polymorphic-qualifier canary; never published as part of the bundle.\n")
+                append("// $POLY_CANARY_SOURCE_SENTINEL\n")
+                append("final class $POLY_CANARY_CLASS_NAME {\n")
+                append("    static @$poly Object id(@$poly Object p) { return p; }\n")
+                append("    static void valid(@$root Object p) {\n")
+                append("        @$root $validCall\n")
+                append("    }\n")
+                append("    static void illTyped(@$root Object p) {\n")
+                append("        @$bottom $illTypedCall\n")
+                append("    }\n")
+                append("}\n")
+            }
+            source.writeText(sourceText)
+            val validLine = sourceText.lineSequence().indexOfFirst { validCall in it } + 1
+            val illTypedLine = sourceText.lineSequence().indexOfFirst { illTypedCall in it } + 1
+            val classesDir = workDir.resolve("classes").also { it.mkdirs() }
+            val classpath = listOf(customQualsJar.absolutePath, checkerQualJar.absolutePath)
+                .joinToString(File.pathSeparator)
+            val command = listOf(
+                java.absolutePath,
+                "-jar", checkerJar.absolutePath,
+                "-cp", classpath,
+                "-processor", processor,
+                "-Aquals=" + qualifiers.joinToString(",") { it.value },
+                "-d", classesDir.absolutePath,
+                source.absolutePath,
+            )
+            val result = try {
+                Processes.run(command, workDir, timeoutSeconds = timeoutSeconds)
+            } catch (t: Throwable) {
+                return CheckerCanaryResult(
+                    invoked = false,
+                    exitCode = -1,
+                    output = "",
+                    problem = "checker canary could not start: invocation threw: ${t.message}",
+                    harnessFailure = true,
+                )
+            }
+            val output = result.output
+            val crashed = outputShowsCheckerCrash(output)
+            val harnessProblem = !crashed && launcherFailurePattern.containsMatchIn(output)
+            val echoedSource = POLY_CANARY_SOURCE_SENTINEL in output
+            val genericError = firstGenericCompileError(output) { structuredDiagnosticIn(it) }
+            val diagnostics = observedCanaryDiagnostics(output)
+            val illTypedEvidence = diagnostics.any { it.canaryFile && it.line == illTypedLine }
+            val unexpectedValid = diagnostics.any { it.canaryFile && it.line == validLine }
+            val problem = when {
+                result.timedOut -> "polymorphism canary timed out after ${timeoutSeconds}s"
+                crashed -> "polymorphism canary crashed: ${output.take(2000)}"
+                harnessProblem -> "checker canary could not start: ${output.take(2000)}"
+                echoedSource -> "polymorphism canary source was echoed in checker output: ${output.take(500)}"
+                result.exitCode > 1 -> "polymorphism canary exited with code ${result.exitCode}: ${output.take(2000)}"
+                genericError != null -> "polymorphism canary compile error: ${genericError.take(500)}"
+                unexpectedValid -> "polymorphism canary reported a diagnostic on the valid call at line $validLine: " +
+                    "${output.take(1000)}"
+                !illTypedEvidence -> "polymorphism canary is missing the expected diagnostic on the " +
+                    "ill-typed call at line $illTypedLine: ${output.take(1000)}"
+                else -> null
+            }
+            CheckerCanaryResult(
+                invoked = !harnessProblem,
+                exitCode = result.exitCode,
+                output = output,
+                problem = problem,
+                harnessFailure = harnessProblem,
+            )
+        } finally {
+            runCatching { workDir.deleteRecursively() }
+        }
+    }
+
+    /** A parsed Checker diagnostic, used to correlate evidence with source lines. */
+    private data class CanaryDiagnostic(
+        val canaryFile: Boolean,
+        val line: Int,
+        val category: String,
+        val message: String,
+    )
+
+    private fun observedCanaryDiagnostics(output: String): List<CanaryDiagnostic> = output.lineSequence()
+        .mapNotNull { raw ->
+            val match = checkerDiagnosticPattern.matchEntire(raw.trim()) ?: return@mapNotNull null
+            val (file, line, _, category, message) = match.destructured
+            if (category.isEmpty()) return@mapNotNull null
+            CanaryDiagnostic(
+                canaryFile = file.substringAfterLast(File.separatorChar) == "$POLY_CANARY_CLASS_NAME.java" ||
+                    file.endsWith("/$POLY_CANARY_CLASS_NAME.java"),
+                line = line.toIntOrNull() ?: -1,
+                category = category,
+                message = message,
+            )
+        }
+        .toList()
+
+    /** True only for a line with a real category, i.e. a genuine Checker diagnostic. */
+    private fun structuredDiagnosticIn(rawLine: String): Boolean {
+        val match = checkerDiagnosticPattern.matchEntire(rawLine.trim()) ?: return false
+        val (_, _, _, category, _) = match.destructured
+        return category.isNotEmpty()
+    }
+
+    /**
      * Mirrors `BuildRunner.checkerLinePattern`: a Checker diagnostic has the form
      * `<file>.java:<line>: error|warning: [<category>] <message>`. The pattern
      * already restricts severity to error/warning. Parsing each line (instead of
@@ -309,10 +473,13 @@ object CheckerCanary {
      * diagnostic line. A line that merely mentions a bracketed category is not
      * exempt: only the structured diagnostic form suppresses it.
      */
-    private fun firstGenericCompileError(output: String): String? = output.lineSequence()
+    private fun firstGenericCompileError(
+        output: String,
+        exempt: (String) -> Boolean = { contractCategoryIn(it) != null },
+    ): String? = output.lineSequence()
         .map { it.trim() }
         .firstOrNull { line ->
-            line.indexOf("error:", ignoreCase = true) >= 0 && contractCategoryIn(line) == null
+            line.indexOf("error:", ignoreCase = true) >= 0 && !exempt(line)
         }
 
     private fun javaExecutable(javaHome: String?): File? {

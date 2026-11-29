@@ -233,6 +233,26 @@ class ApplicationPromptTest {
     }
 
     @Test
+    fun `polymorphic rules are gated in the application prompt map and section`() {
+        val template = PromptTemplates.load("application.md")
+        assertFalse("{{polymorphic_rules}}" in template)
+        listOf(FreedomLevel.LEVEL_0, FreedomLevel.LEVEL_1, FreedomLevel.LEVEL_2).forEach { level ->
+            val policy = EffectiveFreedomPolicy(level, emptyMap())
+            assertTrue(variables(policy).containsKey("polymorphic_rules"))
+            val prompt = render(false, policy) + polymorphicRulesSection(policy)
+            assertEquals("", polymorphicRulesSection(policy))
+            assertFalse("@PolymorphicQualifier" in prompt, prompt)
+            assertFalse("{{polymorphic_rules}}" in prompt, prompt)
+        }
+
+        val l3 = EffectiveFreedomPolicy(FreedomLevel.LEVEL_3, emptyMap())
+        val enabled = render(false, l3) + polymorphicRulesSection(l3)
+        assertTrue(enabled.contains("## Polymorphic qualifiers"), enabled)
+        assertTrue(enabled.contains("@PolymorphicQualifier"), enabled)
+        assertEquals(template, PromptTemplates.load("application.md"))
+    }
+
+    @Test
     fun `L0-L2 policy lists stay byte-identical after the L3-L4 catalog extension`() {
         val expected = mapOf(
             FreedomLevel.LEVEL_0 to listOf(

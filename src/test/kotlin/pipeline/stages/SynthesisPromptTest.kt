@@ -157,6 +157,41 @@ class SynthesisPromptTest {
     }
 
     @Test
+    fun `polymorphic rules are absent at L0-L2 and appended only at L3`() {
+        listOf(FreedomLevel.LEVEL_0, FreedomLevel.LEVEL_1, FreedomLevel.LEVEL_2).forEach { level ->
+            val policy = EffectiveFreedomPolicy(level, emptyMap())
+            val config = ProjectConfig().copy(synthesis = ProjectConfig().synthesis.copy(freedomLevel = level))
+            val prompt = render(config) + polymorphicRulesSection(policy)
+            assertEquals("", polymorphicRulesSection(policy), "no section at $level")
+            assertFalse("{{polymorphic_rules}}" in prompt, prompt)
+            assertFalse("@PolymorphicQualifier" in prompt, prompt)
+            assertFalse("QualifierForLiterals" in prompt, prompt)
+        }
+
+        val l3 = EffectiveFreedomPolicy(FreedomLevel.LEVEL_3, emptyMap())
+        val section = polymorphicRulesSection(l3)
+        assertTrue(section.contains("## Polymorphic qualifiers"), section)
+        assertTrue(section.contains("@PolymorphicQualifier"), section)
+        assertTrue(section.contains("QualifierForLiterals"), section)
+        assertFalse("{{" in section, section)
+    }
+
+    @Test
+    fun `config-only ceiling move flips the prompt while template bytes stay fixed`() {
+        val base = ProjectConfig()
+        val l3 = base.copy(synthesis = base.synthesis.copy(freedomLevel = FreedomLevel.LEVEL_3))
+        val l2 = base.copy(synthesis = base.synthesis.copy(freedomLevel = FreedomLevel.LEVEL_2))
+        assertTrue("polymorphic_rules" in l3.effectiveFreedomPolicy().promptVariables())
+        assertFalse("{{polymorphic_rules}}" in template)
+
+        val enabledPrompt = render(l3) + polymorphicRulesSection(l3.effectiveFreedomPolicy())
+        val disabledPrompt = render(l2) + polymorphicRulesSection(l2.effectiveFreedomPolicy())
+        assertTrue("@PolymorphicQualifier" in enabledPrompt)
+        assertFalse("@PolymorphicQualifier" in disabledPrompt)
+        assertEquals(template, PromptTemplates.load("synthesis.md"))
+    }
+
+    @Test
     fun `noEnabledBuiltinQualifierWarning only warns when a checker is fully disabled`() {
         val level0 = EffectiveFreedomPolicy(FreedomLevel.LEVEL_0, emptyMap())
         val level2 = EffectiveFreedomPolicy(FreedomLevel.LEVEL_2, emptyMap())
