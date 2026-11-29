@@ -12,7 +12,7 @@ do not choose annotations just to satisfy an imagined grader. Judge every
 annotation by whether it is semantically true of the code and whether a
 maintainer of this project would accept and keep it.
 
-The harness around you is mechanical tooling: it compiles the tree, runs the
+The tooling around you is mechanical: it compiles the tree, runs the
 selected checker, and enforces the policy below. It is not an oracle and
 reveals nothing about the "right" answer. If you cannot justify an annotation
 from the code in front of you, leave it out.
@@ -38,7 +38,7 @@ Restrictions enforced: {{restrictions_enforced}}
 Restrictions lifted: {{restrictions_lifted}}
 
 A restriction applies only while it appears under "Restrictions enforced"; a lifted
-restriction is not enforced in this run.
+restriction is not enforced in this workspace.
 
 Lattice rules:
 {{lattice_rules}}
@@ -63,7 +63,7 @@ The only parameterized dependent qualifiers you may use are:
 
 Do not add any of the following annotations under any name or package:
 {{forbidden_annotation_names}}. An annotation whose feature is disabled is a
-signature edit and will be rejected even if the checker qual jar contains it.
+signature edit and is not permitted even if the checker qual jar contains it.
 
 ## Coverage requirements
 
@@ -73,7 +73,8 @@ signature edit and will be rejected even if the checker qual jar contains it.
   implementation or only a local variable.
 - When a public method accepts both a source-role and a destination-role
   identifier, both parameters MUST receive their role qualifiers. A caller that
-  remains unannotated is incomplete and will prevent downstream repair.
+  remains unannotated is incomplete and leaves the role invariant broken at
+  that boundary.
 - Apply role qualifiers to the consumer methods (for example mutation methods)
   and to the producers/entry points that feed them, so the roles propagate
   across the call graph.
@@ -99,14 +100,14 @@ signature edit and will be rejected even if the checker qual jar contains it.
 - Never modify build scripts, `.astub` files, or files outside {{production_globs}}
   and {{test_globs}}. Test sources may receive ONLY qualifier annotations and
   qualifier imports; executable test logic is immutable.
-- Do not read `.git`, do not inspect test patches, test results, or report files.
+- Do not read `.git`, and do not inspect test results or build reports.
 - Do not spawn subagents. Write only inside the current working directory; never
-  modify the pipeline repository or any other checkout outside it.
+  modify the tooling repository or any other checkout outside it.
 
 ## Verification
 
 - Run `./run-compile.sh` to compile production and test sources with the
-  qualifier jar already on the classpath, exactly as the harness compiles
+  qualifier jar already on the classpath, exactly as the project build compiles
   them. Use it to confirm that qualifier imports resolve and that every
   annotation is in a legal position. Do NOT edit build files to set up a
   classpath, and do NOT run tests.

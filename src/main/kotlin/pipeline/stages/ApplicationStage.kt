@@ -523,7 +523,7 @@ internal fun forbiddenAnnotationNames(policy: EffectiveFreedomPolicy): Set<Strin
 internal fun noEnabledQualifiersWarning(names: Collection<String>): String = if (names.isEmpty()) {
     "\nWARNING: the freedom policy enables no annotations for the selected checker. " +
         "There are no legal annotations to add; do not invent qualifier names or " +
-        "change executable code. Report the empty annotation set instead.\n"
+        "change executable code. Leave the annotations unchanged instead.\n"
 } else {
     ""
 }
@@ -549,11 +549,11 @@ internal fun applicationPrompt(template: String, lattice: SynthesizedLattice, ct
             .ifEmpty { setOf("org.checkerframework") }) +
         qualifierNames.map { it.substringBeforeLast('.') }.toSet()
     val checkerModeNote = (if (builtin != null) {
-        "This run uses the built-in ${builtin.displayName} (`${builtin.processor}`). " +
+        "The selected checker is the built-in ${builtin.displayName} (`${builtin.processor}`). " +
             "Apply that checker's annotations, listed below, according to the placement guide; " +
             "do not invent custom qualifier names."
     } else {
-        "This run uses a synthesized marker qualifier hierarchy. Use only the qualifiers listed below."
+        "The selected checker uses a synthesized marker qualifier hierarchy. Use only the qualifiers listed below."
     }) + noEnabledQualifiersWarning(qualifierNames)
     val freedomVars = policy.promptVariables()
     val enabledContracts = BuiltinCheckerCatalog.enabledContractAnnotationNames(policy)
@@ -595,8 +595,10 @@ internal fun applicationPrompt(template: String, lattice: SynthesizedLattice, ct
  */
 internal fun nonTrivialityRequirement(tell: Boolean): String =
     if (tell) {
-        "- After your edits the dedicated checker post-pass must report at least one\n" +
-            "  error from the selected processor, otherwise the annotations are vacuous.\n"
+        "- A sound annotation set must constrain real flows: after your edits the\n" +
+            "  selected checker must still reject at least one value flow through a\n" +
+            "  declaration you annotated. If it accepts every flow, the annotations\n" +
+            "  are vacuous.\n"
     } else {
         ""
     }

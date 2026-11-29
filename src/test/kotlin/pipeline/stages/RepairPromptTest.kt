@@ -56,6 +56,9 @@ class RepairPromptTest {
         assertTrue("intended solution" in prompt, prompt)
         assertTrue("not an oracle" in prompt, prompt)
         assertTrue("genuinely satisfy the qualifiers" in prompt, prompt)
+        listOf("harness", "pipeline", "application stage", "original bug").forEach { leak ->
+            assertFalse(leak in prompt, "benchmark framing leaked into the prompt: $leak")
+        }
     }
 
     @Test

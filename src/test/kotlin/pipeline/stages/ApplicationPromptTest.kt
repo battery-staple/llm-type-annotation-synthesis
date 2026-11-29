@@ -52,12 +52,15 @@ class ApplicationPromptTest {
         assertTrue(prompt.contains("intended solution"), prompt)
         assertTrue(prompt.contains("not an oracle"), prompt)
         assertTrue(prompt.contains("If you cannot justify an annotation"), prompt)
+        listOf("this run", "downstream", "harness", "test patch", "pipeline").forEach { leak ->
+            assertFalse(prompt.contains(leak), "benchmark framing leaked into the prompt: $leak")
+        }
     }
 
     @Test
     fun `non-triviality requirement is stated only when the ablation flag is set`() {
         val stated = nonTrivialityRequirement(true)
-        assertTrue(stated.contains("must report at least one"))
+        assertTrue(stated.contains("must still reject at least one"))
         assertTrue(stated.contains("vacuous"))
         assertTrue(nonTrivialityRequirement(false).isEmpty())
     }
@@ -67,9 +70,9 @@ class ApplicationPromptTest {
         val renderedTrue = render(true)
         val renderedFalse = render(false)
 
-        assertTrue(renderedTrue.contains("must report at least one"))
+        assertTrue(renderedTrue.contains("must still reject at least one"))
         assertTrue(renderedTrue.contains("vacuous"))
-        assertFalse(renderedFalse.contains("must report at least one"))
+        assertFalse(renderedFalse.contains("must still reject at least one"))
         assertFalse(renderedFalse.contains("vacuous"))
         assertFalse(renderedTrue.contains("Non-triviality hint enabled"))
         assertFalse(renderedFalse.contains("Non-triviality hint enabled"))

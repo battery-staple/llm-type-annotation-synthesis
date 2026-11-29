@@ -236,7 +236,7 @@ class FreedomPolicyTest {
         )
         assertTrue(
             guardedSourceShape.getValue("source_shape_rule")
-                .contains("annotation-only sources are not required by this run's policy"),
+                .contains("annotation-only sources are not required by the current policy"),
         )
 
         // Pinning the root-default restriction to Level 1 re-enforces its strict text.

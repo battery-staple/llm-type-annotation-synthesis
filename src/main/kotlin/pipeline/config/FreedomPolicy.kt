@@ -111,7 +111,7 @@ object FeatureCatalog {
             ruleText = "- Custom qualifier sources contain only annotation declarations: no classes, interfaces, " +
                 "enums, records, methods, fields, or helpers. Annotation declarations with no members only.",
             relaxedRuleText = "- Helper classes, interfaces, enums, records, methods, fields, and other declarations " +
-                "are permitted in custom qualifier sources; annotation-only sources are not required by this run's policy.",
+                "are permitted in custom qualifier sources; annotation-only sources are not required by the current policy.",
             validatorRuleId = "source.annotation_only"
         ),
         FeatureSpec(
@@ -234,10 +234,10 @@ object FeatureCatalog {
             defaultLevel = FeatureLevel.LEVEL_3,
             label = "External boundary stub specifications",
             group = BOUNDARY_GROUP,
-            ruleText = "- Harness-owned `.astub` boundary stubs are active for this run and are supplied with\n" +
-                "     `-Astubs=<paths>`. Every annotation used in a stub must be imported, and stub declarations\n" +
-                "     override the annotations found in bytecode. Agents MUST NOT create or edit `.astub` files;\n" +
-                "     stubs are authored and owned exclusively by the harness.",
+            ruleText = "- Pre-supplied `.astub` boundary stubs are active in this workspace and are passed\n" +
+                "     with `-Astubs=<paths>`. Every annotation used in a stub must be imported, and stub\n" +
+                "     declarations override the annotations found in bytecode. Agents MUST NOT create or\n" +
+                "     edit `.astub` files; stubs are authored and owned exclusively by the build tooling.",
             validatorRuleId = "boundary.astub",
             listInPolicyPrompts = false
         ),
@@ -248,7 +248,7 @@ object FeatureCatalog {
             label = "Certified guard templates",
             group = GUARD_GROUP,
             ruleText = "- Guard helpers may only be instantiated from registered certified templates, and every\n" +
-                "     instantiation must pass literal arguments. Helpers must be harness-authored methods\n" +
+                "     instantiation must pass literal arguments. Helpers must be pre-supplied methods\n" +
                 "     annotated `@Pure` or `@SideEffectFree` (org.checkerframework.dataflow.qual).\n" +
                 "     Purity is annotation-based verification, not a formal proof.",
             validatorRuleId = "guard.certified_template",

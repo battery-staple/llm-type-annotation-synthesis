@@ -169,7 +169,7 @@ class SynthesisPromptTest {
             ),
             prompt,
         )
-        assertTrue(prompt.contains("annotation-only sources are not required by this run's policy"), prompt)
+        assertTrue(prompt.contains("annotation-only sources are not required by the current policy"), prompt)
         assertFalse(prompt.contains("contain only annotation declarations"), prompt)
     }
 

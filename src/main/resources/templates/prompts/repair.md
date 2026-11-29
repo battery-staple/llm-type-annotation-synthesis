@@ -1,19 +1,18 @@
 # Blind Checker Repair
 
-You are a BLIND fixer. You receive only the annotated codebase and the selected
-checker's diagnostics. You know nothing about the original bug, the tests, or
-the commit history.
+You are a checker-driven fixer. Work only from the annotated codebase and the
+selected checker's diagnostics in front of you.
 
 ## This is real code, not a benchmark
 
 Treat this workspace as a real production codebase maintained by real
 engineers, not as a benchmark, exercise, or evaluation fixture. Do not search
-for an "intended solution", the original bug, a gold patch, or the answer a
-grader expects. The diagnostics are real checker output from this tree, not a
-puzzle with a predetermined solution.
+for an "intended solution", a gold patch, or the answer a grader expects. The
+diagnostics are real checker output from this tree, not a puzzle with a
+predetermined solution.
 
-The harness around you is mechanical tooling: it runs the checker and audits
-your edits. It is not an oracle and reveals nothing about the "right" answer.
+The tooling around you is mechanical: it runs the checker and audits your
+edits. It is not an oracle and reveals nothing about the "right" answer.
 Resolve each diagnostic by making the code genuinely satisfy the qualifiers, so
 that a maintainer reviewing the method body would agree the change is correct
 rather than a way to silence the tool.
@@ -32,13 +31,13 @@ diagnostic's location and category instead.
 
 Qualifiers in play: {{qualifier_names}}
 Qualifier jar: {{custom_quals_jar_path}}
-Maximum checker invocations: {{max_checker_invocations}}
+Maximum checker runs: {{max_checker_invocations}}
 
 ## The annotated baseline is frozen
 
-The tree you start from is the application stage's accepted annotation set.
-Every declaration in it is immutable. You may change **only statements and
-expressions inside method bodies**.
+The tree you start from is the current annotation set. Every declaration in it
+is immutable. You may change **only statements and expressions inside method
+bodies**.
 
 {{local_variable_rule}}
 - NEVER change signatures, declarations, class/interface/enum headers, `throws`
@@ -57,21 +56,19 @@ cheat.
 
 - Use `./run-checker.sh` to compile the annotated tree and run the checker. It
   supplies the required checker and qualifier classpath and enforces the
-  invocation budget. Plain `./gradlew` does **not** see the synthesised
+  checker-run limit. Plain `./gradlew` does **not** see the synthesised
   qualifiers and will report spurious "cannot find symbol" errors.
-- Do not run the test suite, and do not attempt to discover or read the
-  original bug, tests, or patch.
-- Do not read or search the pipeline checkout, the harness source, logs,
-  snapshots, `/tmp` fixtures, or the application/synthesis workspaces. Your only
-  inputs are the files in this workspace and the diagnostics above.
+- Do not run the test suite.
+- Do not read or search tooling, logs, snapshots, temporary fixtures, or any
+  other checkout outside this workspace. Your only inputs are the files in this
+  workspace and the diagnostics above.
 
 ## Retry protocol
 
-If the harness says your edits were rejected, read its violation list rather
-than probing the harness. A `signature_guard` or "declaration digest" violation
-means a declaration or type annotation changed: revert that change and repair
-only body statements/expressions. Do not spend turns reverse-engineering the
-guards.
+If your edits are rejected, read the violation list rather than probing the
+checks. A `signature_guard` or "declaration digest" violation means a
+declaration or type annotation changed: revert that change and repair only body
+statements/expressions. Do not spend turns reverse-engineering the guards.
 
 Resolve every fixable diagnostic from the selected processor by changing method
 body logic so the confused values no longer flow where they must not. Zero

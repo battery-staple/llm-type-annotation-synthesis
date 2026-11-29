@@ -78,23 +78,24 @@ class BoundaryRulesSectionTest {
     }
 
     @Test
-    fun `default L3 renders the harness-owned stub rules in both prompts`() {
+    fun `default L3 renders the pre-supplied stub rules in both prompts`() {
         val policy = EffectiveFreedomPolicy(FreedomLevel.LEVEL_3, emptyMap())
         assertTrue(policy.enabled("external_boundary_astubs"))
         val rules = policy.promptVariables().getValue("boundary_rules")
         assertTrue(rules.contains(".astub"), rules)
-        assertTrue(rules.contains("harness"), rules)
+        assertTrue(rules.contains("Pre-supplied"), rules)
 
         val section = boundaryRulesSection(policy)
         assertEquals("\n\n## External boundary stubs\n\n" + rules + "\n", section)
         assertFalse("{{" in section, section)
 
         listOf(renderSynthesis(policy), renderApplication(policy)).forEach { prompt ->
+            val normalized = prompt.replace(Regex("\\s+"), " ")
             assertTrue(prompt.contains("## External boundary stubs"), prompt)
             assertTrue(prompt.contains(".astub"), prompt)
-            assertTrue(prompt.contains("harness"), prompt)
-            assertTrue(prompt.contains("MUST NOT create or edit `.astub` files"), prompt)
-            // The rules explain that the harness supplies `-Astubs=<paths>`; they
+            assertTrue(prompt.contains("Pre-supplied"), prompt)
+            assertTrue(normalized.contains("MUST NOT create or edit `.astub` files"), prompt)
+            // The rules explain that the build supplies `-Astubs=<paths>`; they
             // never direct the agent to author stubs or add that compiler flag.
             assertFalse(prompt.contains("create a `.astub`"), prompt)
             assertFalse(prompt.contains("write a `.astub`"), prompt)
