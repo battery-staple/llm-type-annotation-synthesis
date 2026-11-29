@@ -27,6 +27,10 @@ import pipeline.stages.PreflightSupport
  *
  * The condition is the wrapper's Gradle version, never the repository; without a
  * readable wrapper version the command line is unchanged.
+ *
+ * Agent helper scripts (run-compile.sh, run-checker.sh) call Gradle themselves,
+ * not through the harness, so they apply the same rules when they are written:
+ * [filter] on their extra arguments and [noDaemonHeap] in their GRADLE_OPTS.
  */
 internal object GradleCliCompat {
     /** Harness option to the first Gradle version (major, minor) that accepts it. */
@@ -63,15 +67,21 @@ internal object GradleCliCompat {
         env: Map<String, String>,
         inheritedGradleOpts: String?
     ): Map<String, String> {
-        if (gradleVersion == null || "--no-daemon" !in args) return env
-        if (PreflightSupport.versionAtLeast(gradleVersion, DAEMON_ENV_RELIABLE.first, DAEMON_ENV_RELIABLE.second)) return env
-        val heap = if (PreflightSupport.versionAtLeast(gradleVersion, 5, 0)) {
-            "-Xmx512m -XX:MaxMetaspaceSize=256m"
-        } else {
-            "-Xmx1024m"
-        }
+        if ("--no-daemon" !in args) return env
+        val heap = noDaemonHeap(gradleVersion) ?: return env
         val existing = (env["GRADLE_OPTS"] ?: inheritedGradleOpts)?.takeIf { it.isNotBlank() }
         return env + ("GRADLE_OPTS" to listOfNotNull(heap, existing).joinToString(" "))
+    }
+
+    /**
+     * The default daemon heap for a [gradleVersion] build that [filter] runs
+     * without a daemon (any Gradle before 7.0), or null for a Gradle that keeps
+     * its daemon or an unknown version.
+     */
+    fun noDaemonHeap(gradleVersion: String?): String? {
+        if (gradleVersion == null) return null
+        if (PreflightSupport.versionAtLeast(gradleVersion, DAEMON_ENV_RELIABLE.first, DAEMON_ENV_RELIABLE.second)) return null
+        return if (PreflightSupport.versionAtLeast(gradleVersion, 5, 0)) "-Xmx512m -XX:MaxMetaspaceSize=256m" else "-Xmx1024m"
     }
 
     /** [filter] with the version read from [worktreeDir]'s Gradle wrapper. */

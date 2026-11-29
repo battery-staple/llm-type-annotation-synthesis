@@ -941,6 +941,7 @@ internal fun writeRunCompileScript(
     layout: AgentLayout = AgentLayout.HOST,
 ) {
     val helper = workspace.resolve("run-compile.sh")
+    val gradleVersion = PreflightSupport.wrapperGradleVersion(workspace)
     val tasks = listOf(ctx.build.compileTask, "compileTestJava")
         .distinct()
         .joinToString(" ") { qualifiedTask(ctx.build, it) }
@@ -953,8 +954,8 @@ internal fun writeRunCompileScript(
         SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
         cd "${'$'}SCRIPT_DIR"
         $HARNESS_ENV_PLACEHOLDER
-        exec ${ctx.build.wrapperExecutable} $tasks --init-script "${layout.initScript}" --console=plain${agentGradleArgs(layout)}
-        """.trimIndent().replace(HARNESS_ENV_PLACEHOLDER, harnessEnvExports(checker, ctx, layout)),
+        exec ${ctx.build.wrapperExecutable} $tasks --init-script "${layout.initScript}" --console=plain${agentGradleArgs(layout, gradleVersion)}
+        """.trimIndent().replace(HARNESS_ENV_PLACEHOLDER, harnessEnvExports(checker, ctx, layout, gradleVersion)),
     )
     helper.setExecutable(true)
 }

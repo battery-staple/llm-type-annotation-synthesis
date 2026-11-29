@@ -28,7 +28,9 @@ import pipeline.ports.AgentRunner
 import pipeline.ports.BuildRunner
 import pipeline.redaction.CheckerLogRedactor
 import pipeline.runners.BuildMetrics
+import pipeline.runners.CHECKER_FORK_JDK
 import pipeline.runners.CheckerInitScript
+import pipeline.runners.GradleCliCompat
 import pipeline.runners.qualifiedTask
 import pipeline.util.FileOps
 import pipeline.util.Git
@@ -796,6 +798,7 @@ internal fun writeRunCheckerScript(
     // invocation repair is allowed to make.
     val counterDir = if (counterSubdir.isBlank()) layout.counterDir else "${layout.counterDir}/$counterSubdir"
     val script = workspace.resolve("run-checker.sh")
+    val gradleVersion = PreflightSupport.wrapperGradleVersion(workspace)
     script.writeText(
         """
         #!/usr/bin/env bash
@@ -815,10 +818,10 @@ internal fun writeRunCheckerScript(
         echo $((${'$'}COUNT + 1)) > "${'$'}COUNT_FILE"
         $HARNESS_ENV_PLACEHOLDER
         exec > >(${layout.redactCommand} --token '[REDACTED]') 2>&1
-        exec ${ctx.build.wrapperExecutable} ${qualifiedTask(ctx.build, ctx.build.checkerTask)} --init-script "${layout.initScript}"${agentGradleArgs(layout)}
+        exec ${ctx.build.wrapperExecutable} ${qualifiedTask(ctx.build, ctx.build.checkerTask)} --init-script "${layout.initScript}"${agentGradleArgs(layout, gradleVersion)}
         """.trimIndent()
             .replace("$CHECKER_SLOT_PLACEHOLDER\n", layout.checkerSlotPrelude.ifBlank { null }?.plus("\n").orEmpty())
-            .replace(HARNESS_ENV_PLACEHOLDER, harnessEnvExports(checker, ctx, layout)),
+            .replace(HARNESS_ENV_PLACEHOLDER, harnessEnvExports(checker, ctx, layout, gradleVersion)),
     )
     script.setExecutable(true)
 }
@@ -833,7 +836,12 @@ private const val CHECKER_SLOT_PLACEHOLDER = "@@CHECKER_SLOT@@"
  * helpers build exactly as the builds that score it. Expects `SCRIPT_DIR` to be
  * the workspace directory.
  */
-internal fun harnessEnvExports(checker: CheckerConfig, ctx: RunContext, layout: AgentLayout = AgentLayout.HOST): String = listOfNotNull(
+internal fun harnessEnvExports(
+    checker: CheckerConfig,
+    ctx: RunContext,
+    layout: AgentLayout = AgentLayout.HOST,
+    gradleVersion: String? = null,
+): String = listOfNotNull(
     "export CHECKERFRAMEWORK_HOME=\"${layout.checkerFrameworkHome ?: ctx.config.environment.checkerFrameworkHome}\"",
     "export CUSTOM_QUAL_JAR_PATH=\"${'$'}SCRIPT_DIR/.agent-libs/custom-quals.jar\"",
     "export CF_PROCESSOR=\"${checker.processor}\"",
@@ -843,6 +851,12 @@ internal fun harnessEnvExports(checker: CheckerConfig, ctx: RunContext, layout: 
     "export CF_TARGET_COMPATIBILITY=\"${ctx.targetCompatibility}\"",
     "export GUARDRAILS_MODE=\"${ctx.config.guardrails.mode.name.lowercase()}\"",
     agentJavaHome(ctx, layout)?.let { "export JAVA_HOME=\"$it\"" },
+    // In a container the checker's external javac is the image's JDK 21, as for
+    // harness builds; on the host the variable is inherited from the pipeline.
+    layout.jdkHomes[CHECKER_FORK_JDK]?.let { "export CF_FORK_JAVA_HOME=\"$it\"" },
+    // A Gradle before 7.0 runs without a daemon (agentGradleArgs), in the wrapper
+    // JVM, so it gets the default daemon heap ahead of any inherited GRADLE_OPTS.
+    GradleCliCompat.noDaemonHeap(gradleVersion)?.let { "export GRADLE_OPTS=\"$it\${GRADLE_OPTS:+ \$GRADLE_OPTS}\"" },
     layout.gradlePrelude.ifBlank { null },
 ).joinToString("\n")
 
@@ -927,19 +941,26 @@ internal fun repairCastRule(policy: CastPolicy): String = when (policy) {
 }
 
 /**
- * The JDK that runs the agent's Gradle: the benchmark's `runtime_jdk` from the
- * image in an agent container, or null to inherit, as the harness does on the host.
+ * The JDK that runs the agent's Gradle, as for harness builds: the benchmark's
+ * `runtime_jdk` from the image in an agent container; on the host the configured
+ * `environment.java_home`, or null to inherit when that is blank.
  */
 internal fun agentJavaHome(ctx: RunContext, layout: AgentLayout): String? =
-    if (layout.jdkHomes.isEmpty()) null
+    if (layout.jdkHomes.isEmpty()) ctx.config.environment.javaHome.ifBlank { null }
     else layout.jdkHomes[ctx.build.runtimeJdk]
         ?: throw IllegalArgumentException(
             "runtime_jdk '${ctx.build.runtimeJdk}' is not in the runtime image (it has ${layout.jdkHomes.keys.joinToString()})"
         )
 
-/** The layout's Gradle arguments, single-quoted, with a leading space; empty on the host. */
-internal fun agentGradleArgs(layout: AgentLayout): String =
-    layout.gradleArgs.joinToString("") { " '" + it.replace("'", "'\\''") + "'" }
+/**
+ * The layout's Gradle arguments after [GradleCliCompat.filter] for the
+ * workspace's [gradleVersion] (so `--no-daemon` before Gradle 7.0, as for
+ * harness builds), single-quoted, with a leading space; empty on the host
+ * for Gradle 7.0 and later.
+ */
+internal fun agentGradleArgs(layout: AgentLayout, gradleVersion: String? = null): String =
+    GradleCliCompat.filter(layout.gradleArgs, gradleVersion)
+        .joinToString("") { " '" + it.replace("'", "'\\''") + "'" }
 
 /** Records one guardrail event per violation; violations are treated opaquely as text. */
 internal fun appendRepairViolationEvents(
