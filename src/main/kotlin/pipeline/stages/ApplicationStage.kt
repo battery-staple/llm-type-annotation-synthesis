@@ -177,9 +177,9 @@ class ApplicationStage(
                 "contract_rules" to freedomVars.getValue("contract_rules"),
                 "dependent_qualifier_rules" to freedomVars.getValue("dependent_qualifier_rules"),
                 "source_shape_rule" to freedomVars.getValue("source_shape_rule"),
-                "enabled_contract_names" to simpleAnnotationNames(enabledContracts),
-                "enabled_dependent_qualifier_names" to simpleAnnotationNames(enabledDependent),
-                "forbidden_annotation_names" to simpleAnnotationNames(forbiddenAnnotationNames(policy)),
+                "enabled_contract_names" to simpleAnnotationNames(enabledContracts).ifEmpty { "none" },
+                "enabled_dependent_qualifier_names" to simpleAnnotationNames(enabledDependent).ifEmpty { "none" },
+                "forbidden_annotation_names" to simpleAnnotationNames(forbiddenAnnotationNames(policy)).ifEmpty { "none" },
             ),
         )
 
@@ -549,12 +549,15 @@ internal fun simpleAnnotationNames(names: Collection<String>): String =
 
 /**
  * Framework annotations whose feature is not enabled at the current policy level.
- * Enabled lattice hints stay off this list so the prompt does not contradict the
- * `package-info.java` defaulting annotations it explicitly permits.
+ * Enabled or required lattice hints stay off this list, so the prompt does not
+ * contradict the `package-info.java` defaulting annotations it explicitly permits.
  */
 internal fun forbiddenAnnotationNames(policy: EffectiveFreedomPolicy): Set<String> {
     val all = FeatureCatalog.features.flatMap { it.nameHints }.toSet()
-    val allowed = FeatureCatalog.features.filter { policy.enabled(it.id) }
+    // Required features stay legal even when an unusually high threshold puts
+    // them above the ceiling: the lattice validator still requires them.
+    val allowed = FeatureCatalog.features
+        .filter { policy.enabled(it.id) || it.required }
         .flatMap { it.nameHints }.toSet()
     return all - allowed
 }

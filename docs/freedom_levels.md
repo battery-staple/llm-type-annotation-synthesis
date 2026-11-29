@@ -88,8 +88,9 @@ and the repair-log canonicalizer all use `@IntRange`, `@MinLen`, `@Regex`, and
 
 ### Defaults (ceiling only)
 
-Omit `feature_levels` entirely to use the catalog defaults. This is the active
-`project_config.yaml` setting:
+Omit `feature_levels` entirely to use the catalog defaults. The shipped
+`project_config.yaml` instead sets `level2` with explicit overrides (below); this
+example shows the un-overridden baseline:
 
 ```yaml
 synthesis:

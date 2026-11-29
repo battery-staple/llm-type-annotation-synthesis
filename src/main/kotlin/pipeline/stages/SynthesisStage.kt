@@ -771,8 +771,8 @@ internal fun checkerCategoryName(category: CheckerCategory): String = when (cate
 
 /**
  * Warns when selecting the configured built-in checker would leave the agent with
- * no legal annotations, e.g. the Value Checker under a policy that lifts its
- * dependent-qualifier feature. The application stage reports the empty set later;
+ * no legal annotations, e.g. the Value Checker while its dependent-qualifier
+ * capability is disabled. The application stage reports the empty set later;
  * synthesis should not advertise a choice that cannot work.
  */
 internal fun noEnabledBuiltinQualifierWarning(
@@ -784,7 +784,7 @@ internal fun noEnabledBuiltinQualifierWarning(
     return if (visible.isEmpty()) {
         "\nWARNING: the configured built-in checker's annotations are all disabled by the " +
             "freedom policy. Selecting `builtin_checker` would leave no legal annotations " +
-            "for the placement guide; prefer `custom_qualifier_hierarchy`.\n"
+            "for the placement guide.\n"
     } else {
         ""
     }
