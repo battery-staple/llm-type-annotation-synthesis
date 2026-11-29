@@ -182,18 +182,25 @@ object Git {
      * (`git describe`, `git rev-parse HEAD`) then work, while the workspace still
      * carries no project history. The identity is passed inline, and hooks,
      * templates, and signing from the user's Git configuration are disabled.
+     *
+     * The snapshot's own config sets `core.autocrlf=false`, so files are
+     * committed byte for byte. Otherwise a user-level `core.autocrlf=input`
+     * would commit a CRLF file (e.g. `gradlew.bat`) with LF endings, and Git in
+     * an agent container, which has no user config, would report the untouched
+     * file as modified across its whole length. [env] is for tests.
      */
-    fun initSnapshot(dir: File) {
+    fun initSnapshot(dir: File, env: Map<String, String> = emptyMap()) {
         val noUserConfig = arrayOf(
             "-c", "core.hooksPath=/dev/null",
             "-c", "commit.gpgsign=false",
             "-c", "user.name=pipeline",
             "-c", "user.email=pipeline@localhost",
         )
-        requireOk(run(dir, *noUserConfig, "init", "-q", "--template=", "."), "git init (workspace snapshot)")
-        requireOk(run(dir, *noUserConfig, "add", "-A", "-f", "."), "git add (workspace snapshot)")
+        requireOk(run(dir, *noUserConfig, "init", "-q", "--template=", ".", env = env), "git init (workspace snapshot)")
+        requireOk(run(dir, "config", "core.autocrlf", "false", env = env), "git config (workspace snapshot)")
+        requireOk(run(dir, *noUserConfig, "add", "-A", "-f", ".", env = env), "git add (workspace snapshot)")
         requireOk(
-            run(dir, *noUserConfig, "commit", "-q", "--no-verify", "--allow-empty", "-m", "workspace snapshot"),
+            run(dir, *noUserConfig, "commit", "-q", "--no-verify", "--allow-empty", "-m", "workspace snapshot", env = env),
             "git commit (workspace snapshot)"
         )
     }

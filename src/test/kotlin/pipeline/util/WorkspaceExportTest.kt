@@ -101,4 +101,38 @@ class WorkspaceExportTest {
             FileOps.deleteRecursively(root)
         }
     }
+
+    /**
+     * With a user-level `core.autocrlf=input`, the snapshot used to commit
+     * synthetic-id-swap's CRLF `gradlew.bat` with LF endings. Git in the agent
+     * container (no user config) then showed the untouched file as modified, and
+     * the application guard rejected every session for editing it.
+     */
+    @Test
+    fun `workspace snapshot keeps CRLF files byte-exact under a user autocrlf setting`() {
+        val root = Files.createTempDirectory("workspace-snapshot-crlf").toFile()
+        try {
+            val userConfig = root.resolve("user.gitconfig").apply { writeText("[core]\n\tautocrlf = input\n") }
+            val noConfig = root.resolve("empty.gitconfig").apply { writeText("") }
+            val withUserConfig = mapOf("GIT_CONFIG_GLOBAL" to userConfig.absolutePath, "GIT_CONFIG_NOSYSTEM" to "1")
+            val inContainer = mapOf("GIT_CONFIG_GLOBAL" to noConfig.absolutePath, "GIT_CONFIG_NOSYSTEM" to "1")
+            val workspace = root.resolve("workspace")
+            workspace.mkdirs()
+            val crlf = "@rem line one\r\n@rem line two\r\n"
+            workspace.resolve("gradlew.bat").writeText(crlf)
+
+            Git.initSnapshot(workspace, env = withUserConfig)
+
+            // Process output is read line by line, so compare the blob through
+            // Git's own end-of-line report rather than its text.
+            val eol = Git.requireOk(Git.run(workspace, "ls-files", "--eol", "gradlew.bat", env = inContainer), "ls-files")
+            assertTrue(eol.startsWith("i/crlf"), "committed blob must keep CRLF: $eol")
+            for (env in listOf(withUserConfig, inContainer)) {
+                val status = Git.requireOk(Git.run(workspace, "status", "--porcelain", env = env), "status")
+                assertEquals("", status, "env=$env")
+            }
+        } finally {
+            FileOps.deleteRecursively(root)
+        }
+    }
 }
