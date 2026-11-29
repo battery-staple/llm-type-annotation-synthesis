@@ -273,6 +273,9 @@ class SynthesisStage(
                 )
                 throw t
             }
+            // The harness owns helper source: parse the declarative selection,
+            // emit CertifiedGuards.java, and include it in this attempt's jar.
+            val guardProblems = stageCertifiedGuards(workspace, sourcesWorkspace, policy, state)
             val decisionResult = runCatching {
                 SynthesisDecisionParser.parse(workspace.resolve(SynthesisDecision.FILE_NAME))
             }
@@ -283,6 +286,7 @@ class SynthesisStage(
             }
             val problems = buildList {
                 agentFailureMessage(runResult)?.let { add(it) }
+                addAll(guardProblems)
                 addAll(
                     validateAttempt(
                         workspace,
@@ -413,6 +417,9 @@ class SynthesisStage(
                     if (policy.enabled("certified_guard_templates")) {
                         put("template_helpers_count", JsonPrimitive(templateHelpersCount))
                         put("guard_template_digest", JsonPrimitive(GuardTemplateCatalog.digest()))
+                        state.certifiedHelpersDigest?.let {
+                            put("certified_helpers_digest", JsonPrimitive(it))
+                        }
                     }
                 },
             ),
@@ -445,6 +452,9 @@ class SynthesisStage(
                     if (policy.enabled("certified_guard_templates")) {
                         put("template_helpers_count", JsonPrimitive(templateHelpersCount))
                         put("guard_template_digest", JsonPrimitive(GuardTemplateCatalog.digest()))
+                        state.certifiedHelpersDigest?.let {
+                            put("certified_helpers_digest", JsonPrimitive(it))
+                        }
                     }
                     put("policy_rule_count", JsonPrimitive(guide.totalRules))
                     put(
@@ -518,6 +528,44 @@ class SynthesisStage(
             manifest,
             stagingDir,
         )
+    }
+
+    /**
+     * Turns the agent's declarative guard decision into harness-owned source.
+     *
+     * The agent must not write helper code: anything under `harness/` is removed
+     * before emission, and a valid selection is re-emitted byte-for-byte by the
+     * catalog. A malformed or absent decision yields no generated helper.
+     */
+    private fun stageCertifiedGuards(
+        workspace: File,
+        sourcesWorkspace: File,
+        policy: EffectiveFreedomPolicy,
+        state: SynthesisTelemetryState,
+    ): List<String> {
+        if (!policy.enabled("certified_guard_templates")) return emptyList()
+        state.certifiedHelpersDigest = null
+        val harnessDir = sourcesWorkspace.resolve("harness")
+        FileOps.deleteRecursively(harnessDir)
+        val parsed = runCatching { GuardDecisionParser.parse(workspace.resolve(GuardDecision.FILE_NAME), policy) }
+        val failure = parsed.exceptionOrNull()
+        if (failure != null) {
+            return listOf("${GuardDecision.FILE_NAME} parse error: ${failure.message}")
+        }
+        val decision = parsed.getOrNull() ?: return emptyList()
+        val problems = GuardDecisionValidator.validate(decision)
+        if (problems.isNotEmpty()) return problems
+        val guard = decision.guard ?: return emptyList()
+        val source = runCatching {
+            GuardTemplateCatalog.emitJava(guard.templateId, guard.literalArguments)
+        }.getOrElse {
+            return listOf("guard template emission failed: ${it.message}")
+        }
+        val generated = sourcesWorkspace.resolve(GuardTemplateCatalog.GENERATED_SOURCE_PATH)
+        generated.parentFile.mkdirs()
+        generated.writeText(source)
+        state.certifiedHelpersDigest = GuardTemplateCatalog.sourceDigest(source)
+        return emptyList()
     }
 
     /**
@@ -881,6 +929,7 @@ private class SynthesisTelemetryState {
     val fullTranscript = mutableListOf<AgentTranscriptEvent>()
     val compilationEvents = mutableListOf<CompilationEventRecord>()
     var unmeteredSteps: Int = 0
+    var certifiedHelpersDigest: String? = null
 
     fun projection(): TelemetryProjection = TelemetryProjection(
         compilationEvents = compilationEvents.toList(),

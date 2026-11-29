@@ -10,10 +10,12 @@ import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 import pipeline.config.BuildSection
+import pipeline.config.GuardTemplateCatalog
 import pipeline.config.ProjectConfig
 import pipeline.db.CommitTriageUpdate
 import pipeline.db.EvaluationRunRecord
@@ -241,6 +243,70 @@ class SynthesisStageTest {
     }
 
     @Test
+    fun `guard decision emits a certified helper into the staged bundle and metadata`() = runBlocking {
+        val args = listOf("\"[a-z]+\"", "\"abc\"")
+        withFixture(
+            AllowedCheckers.CUSTOM_ONLY,
+            freedomLevel = FreedomLevel.LEVEL_4,
+            guardDecision = """{"templateId":"regex_matches","literalArguments":["\"[a-z]+\"","\"abc\""]}""",
+        ) { fixture ->
+            val result = fixture.stage.execute(fixture.context, SynthesisInput(bug))
+            val success = assertIs<StageResult.Success<SynthesizedLattice>>(result)
+            val generated = File(success.data.customQualsSrcDir, "harness/generated/CertifiedGuards.java")
+            assertTrue(generated.isFile, "harness-emitted helper must be staged with the qualifier sources")
+            assertEquals(GuardTemplateCatalog.emitJava("regex_matches", args), generated.readText())
+            assertTrue(
+                File(success.bundleDir, "custom_quals_src/harness/generated/CertifiedGuards.java").isFile,
+                "harness-emitted helper must be published in the synthesis bundle",
+            )
+            val metadata = File(success.bundleDir, SynthesisStage.SYNTHESIS_METADATA).readText()
+            assertTrue(metadata.contains("\"certified_helpers_digest\""), metadata)
+            assertTrue(metadata.contains(GuardTemplateCatalog.sourceDigest(generated.readText())), metadata)
+            assertTrue(metadata.contains("\"template_helpers_count\""), metadata)
+            assertTrue(metadata.contains("\"guard_template_digest\""), metadata)
+            assertTrue(
+                fixture.database.projections.single().compilationEvents.any {
+                    it.stage == "synthesis_purity_canary"
+                },
+                "the purity canary must run when the guard feature is enabled",
+            )
+        }
+    }
+
+    @Test
+    fun `guard feature enabled without a decision leaves existing behavior`() = runBlocking {
+        withFixture(AllowedCheckers.CUSTOM_ONLY, freedomLevel = FreedomLevel.LEVEL_4) { fixture ->
+            val result = fixture.stage.execute(fixture.context, SynthesisInput(bug))
+            val success = assertIs<StageResult.Success<SynthesizedLattice>>(result)
+            assertFalse(File(success.data.customQualsSrcDir, "harness/generated/CertifiedGuards.java").exists())
+            val metadata = File(success.bundleDir, SynthesisStage.SYNTHESIS_METADATA).readText()
+            assertFalse(metadata.contains("certified_helpers_digest"), metadata)
+            assertTrue(metadata.contains("\"guard_template_digest\""), metadata)
+        }
+    }
+
+    @Test
+    fun `guard decision is ignored at level 2`() = runBlocking {
+        withFixture(
+            AllowedCheckers.CUSTOM_ONLY,
+            guardDecision = """{"templateId":"regex_matches","literalArguments":["\"abc\""]}""",
+        ) { fixture ->
+            assertFalse(fixture.context.config.effectiveFreedomPolicy().enabled("certified_guard_templates"))
+            val result = fixture.stage.execute(fixture.context, SynthesisInput(bug))
+            val success = assertIs<StageResult.Success<SynthesizedLattice>>(result)
+            assertFalse(File(success.data.customQualsSrcDir, "harness/generated/CertifiedGuards.java").exists())
+            val metadata = File(success.bundleDir, SynthesisStage.SYNTHESIS_METADATA).readText()
+            assertFalse(metadata.contains("certified_helpers_digest"), metadata)
+            assertFalse(metadata.contains("guard_template_digest"), metadata)
+            assertTrue(
+                fixture.database.projections.single().compilationEvents.none {
+                    it.stage == "synthesis_purity_canary"
+                },
+            )
+        }
+    }
+
+    @Test
     fun `builtin decision rejects custom qualifier sources`() = runBlocking {
         withFixture(AllowedCheckers.BUILTIN_ONLY, customDecision = false) { fixture ->
             val result = fixture.stage.execute(fixture.context, SynthesisInput(bug))
@@ -328,6 +394,7 @@ class SynthesisStageTest {
         retrySessions: Int? = null,
         freedomLevel: FreedomLevel = FreedomLevel.LEVEL_0,
         featureLevels: Map<String, String> = emptyMap(),
+        guardDecision: String? = null,
         sourcesWriter: ((File) -> Unit)? = null,
         block: suspend (Fixture) -> Unit,
     ) {
@@ -360,6 +427,9 @@ class SynthesisStageTest {
                         append("  *SynthesisCheckerCanaryPoly.java*)\n")
                         append("    echo 'SynthesisCheckerCanaryPoly.java:9: error: [assignment] incompatible types'\n")
                         append("    exit 1;;\n")
+                        append("  *SynthesisCheckerCanaryPurity.java*)\n")
+                        append("    echo 'SynthesisCheckerCanaryPurity.java:5: error: [purity.not.deterministic.not.sideeffectfree.assign.field] changed'\n")
+                        append("    exit 1;;\n")
                         append("esac\n")
                         append(canaryScript ?: "exit 0")
                         append('\n')
@@ -379,6 +449,9 @@ class SynthesisStageTest {
                 writeGuide(cwd)
                 if (sources) {
                     if (sourcesWriter != null) sourcesWriter(cwd) else writeSources(cwd, malformed)
+                }
+                if (guardDecision != null) {
+                    cwd.resolve(GuardDecision.FILE_NAME).writeText(guardDecision)
                 }
             }
             val javac = FakeJavac()

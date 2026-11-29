@@ -449,8 +449,25 @@ object QualifierValidator {
     fun validateCertifiedHelpers(sourceDir: File, policy: EffectiveFreedomPolicy): List<String> {
         if (!policy.enabled("certified_guard_templates")) return emptyList()
         if (!sourceDir.isDirectory) return listOf("custom_quals_src/ is missing")
-        val allowedBodies = GuardTemplateCatalog.templates.map { it.body }.toSet()
         val problems = mutableListOf<String>()
+        // The harness decision, when present, pins the exact expected bytes.
+        // Without it, the source's own template header is re-emitted and compared.
+        val decision = listOf(
+            sourceDir.resolveSibling(GuardDecision.FILE_NAME),
+            sourceDir.resolve(GuardDecision.FILE_NAME),
+        ).firstNotNullOfOrNull { file ->
+            runCatching { GuardDecisionParser.parse(file, policy) }.getOrNull()
+        }
+        val expected = if (decision != null && GuardDecisionValidator.validate(decision).isEmpty()) {
+            decision.guard?.let { selection ->
+                runCatching {
+                    GuardTemplateCatalog.emitJava(selection.templateId, selection.literalArguments)
+                }.getOrNull()
+            }
+        } else {
+            null
+        }
+        var emittedFound = false
         sourceDir.walkTopDown().filter { it.isFile && it.extension == "java" }.forEach { file ->
             val cu = runCatching { StaticJavaParser.parse(file) }.getOrElse {
                 problems += "${file.name}: parse error: ${it.message}"
@@ -461,21 +478,21 @@ object QualifierValidator {
                     problems += "${file.name}: helper class '${type.nameAsString}' is not a certified guard template"
                     return@forEach
                 }
-                val methods = type.methods
-                if (methods.size != 1) {
-                    problems += "${file.name}: certified guards must declare exactly one helper method"
-                    return@forEach
+                emittedFound = true
+                val source = file.readText()
+                val matches = if (expected != null) {
+                    source == expected
+                } else {
+                    GuardTemplateCatalog.isHarnessEmitted(source)
                 }
-                val method: MethodDeclaration = methods.single()
-                val annotations = method.annotations.map { it.nameAsString.substringAfterLast('.') }.toSet()
-                if (!annotations.containsAll(setOf("Pure", "SideEffectFree"))) {
-                    problems += "${file.name}: certified helper must be @Pure and @SideEffectFree"
-                }
-                val body = method.body.map { block -> block.statements.joinToString(" ") { it.toString() } }.orElse("")
-                if (body !in allowedBodies) {
-                    problems += "${file.name}: helper body is not an instantiated certified template"
+                if (!matches) {
+                    problems += "${file.name}: helper source is not a byte-exact harness-emitted certified template"
                 }
             }
+        }
+        if (expected != null && !emittedFound) {
+            problems += "guard decision requires the harness-emitted CertifiedGuards.java; " +
+                "delete any agent-authored helper and let the harness generate it"
         }
         return problems
     }

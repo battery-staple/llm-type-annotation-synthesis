@@ -1,6 +1,8 @@
 package pipeline.config
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
 import java.security.MessageDigest
 
 @Serializable
@@ -63,6 +65,14 @@ object GuardTemplateCatalog {
         return bytes.joinToString("") { "%02x".format(it) }
     }
 
+    /** Path, relative to `custom_quals_src/`, where the harness writes its generated helper. */
+    const val GENERATED_SOURCE_PATH = "harness/generated/CertifiedGuards.java"
+
+    /**
+     * Emits the one admissible helper source. The header records the selected
+     * template and its literal arguments so a validator can re-emit the expected
+     * bytes from the source itself and compare them exactly.
+     */
     fun emitJava(templateId: String, literalArguments: List<String>): String {
         val spec = byId[templateId]
             ?: throw IllegalArgumentException(
@@ -76,6 +86,9 @@ object GuardTemplateCatalog {
             append("package demo.guards;\n")
             append("import org.checkerframework.dataflow.qual.Pure;\n")
             append("import org.checkerframework.dataflow.qual.SideEffectFree;\n")
+            append("// harness-owned; generated from a certified template\n")
+            append("// certified-template: $templateId\n")
+            append("// literal-arguments: ${literalArgumentsJson(literalArguments)}\n")
             append("public final class CertifiedGuards {\n")
             append("  @Pure @SideEffectFree\n")
             append("  public static ${spec.signature} {\n")
@@ -85,9 +98,39 @@ object GuardTemplateCatalog {
         }
     }
 
-    internal fun isJavaLiteral(value: String): Boolean {
+    /** SHA-256 of the exact emitted source, recorded as `certified_helpers_digest`. */
+    fun sourceDigest(source: String): String = hex(MessageDigest.getInstance("SHA-256").digest(source.toByteArray(Charsets.UTF_8)))
+
+    private fun literalArgumentsJson(args: List<String>): String =
+        JsonArray(args.map(::JsonPrimitive)).toString()
+
+    /** Reads the template id and literal arguments back from a harness-emitted source. */
+    fun decodeEmittedSource(source: String): EmittedGuard? {
+        val templateId = Regex("""^// certified-template: (.*)$""", RegexOption.MULTILINE)
+            .find(source)?.groupValues?.get(1)?.trim() ?: return null
+        val argsText = Regex("""^// literal-arguments: (.*)$""", RegexOption.MULTILINE)
+            .find(source)?.groupValues?.get(1)?.trim() ?: return null
+        val arguments = runCatching {
+            pipeline.util.PipelineJson.json.parseToJsonElement(argsText)
+        }.getOrNull() as? JsonArray ?: return null
+        val literalArguments = arguments.mapNotNull { (it as? JsonPrimitive)?.content }
+        if (literalArguments.size != arguments.size) return null
+        return EmittedGuard(templateId, literalArguments)
+    }
+
+    data class EmittedGuard(val templateId: String, val literalArguments: List<String>)
+
+    /** True when [source] is byte-identical to the harness emission it claims to be. */
+    fun isHarnessEmitted(source: String): Boolean {
+        val decoded = decodeEmittedSource(source) ?: return false
+        return runCatching { emitJava(decoded.templateId, decoded.literalArguments) }.getOrNull() == source
+    }
+
+    fun isJavaLiteral(value: String): Boolean {
         val v = value.trim()
         return (v.length >= 2 && v.first() == '"' && v.last() == '"') ||
             v.toIntOrNull() != null || v.toLongOrNull() != null
     }
+
+    private fun hex(bytes: ByteArray): String = bytes.joinToString("") { "%02x".format(it) }
 }
