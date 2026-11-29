@@ -200,7 +200,7 @@ class SynthesisStage(
         val policy = ctx.config.effectiveFreedomPolicy()
         val policyVars = policy.promptVariables()
         val builtinQualifierWarning = noEnabledBuiltinQualifierWarning(builtinChecker.qualifierNames, policy)
-        val basePrompt = PromptTemplates.render(
+        val basePrompt = PromptTemplates.renderStrict(
             template,
             mapOf(
                 "builtin_checker_policy_warning" to builtinQualifierWarning,

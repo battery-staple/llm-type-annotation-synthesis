@@ -558,7 +558,7 @@ internal fun applicationPrompt(template: String, lattice: SynthesizedLattice, ct
     val freedomVars = policy.promptVariables()
     val enabledContracts = BuiltinCheckerCatalog.enabledContractAnnotationNames(policy)
     val enabledDependent = BuiltinCheckerCatalog.enabledDependentQualifierNames(policy)
-    return PromptTemplates.render(
+    return PromptTemplates.renderStrict(
         template,
         mapOf(
             "placement_guide" to lattice.placementGuideFile.readText(),

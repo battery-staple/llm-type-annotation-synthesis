@@ -75,6 +75,28 @@ object PromptTemplates {
         }
         return result
     }
+
+    /**
+     * Strict rendering for production prompts. Substitution behaves exactly as in
+     * [render], then the rendered text is scanned for any remaining `{{...}}`: a
+     * leftover means the template and the value map disagree, or a value itself
+     * introduced a placeholder. Neither should ever reach an agent, so fail loudly
+     * instead of shipping a prompt with unresolved placeholders.
+     */
+    fun renderStrict(template: String, values: Map<String, String>): String {
+        val result = render(template, values)
+        val unresolved = Regex("""\{\{[^{}]+\}\}""")
+            .findAll(result)
+            .map { it.value }
+            .sorted()
+            .toList()
+        if (unresolved.isNotEmpty()) {
+            throw IllegalArgumentException(
+                "unresolved prompt placeholder(s): ${unresolved.joinToString(", ")}"
+            )
+        }
+        return result
+    }
 }
 
 /**
