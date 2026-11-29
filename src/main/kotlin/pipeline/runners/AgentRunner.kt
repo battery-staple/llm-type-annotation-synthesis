@@ -19,8 +19,10 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import mu.KotlinLogging
+import pipeline.ports.AgentLayout
 import pipeline.ports.AgentRunResult
 import pipeline.ports.AgentRunner
+import pipeline.ports.ExecutionHandle
 import pipeline.stages.AgentEventType
 import pipeline.stages.AgentTranscriptEvent
 import pipeline.util.TranscriptStream
@@ -55,24 +57,39 @@ class CoroutineOpenCodeRunner(
     // this DB contains the OpenCode Go account/credential rows copied by
     // OpenCodeDb, so provider routing resolves opencode-go/* models.
     private val databasePath: String? = null,
-    private val concurrency: Semaphore = Semaphore(8)
+    private val concurrency: Semaphore = Semaphore(8),
+    // Docker mode: every session runs in its own agent container. Null keeps
+    // today's host process, unchanged.
+    private val sandbox: DockerAgentSandbox? = null
 ) : AgentRunner {
 
     private val log = KotlinLogging.logger {}
     private val json = Json { ignoreUnknownKeys = true; explicitNulls = false }
 
-    override suspend fun runAgent(
+    override val layout: AgentLayout get() = sandbox?.layout ?: AgentLayout.HOST
+
+    /** A started session: its process or container, its private DB, and how to clean up after it. */
+    private class Session(val handle: ExecutionHandle, val databaseFile: File, val cleanup: () -> Unit)
+
+    /** A host OpenCode process; [kill] is the graceful-then-forcible tree kill used before containers. */
+    private inner class HostAgentHandle(private val process: Process) : ExecutionHandle {
+        override val stdout: java.io.InputStream get() = process.inputStream
+        override val stderr: java.io.InputStream get() = process.errorStream
+        override val stdin: java.io.OutputStream get() = process.outputStream
+        override fun isAlive(): Boolean = process.isAlive()
+        override fun waitFor(timeout: Long, unit: TimeUnit): Boolean = process.waitFor(timeout, unit)
+        override fun exitValue(): Int = process.exitValue()
+        override fun kill() = terminateTree(process)
+    }
+
+    private fun startHost(
         prompt: String,
         cwd: File,
-        agentRole: String,
         model: String,
-        maxSteps: Int,
-        timeoutSeconds: Long,
         seed: Long,
         temperature: Double,
         environment: Map<String, String>,
-        onEvent: (suspend (AgentTranscriptEvent) -> Unit)?
-    ): AgentRunResult = concurrency.withPermit { withContext(Dispatchers.IO) {
+    ): Session {
         // --thinking is required for OpenCode 2.x to emit reasoning parts in the
         // JSON event stream; without it the viewer's live transcript has nothing
         // to render as Thinking until end-of-run DB reconciliation.
@@ -114,7 +131,6 @@ class CoroutineOpenCodeRunner(
             throw IllegalStateException("Could not seed private OpenCode database", t)
         }
         env["OPENCODE_DB"] = ownedDbPath
-
         val process = try {
             builder.start()
         } catch (t: Throwable) {
@@ -123,17 +139,78 @@ class CoroutineOpenCodeRunner(
         }
         // No interactive stdin: the CLI must see EOF or it may wait indefinitely.
         runCatching { process.outputStream.close() }
+        return Session(HostAgentHandle(process), File(ownedDbPath)) { deleteIsolatedDb(ownedDbPath) }
+    }
+
+    /**
+     * The same session in an agent container. The private DB lives in a
+     * session directory mounted at `/session`, so reasoning reconciliation
+     * reads it from the host after the container exits. The prompt goes on
+     * stdin: Linux caps a single argument at 128 KiB, and repair prompts
+     * carrying checker output can exceed it.
+     */
+    private fun startContainer(
+        sandbox: DockerAgentSandbox,
+        prompt: String,
+        cwd: File,
+        model: String,
+        seed: Long,
+        temperature: Double,
+        environment: Map<String, String>,
+    ): Session {
+        val sessionDir = Files.createTempDirectory("opencode-session-").toFile()
+        val dbFile = sessionDir.resolve(DockerAgentSandbox.SESSION_DB)
+        try {
+            OpenCodeDb.cloneForInvocation(databasePath?.let(::File), dbFile)
+        } catch (t: Throwable) {
+            sessionDir.deleteRecursively()
+            throw IllegalStateException("Could not seed private OpenCode database", t)
+        }
+        val command = listOf(DockerAgentSandbox.OPENCODE, "run", "--standalone", "--auto", "--format", "json", "--thinking", "-m", model)
+        val env = baseEnvironment + environment + mapOf(
+            "PIPELINE_AGENT_SEED" to seed.toString(),
+            "PIPELINE_AGENT_TEMPERATURE" to temperature.toString(),
+        )
+        val handle = try {
+            sandbox.backend.start(sandbox.spec(command, cwd, sessionDir, env - "OPENCODE_DB"))
+        } catch (t: Throwable) {
+            sessionDir.deleteRecursively()
+            throw t
+        }
+        // Written from a thread: a prompt larger than the pipe buffer would
+        // otherwise block until the container reads it.
+        Thread({
+            runCatching { handle.stdin.bufferedWriter(Charsets.UTF_8).use { it.write(prompt) } }
+        }, "opencode-stdin").apply { isDaemon = true; start() }
+        return Session(handle, dbFile) { sessionDir.deleteRecursively() }
+    }
+
+    override suspend fun runAgent(
+        prompt: String,
+        cwd: File,
+        agentRole: String,
+        model: String,
+        maxSteps: Int,
+        timeoutSeconds: Long,
+        seed: Long,
+        temperature: Double,
+        environment: Map<String, String>,
+        onEvent: (suspend (AgentTranscriptEvent) -> Unit)?
+    ): AgentRunResult = concurrency.withPermit { withContext(Dispatchers.IO) {
+        val session = sandbox?.let { startContainer(it, prompt, cwd, model, seed, temperature, environment) }
+            ?: startHost(prompt, cwd, model, seed, temperature, environment)
+        val process = session.handle
         val stdoutLines = Collections.synchronizedList(mutableListOf<String>())
         val stderrBuffer = StringBuilder()
         val outThread = Thread({
             try {
-                process.inputStream.bufferedReader().forEachLine { stdoutLines.add(it) }
+                process.stdout.bufferedReader().forEachLine { stdoutLines.add(it) }
             } catch (_: Exception) {
             }
         }, "opencode-stdout").apply { isDaemon = true; start() }
         val errThread = Thread({
             try {
-                process.errorStream.bufferedReader().forEachLine { line ->
+                process.stderr.bufferedReader().forEachLine { line ->
                     synchronized(stderrBuffer) { stderrBuffer.appendLine(line) }
                 }
             } catch (_: Exception) {
@@ -259,29 +336,29 @@ class CoroutineOpenCodeRunner(
         try {
             while (true) {
                 drainAvailable()
-                if (stepsCounted >= maxSteps && process.isAlive) {
-                    terminateTree(process)
+                if (stepsCounted >= maxSteps && process.isAlive()) {
+                    process.kill()
                     break
                 }
-                if (!process.isAlive) break
+                if (!process.isAlive()) break
                 if (System.nanoTime() >= deadlineNanos) {
                     timedOut = true
-                    terminateTree(process)
+                    process.kill()
                     break
                 }
                 delay(50)
             }
             // Reap the exit code with a short grace period after step-cap termination.
             val exited = process.waitFor(30, TimeUnit.SECONDS)
-            if (!exited && process.isAlive) terminateTree(process)
+            if (!exited && process.isAlive()) process.kill()
             drainAvailable()
-            exitCode = runCatching { if (process.isAlive) null else process.exitValue() }.getOrNull()
+            exitCode = runCatching { if (process.isAlive()) null else process.exitValue() }.getOrNull()
                 ?: runCatching {
                     if (process.waitFor(30, TimeUnit.SECONDS)) process.exitValue() else null
                 }.getOrNull()
         } catch (t: TimeoutCancellationException) {
             timedOut = true
-            terminateTree(process)
+            process.kill()
             runCatching { drainAvailable() }
             exitCode = runCatching {
                 if (process.waitFor(10, TimeUnit.SECONDS)) process.exitValue() else null
@@ -296,7 +373,7 @@ class CoroutineOpenCodeRunner(
                 }.getOrDefault(-1)
             }
             try {
-                val databaseFile = env["OPENCODE_DB"]?.let(::File)
+                val databaseFile: File? = session.databaseFile
                 if (databaseFile != null && sessionIds.isNotEmpty()) {
                     val persisted = OpenCodeDb.readReasoning(databaseFile, sessionIds)
                     val persistedSessions = persisted.mapTo(mutableSetOf()) { it.sessionId }
@@ -355,7 +432,7 @@ class CoroutineOpenCodeRunner(
                         runCatching { onEvent?.invoke(event) }
                     }
             }
-            ownedDbPath?.let { deleteIsolatedDb(it) }
+            session.cleanup()
         }
 
         val stderrText = synchronized(stderrBuffer) { stderrBuffer.toString() }.trim()

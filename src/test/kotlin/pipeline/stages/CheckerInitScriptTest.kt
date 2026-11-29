@@ -6,6 +6,7 @@ import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 import pipeline.config.BuildSection
 import pipeline.config.ProjectConfig
 import pipeline.db.CommitTriageUpdate
@@ -85,28 +86,101 @@ class CheckerInitScriptTest {
         }
     }
 
-    /**
-     * JSqlParser's JavaCC plugin realizes every JavaCompile task during
-     * configuration, `checkerPass` included, even when only `compileJava` runs.
-     * The -Aquals check must therefore wait until checkerPass executes, not run
-     * when the task is configured.
-     */
     @Test
-    fun `template defers the -Aquals check to checkerPass execution`() {
-        val template = resourceText("/templates/checker.init.gradle")
-        val registerBlock = template.substringAfter("project.tasks.register('checkerPass', JavaCompile) {")
-            .substringBefore("// Qualifier jars are compile/runtime visible")
-        assertContains(registerBlock, "options.compilerArgumentProviders.add(")
-        assertFalse("CF_AQUALS is required" in registerBlock, "the check must not run while the task is configured")
-        assertFalse("-Aquals=" in registerBlock, "-Aquals must come from the argument provider")
+    fun `application compile helper uses the harness init script and never runs the checker`() {
+        val root = Files.createTempDirectory("run-compile-script").toFile()
+        try {
+            val workspace = root.resolve("workspace").also { it.mkdirs() }
+            val ctx = context(root, workspace, BuildSection(subproject = "core"))
+            writeRunCompileScript(workspace, checker(root), ctx)
 
-        val provider = template.substringAfter("class CheckerQualsArgumentProvider")
-            .substringBefore("allprojects {")
-        assertContains(provider, "Iterable<String> asArguments()")
-        assertContains(provider, "CF_AQUALS is required for custom_qualifier_hierarchy")
-        assertContains(provider, "CF_AQUALS must be empty for builtin_checker")
-        // Both values stay @Input so a changed lattice is not reported UP-TO-DATE.
-        assertEquals(2, Regex("""@org\.gradle\.api\.tasks\.Input""").findAll(provider).count())
+            val script = workspace.resolve("run-compile.sh").readText()
+            assertTrue(script.startsWith("#!/usr/bin/env bash\n"), "shebang must start the file:\n$script")
+            assertContains(script, "exec ./gradlew :core:compileJava :core:compileTestJava --init-script")
+            assertContains(script, "export CUSTOM_QUAL_JAR_PATH=\"\$SCRIPT_DIR/.agent-libs/custom-quals.jar\"")
+            assertContains(script, "export CF_AQUALS=\"policy.qual.RawPolicyState\"")
+            assertFalse("checkerPass" in script, "the application agent must not run the checker")
+            assertFalse(Regex("""(?m)^\s+export""").containsMatchIn(script), "exports must not be indented:\n$script")
+        } finally {
+            FileOps.deleteRecursively(root)
+        }
+    }
+
+    @Test
+    fun `repair run-checker script keeps a column-zero shebang`() {
+        val root = Files.createTempDirectory("checker-run-shebang").toFile()
+        try {
+            val workspace = root.resolve("workspace").also { it.mkdirs() }
+            writeRunCheckerScript(workspace, checker(root), context(root, workspace, BuildSection()))
+            val script = workspace.resolve("run-checker.sh").readText()
+            assertTrue(script.startsWith("#!/usr/bin/env bash\n"), "shebang must start the file:\n$script")
+            assertContains(script, "\nexport GUARDRAILS_MODE=\"lenient\"\n")
+        } finally {
+            FileOps.deleteRecursively(root)
+        }
+    }
+
+    @Test
+    fun `host helpers keep the harness next to the workspace and pass no extra Gradle arguments`() {
+        val root = Files.createTempDirectory("helpers-host").toFile()
+        try {
+            val workspace = root.resolve("workspace").also { it.mkdirs() }
+            val ctx = context(root, workspace, BuildSection())
+            writeRunCheckerScript(workspace, checker(root), ctx)
+            writeRunCompileScript(workspace, checker(root), ctx)
+            val checkerScript = workspace.resolve("run-checker.sh").readText()
+            val compileScript = workspace.resolve("run-compile.sh").readText()
+            assertContains(checkerScript, "COUNT_DIR=\"\$SCRIPT_DIR/../.checker-invocations\"")
+            assertTrue(checkerScript.trimEnd().endsWith("--init-script \"\$SCRIPT_DIR/../.pipeline-init/checker.init.gradle\""), checkerScript)
+            assertTrue(compileScript.trimEnd().endsWith("--init-script \"\$SCRIPT_DIR/../.pipeline-init/checker.init.gradle\" --console=plain"), compileScript)
+            listOf(checkerScript, compileScript).forEach { script ->
+                assertFalse("JAVA_HOME" in script || "--offline" in script || "/gradle-ro" in script, script)
+                assertContains(script, "export CHECKERFRAMEWORK_HOME=\"${ctx.config.environment.checkerFrameworkHome}\"")
+            }
+        } finally {
+            FileOps.deleteRecursively(root)
+        }
+    }
+
+    @Test
+    fun `container helpers use container paths, the runtime JDK, and offline Gradle`() {
+        val root = Files.createTempDirectory("helpers-container").toFile()
+        try {
+            val workspace = root.resolve("workspace").also { it.mkdirs() }
+            val ctx = context(root, workspace, BuildSection(subproject = "core", runtimeJdk = "17"))
+            val layout = pipeline.ports.AgentLayout(
+                initScript = "/harness/checker.init.gradle",
+                counterDir = "/state/checker-invocations",
+                checkerFrameworkHome = "/opt/checker-framework",
+                jdkHomes = mapOf("17" to "/opt/java/17", "21" to "/opt/java/21"),
+                gradleArgs = listOf("--offline", "-Porg.gradle.java.installations.paths=/opt/java/17,/opt/java/21"),
+                gradlePrelude = "echo prelude",
+                workspacePath = "/workspace",
+            )
+            writeRunCheckerScript(workspace, checker(root), ctx, layout)
+            writeRunCompileScript(workspace, checker(root), ctx, layout)
+            val checkerScript = workspace.resolve("run-checker.sh").readText()
+            val compileScript = workspace.resolve("run-compile.sh").readText()
+            assertContains(checkerScript, "COUNT_DIR=\"/state/checker-invocations\"")
+            assertContains(
+                checkerScript,
+                "exec ./gradlew :core:checkerPass --init-script \"/harness/checker.init.gradle\" '--offline' " +
+                    "'-Porg.gradle.java.installations.paths=/opt/java/17,/opt/java/21'"
+            )
+            assertContains(compileScript, "--init-script \"/harness/checker.init.gradle\" --console=plain '--offline'")
+            listOf(checkerScript, compileScript).forEach { script ->
+                assertTrue(script.startsWith("#!/usr/bin/env bash\n"), script)
+                assertContains(script, "\nexport CHECKERFRAMEWORK_HOME=\"/opt/checker-framework\"\n")
+                assertContains(script, "\nexport JAVA_HOME=\"/opt/java/17\"\n")
+                assertContains(script, "\necho prelude\n")
+                assertFalse(root.path in script, "no host path reaches a container helper:\n$script")
+            }
+            // The prelude runs after the exports and before Gradle.
+            assertTrue(checkerScript.indexOf("export JAVA_HOME") < checkerScript.indexOf("echo prelude"))
+            assertTrue(checkerScript.indexOf("echo prelude") < checkerScript.indexOf("exec ./gradlew"))
+        } finally {
+            FileOps.deleteRecursively(root)
+        }
     }
 
     private fun checker(root: File) = CheckerConfig(

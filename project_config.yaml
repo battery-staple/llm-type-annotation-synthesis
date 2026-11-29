@@ -4,8 +4,8 @@
 # Relative paths are resolved against this file's directory.
 
 triage:
-  mode: "crawler"
-  manifest_file: "repos.yaml"
+  mode: "manifest"
+  manifest_file: "benchmarks.yaml"
   # Commit scan depth per repository; default 20. Raise explicitly for large crawls.
   depth: 20
   # Maximum verified samples admitted downstream (not a scan cap): all non-root
@@ -127,6 +127,39 @@ prompt:
 cache:
   stages_dir: ".cache/stages"
   enabled: true
+
+# Build-integration preflight between ingestion and triage (no LLM calls).
+# Off by default; `pipeline run --preflight` turns it on for one run. A
+# repository outside the supported envelope then ends with lifecycle status
+# `unsupported` and a reason code (docs/dockerization_plan.md, section 7.3).
+# `pipeline preflight` runs it on its own regardless of this setting.
+preflight:
+  enabled: false
+  # P7: run the full test task at clean C-1 under the build timeout.
+  suite_check: true
+
+# Where harness Gradle builds and agent sessions run
+# (docs/dockerization_plan.md, Phases 1-2). "local": on the host, as before.
+# "docker": one container per Gradle invocation and per agent session from
+# `image` (build it with
+# `docker build -f docker/runtime.Dockerfile -t lltas-runtime:0.2 docker`);
+# `--backend` overrides this for one command.
+execution:
+  backend: "local"
+  image: "lltas-runtime:0.2"
+  # Blank: resolved from `image` at startup and recorded in the run's config
+  # snapshot. Set it to refuse any other image.
+  image_id: ""
+  # Per build container. The checker fork alone requests a 4 GB heap; keep
+  # concurrency.builds x build_memory within the Docker VM's memory.
+  build_memory: "6g"
+  cpus: 4
+  # Per agent container, including the checker runs started by its helpers.
+  agent_memory: "6g"
+  # The only hosts agent containers can reach (HTTPS, through a proxy on an
+  # internal network), unless repair.internet_access is true. opencode-go
+  # models are served by opencode.ai.
+  agent_egress_hosts: ["opencode.ai"]
 
 verification:
   scope: "full_suite"

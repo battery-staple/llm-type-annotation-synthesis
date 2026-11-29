@@ -78,6 +78,9 @@ data class AgentRunResult(
 )
 
 interface AgentRunner {
+    /** Where this runner's agents find the harness; stages write helper scripts for it. */
+    val layout: AgentLayout get() = AgentLayout.HOST
+
     /**
      * The optional [onEvent] callback is invoked per parsed turn/event so a caller can
      * audit and roll back an edit before the next turn. If it is not supplied, the
@@ -182,6 +185,146 @@ interface BuildRunner {
     ): CheckerResult
 }
 
+/**
+ * Arbitrary Gradle invocations for preflight, which runs task lists and probe
+ * init scripts that the stage-specific [BuildRunner] calls do not cover.
+ * [tasks] are passed to Gradle verbatim (callers qualify project paths); a
+ * non-null [checker] adds the harness init script and environment exactly as
+ * [BuildRunner.compile] does, and [extraEnv] overrides that environment.
+ * [writableDirs] are directories outside the worktree the build writes to (a
+ * probe report); a build container mounts them writable, and everything else
+ * outside the worktree read-only or not at all.
+ */
+interface GradleTaskRunner {
+    suspend fun runTasks(
+        worktreeDir: File,
+        tasks: List<String>,
+        checker: CheckerConfig? = null,
+        extraInitScripts: List<File> = emptyList(),
+        extraEnv: Map<String, String> = emptyMap(),
+        writableDirs: List<File> = emptyList()
+    ): BuildResult
+}
+
+// Port 3b: Execution backend (Dockerization plan, section 3.1)
+
+/**
+ * A host path made visible to a container. Build containers mount at the
+ * same path ([target] null); agent containers use fixed container paths
+ * (plan section 3.2), so the agent never sees the host layout.
+ */
+data class Mount(val path: File, val readOnly: Boolean = true, val target: String? = null)
+
+/**
+ * Container-only settings; the local backend ignores them. The defaults are
+ * a build container: the default bridge network, the working directory at the
+ * host path, the backend's build memory limit, and the shared Gradle home
+ * mounted writable.
+ */
+data class ContainerOptions(
+    /** Docker network to attach to; null is the default bridge. */
+    val network: String? = null,
+    /** Working directory inside the container; null is [ExecSpec.cwd]'s host path. */
+    val workdir: String? = null,
+    /** `--memory` for this container; null is the backend's build limit. */
+    val memory: String? = null,
+    /** Mount the shared Gradle home read-only at this path instead of writable at its own. */
+    val gradleHomeReadOnlyAt: String? = null,
+    /** Keep stdin open (`docker run -i`) so the caller can write to it. */
+    val interactive: Boolean = false,
+)
+
+/**
+ * One subprocess invocation. For the local backend, [environment] is laid over
+ * the pipeline's own environment as before; for a container backend it is the
+ * container's whole environment, so callers pass an explicit allowlist.
+ * [mounts] are ignored by the local backend, which sees the whole host.
+ */
+data class ExecSpec(
+    val command: List<String>,
+    val cwd: File,
+    val environment: Map<String, String> = emptyMap(),
+    val mounts: List<Mount> = emptyList(),
+    /** Short label for container names and labels ("build" or "agent"). */
+    val kind: String = "build",
+    val container: ContainerOptions = ContainerOptions(),
+)
+
+/**
+ * How an agent's helper scripts (`run-compile.sh`, `run-checker.sh`) reach
+ * the harness, written into the scripts by the stages. On the host the
+ * harness files sit next to the workspace; in an agent container they are at
+ * fixed container paths, Gradle runs offline from the read-only shared cache,
+ * and toolchains come only from the image (plan sections 3.2, 3.4, 3.5).
+ */
+data class AgentLayout(
+    /** Shell expression for the checker init script. */
+    val initScript: String,
+    /** Shell expression for the directory holding the checker-invocation counter. */
+    val counterDir: String,
+    /** The Checker Framework as the agent sees it; null means the configured host path. */
+    val checkerFrameworkHome: String? = null,
+    /** JDK feature version to its home, for `JAVA_HOME`; empty leaves `JAVA_HOME` inherited. */
+    val jdkHomes: Map<String, String> = emptyMap(),
+    /** Appended to every agent-side Gradle invocation. */
+    val gradleArgs: List<String> = emptyList(),
+    /** Shell lines run before Gradle, after `SCRIPT_DIR` is set. */
+    val gradlePrelude: String = "",
+    /** Where the agent sees its workspace; null means the host path. */
+    val workspacePath: String? = null,
+) {
+    /** How the agent names [file], a file inside [workspace]. */
+    fun agentPath(workspace: File, file: File): String {
+        val root = workspacePath ?: return file.absolutePath
+        val relative = file.absoluteFile.relativeTo(workspace.absoluteFile).invariantSeparatorsPath
+        return if (relative.isEmpty()) root else "$root/$relative"
+    }
+
+    companion object {
+        /** Host agents: today's layout, unchanged. */
+        val HOST = AgentLayout(
+            initScript = "\$SCRIPT_DIR/../.pipeline-init/checker.init.gradle",
+            counterDir = "\$SCRIPT_DIR/../.checker-invocations",
+        )
+
+        /** Host directory holding the init script for the agent in [workspace]. */
+        fun initDir(workspace: File): File = workspace.absoluteFile.parentFile.resolve(".pipeline-init")
+
+        /** Host directory holding the checker-invocation counter for the agent in [workspace]. */
+        fun counterDir(workspace: File): File = workspace.absoluteFile.parentFile.resolve(".checker-invocations")
+    }
+}
+
+/**
+ * A running invocation. A plain [Process] is not enough for containers: there
+ * the process is the `docker` client, killing it leaves the container running,
+ * and it can exit while the container still runs. [kill] stops the whole
+ * invocation, container included.
+ */
+interface ExecutionHandle {
+    val stdout: java.io.InputStream
+    val stderr: java.io.InputStream
+    val stdin: java.io.OutputStream
+    fun isAlive(): Boolean
+    fun waitFor(timeout: Long, unit: java.util.concurrent.TimeUnit): Boolean
+    fun exitValue(): Int
+    fun kill()
+}
+
+interface ExecutionBackend {
+    /** "local" or "docker"; recorded with results. */
+    val name: String
+
+    /** The runtime image's ID, or null for the local backend. */
+    val imageIdentity: String?
+
+    fun start(spec: ExecSpec): ExecutionHandle
+
+    /** Runs to completion, killing the invocation after [timeoutSeconds]. */
+    fun run(spec: ExecSpec, timeoutSeconds: Long, stdin: String? = null): pipeline.util.ProcResult =
+        pipeline.util.Processes.collect(start(spec), timeoutSeconds, stdin)
+}
+
 // Port 4: In-Process Compiler & Packaging
 data class JavacDiagnostic(
     val kind: String,
@@ -229,4 +372,7 @@ interface DatabasePort {
         stageAttemptNumber: Int? = null,
         internalAttemptNumber: Int? = null
     ): List<DiscardedAttemptRecord>
+
+    /** Records one preflight outcome; a no-op for stores that do not keep them. */
+    suspend fun recordPreflight(result: pipeline.db.PreflightResultRecord) {}
 }

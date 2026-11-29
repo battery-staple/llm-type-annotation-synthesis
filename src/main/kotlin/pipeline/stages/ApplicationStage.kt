@@ -27,6 +27,7 @@ import pipeline.db.GuardrailEventRecord
 import pipeline.db.TelemetryProjection
 import pipeline.db.TestExecutionRecord
 import pipeline.db.TestRunRecord
+import pipeline.ports.AgentLayout
 import pipeline.ports.AgentRunner
 import pipeline.ports.BuildRunner
 import pipeline.ports.DatabasePort
@@ -126,62 +127,11 @@ class ApplicationStage(
             sampleTemperature = ctx.sampleTemperature,
         )
         val workspace = ctx.agentWorkspaceDir.resolve("application_${ctx.runId}")
-        prepareWorkspace(worktree, workspace, lattice, ctx)
+        prepareWorkspace(worktree, workspace, lattice, ctx, agentRunner.layout)
 
         val policy = ctx.config.effectiveFreedomPolicy()
-        val builtin = if (lattice.checkerCategory == CheckerCategory.BUILTIN_CHECKER) {
-            BuiltinCheckerCatalog.get(lattice.processor)
-        } else {
-            null
-        }
-        // Union of the catalog/synthesized qualifiers and the dependent
-        // qualifiers currently enabled by the policy. Disabled dependent names
-        // are removed even when the catalog lists them, so prompts, guard and
-        // cache keys all agree on what the agent may use.
-        val qualifierNames = BuiltinCheckerCatalog.visibleQualifierNames(
-            builtin?.qualifierNames ?: lattice.qualifierClassNames.map { it.value },
-            policy,
-        )
-        val importPrefixes = (builtin?.let { setOf(it.importPrefix) }
-            ?: QualifierDiscovery.packagePrefixes(lattice.customQualsSrcDir)
-                .ifEmpty { setOf("org.checkerframework") }) +
-            qualifierNames.map { it.substringBeforeLast('.') }.toSet()
-        val checkerModeNote = (if (builtin != null) {
-            "This run uses the built-in ${builtin.displayName} (`${builtin.processor}`). " +
-                "Apply that checker's annotations, listed below, according to the placement guide; " +
-                "do not invent custom qualifier names."
-        } else {
-            "This run uses a synthesized marker qualifier hierarchy. Use only the qualifiers listed below."
-        }) + noEnabledQualifiersWarning(qualifierNames)
-        val freedomVars = policy.promptVariables()
-        val enabledContracts = BuiltinCheckerCatalog.enabledContractAnnotationNames(policy)
-        val enabledDependent = BuiltinCheckerCatalog.enabledDependentQualifierNames(policy)
-        val basePrompt = PromptTemplates.render(
-            template,
-            mapOf(
-                "placement_guide" to lattice.placementGuideFile.readText(),
-                "qualifier_names" to qualifierNames.joinToString(", "),
-                "qualifier_import_prefixes" to importPrefixes.joinToString(", "),
-                "checker_mode_note" to checkerModeNote,
-                "custom_quals_jar_path" to ".agent-libs/custom-quals.jar",
-                "non_triviality_requirement" to nonTrivialityRequirement(ctx.config.prompt.tellNonTrivialityError),
-                "production_roots" to pipeline.validators.SourceRoots.display(ctx.productionRoots),
-                "production_globs" to pipeline.validators.SourceRoots.displayGlobs(ctx.productionRoots),
-                "test_roots" to pipeline.validators.SourceRoots.display(ctx.testRoots),
-                "test_globs" to pipeline.validators.SourceRoots.displayGlobs(ctx.testRoots),
-                "capabilities_enabled" to freedomVars.getValue("capabilities_enabled"),
-                "capabilities_disabled" to freedomVars.getValue("capabilities_disabled"),
-                "restrictions_enforced" to freedomVars.getValue("restrictions_enforced"),
-                "restrictions_lifted" to freedomVars.getValue("restrictions_lifted"),
-                "lattice_rules" to freedomVars.getValue("lattice_rules"),
-                "contract_rules" to freedomVars.getValue("contract_rules"),
-                "dependent_qualifier_rules" to freedomVars.getValue("dependent_qualifier_rules"),
-                "source_shape_rule" to freedomVars.getValue("source_shape_rule"),
-                "enabled_contract_names" to simpleAnnotationNames(enabledContracts).ifEmpty { "none" },
-                "enabled_dependent_qualifier_names" to simpleAnnotationNames(enabledDependent).ifEmpty { "none" },
-                "forbidden_annotation_names" to simpleAnnotationNames(forbiddenAnnotationNames(policy)).ifEmpty { "none" },
-            ),
-        )
+        val builtin = builtinCheckerOf(lattice)
+        val basePrompt = applicationPrompt(template, lattice, ctx)
 
         val fullTranscript = state.fullTranscript
         val guardrailEvents = state.guardrailEvents
@@ -270,7 +220,7 @@ class ApplicationStage(
                     diagnostics = violations.joinToString("\n"),
                 )
                 resetWorktree(worktree)
-                prepareWorkspace(worktree, workspace, lattice, ctx)
+                prepareWorkspace(worktree, workspace, lattice, ctx, agentRunner.layout)
                 continue
             }
             val metrics = BuildMetrics(ctx, buildRunner)
@@ -285,7 +235,7 @@ class ApplicationStage(
                     diagnostics = compile.output,
                 )
                 resetWorktree(worktree)
-                prepareWorkspace(worktree, workspace, lattice, ctx)
+                prepareWorkspace(worktree, workspace, lattice, ctx, agentRunner.layout)
                 continue
             }
             val tests = metrics.tests("pre-existing suite", worktree, null, lattice.toCheckerConfig())
@@ -354,7 +304,7 @@ class ApplicationStage(
                     diagnostics = tests.output,
                 )
                 resetWorktree(worktree)
-                prepareWorkspace(worktree, workspace, lattice, ctx)
+                prepareWorkspace(worktree, workspace, lattice, ctx, agentRunner.layout)
                 continue
             }
             val checker = metrics.checker(
@@ -417,7 +367,7 @@ class ApplicationStage(
                     diagnostics = checkerLog + "\n" + checker.diagnostics.joinToString("\n") { it.message },
                 )
                 resetWorktree(worktree)
-                prepareWorkspace(worktree, workspace, lattice, ctx)
+                prepareWorkspace(worktree, workspace, lattice, ctx, agentRunner.layout)
                 continue
             }
             if (checker.errorCount == 0) {
@@ -575,6 +525,64 @@ internal fun noEnabledQualifiersWarning(names: Collection<String>): String = if 
     ""
 }
 
+/** The built-in checker [lattice] selects, or null for a synthesized qualifier hierarchy. */
+internal fun builtinCheckerOf(lattice: SynthesizedLattice) =
+    if (lattice.checkerCategory == CheckerCategory.BUILTIN_CHECKER) BuiltinCheckerCatalog.get(lattice.processor) else null
+
+/** The application prompt for [lattice], rendered from the `application.md` [template]. */
+internal fun applicationPrompt(template: String, lattice: SynthesizedLattice, ctx: RunContext): String {
+    val policy = ctx.config.effectiveFreedomPolicy()
+    val builtin = builtinCheckerOf(lattice)
+    // Union of the catalog/synthesized qualifiers and the dependent
+    // qualifiers currently enabled by the policy. Disabled dependent names
+    // are removed even when the catalog lists them, so prompts, guard and
+    // cache keys all agree on what the agent may use.
+    val qualifierNames = BuiltinCheckerCatalog.visibleQualifierNames(
+        builtin?.qualifierNames ?: lattice.qualifierClassNames.map { it.value },
+        policy,
+    )
+    val importPrefixes = (builtin?.let { setOf(it.importPrefix) }
+        ?: QualifierDiscovery.packagePrefixes(lattice.customQualsSrcDir)
+            .ifEmpty { setOf("org.checkerframework") }) +
+        qualifierNames.map { it.substringBeforeLast('.') }.toSet()
+    val checkerModeNote = (if (builtin != null) {
+        "This run uses the built-in ${builtin.displayName} (`${builtin.processor}`). " +
+            "Apply that checker's annotations, listed below, according to the placement guide; " +
+            "do not invent custom qualifier names."
+    } else {
+        "This run uses a synthesized marker qualifier hierarchy. Use only the qualifiers listed below."
+    }) + noEnabledQualifiersWarning(qualifierNames)
+    val freedomVars = policy.promptVariables()
+    val enabledContracts = BuiltinCheckerCatalog.enabledContractAnnotationNames(policy)
+    val enabledDependent = BuiltinCheckerCatalog.enabledDependentQualifierNames(policy)
+    return PromptTemplates.render(
+        template,
+        mapOf(
+            "placement_guide" to lattice.placementGuideFile.readText(),
+            "qualifier_names" to qualifierNames.joinToString(", "),
+            "qualifier_import_prefixes" to importPrefixes.joinToString(", "),
+            "checker_mode_note" to checkerModeNote,
+            "custom_quals_jar_path" to ".agent-libs/custom-quals.jar",
+            "non_triviality_requirement" to nonTrivialityRequirement(ctx.config.prompt.tellNonTrivialityError),
+            "production_roots" to pipeline.validators.SourceRoots.display(ctx.productionRoots),
+            "production_globs" to pipeline.validators.SourceRoots.displayGlobs(ctx.productionRoots),
+            "test_roots" to pipeline.validators.SourceRoots.display(ctx.testRoots),
+            "test_globs" to pipeline.validators.SourceRoots.displayGlobs(ctx.testRoots),
+            "capabilities_enabled" to freedomVars.getValue("capabilities_enabled"),
+            "capabilities_disabled" to freedomVars.getValue("capabilities_disabled"),
+            "restrictions_enforced" to freedomVars.getValue("restrictions_enforced"),
+            "restrictions_lifted" to freedomVars.getValue("restrictions_lifted"),
+            "lattice_rules" to freedomVars.getValue("lattice_rules"),
+            "contract_rules" to freedomVars.getValue("contract_rules"),
+            "dependent_qualifier_rules" to freedomVars.getValue("dependent_qualifier_rules"),
+            "source_shape_rule" to freedomVars.getValue("source_shape_rule"),
+            "enabled_contract_names" to simpleAnnotationNames(enabledContracts).ifEmpty { "none" },
+            "enabled_dependent_qualifier_names" to simpleAnnotationNames(enabledDependent).ifEmpty { "none" },
+            "forbidden_annotation_names" to simpleAnnotationNames(forbiddenAnnotationNames(policy)).ifEmpty { "none" },
+        ),
+    )
+}
+
 /**
  * The application prompt states the non-triviality requirement only when
  * `prompt.tell_non_triviality_error` is set: whether knowing it biases the
@@ -599,7 +607,13 @@ internal fun resetWorktree(worktree: File) {
     if (clean.exitCode != 0) throw RuntimeException("git clean -fdx failed: ${clean.output.takeLast(2000)}")
 }
 
-internal fun prepareWorkspace(worktree: File, workspace: File, lattice: SynthesizedLattice, ctx: RunContext) {
+internal fun prepareWorkspace(
+    worktree: File,
+    workspace: File,
+    lattice: SynthesizedLattice,
+    ctx: RunContext,
+    layout: AgentLayout = AgentLayout.HOST,
+) {
     FileOps.exportSanitized(
         worktree, workspace, excludeTests = false,
         testRoots = ctx.testRoots
@@ -623,8 +637,9 @@ internal fun prepareWorkspace(worktree: File, workspace: File, lattice: Synthesi
             StandardCopyOption.COPY_ATTRIBUTES,
         )
     }
+    writeRunCompileScript(workspace, lattice.toCheckerConfig(), ctx, layout)
     writeCheckerInitScript(workspace)
-    writeRunCompileScript(workspace, lattice.toCheckerConfig(), ctx)
+    Git.initSnapshot(workspace)
 }
 
 /**
@@ -635,7 +650,12 @@ internal fun prepareWorkspace(worktree: File, workspace: File, lattice: Synthesi
  * is decided by the stage, and showing the agent those errors would let it
  * steer placements by them (see `prompt.tell_non_triviality_error`).
  */
-internal fun writeRunCompileScript(workspace: File, checker: CheckerConfig, ctx: RunContext) {
+internal fun writeRunCompileScript(
+    workspace: File,
+    checker: CheckerConfig,
+    ctx: RunContext,
+    layout: AgentLayout = AgentLayout.HOST,
+) {
     val helper = workspace.resolve("run-compile.sh")
     val tasks = listOf(ctx.build.compileTask, "compileTestJava")
         .distinct()
@@ -649,8 +669,8 @@ internal fun writeRunCompileScript(workspace: File, checker: CheckerConfig, ctx:
         SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
         cd "${'$'}SCRIPT_DIR"
         $HARNESS_ENV_PLACEHOLDER
-        exec ${ctx.build.wrapperExecutable} $tasks --init-script "${'$'}SCRIPT_DIR/../.pipeline-init/checker.init.gradle" --console=plain
-        """.trimIndent().replace(HARNESS_ENV_PLACEHOLDER, harnessEnvExports(checker, ctx)),
+        exec ${ctx.build.wrapperExecutable} $tasks --init-script "${layout.initScript}" --console=plain${agentGradleArgs(layout)}
+        """.trimIndent().replace(HARNESS_ENV_PLACEHOLDER, harnessEnvExports(checker, ctx, layout)),
     )
     helper.setExecutable(true)
 }

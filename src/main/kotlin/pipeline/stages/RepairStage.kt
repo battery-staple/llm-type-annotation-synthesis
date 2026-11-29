@@ -22,6 +22,7 @@ import pipeline.db.CheckerRunRecord
 import pipeline.db.DiscardCheck
 import pipeline.db.GuardrailEventRecord
 import pipeline.db.TelemetryProjection
+import pipeline.ports.AgentLayout
 import pipeline.ports.AgentRunResult
 import pipeline.ports.AgentRunner
 import pipeline.ports.BuildRunner
@@ -132,7 +133,7 @@ class RepairStage(
         )
         val workspace = ctx.agentWorkspaceDir.resolve("repair_${ctx.runId}")
         val checker = input.checker
-        prepareRepairWorkspace(worktree, workspace, checker, ctx)
+        prepareRepairWorkspace(worktree, workspace, checker, ctx, agentRunner.layout)
 
         val initialErrors = sanitizeCheckerLogPaths(worktree, input.initialCheckerErrorsLog.readText()).take(MAX_PROMPT_ERRORS)
         val policy = ctx.config.effectiveFreedomPolicy()
@@ -256,7 +257,7 @@ class RepairStage(
                     diagnostics = lastAuditViolations.joinToString("\n"),
                 )
                 resetToBaseline(worktree)
-                prepareRepairWorkspace(worktree, workspace, checker, ctx)
+                prepareRepairWorkspace(worktree, workspace, checker, ctx, agentRunner.layout)
                 continue
             }
             if (checkerRunsUsed >= ctx.config.agent.maxCheckerInvocations) break
@@ -286,7 +287,7 @@ class RepairStage(
                     patch = DiscardedAttemptRecorder.patchOrNull(worktree),
                     diagnostics = lastDiagnostics,
                 )
-                refreshWorkspace(worktree, workspace, checker, ctx)
+                refreshWorkspace(worktree, workspace, checker, ctx, agentRunner.layout)
                 continue
             }
             if (result.errorCount == 0) {
@@ -300,7 +301,7 @@ class RepairStage(
                     patch = DiscardedAttemptRecorder.patchOrNull(worktree),
                     diagnostics = lastDiagnostics,
                 )
-                refreshWorkspace(worktree, workspace, checker, ctx)
+                refreshWorkspace(worktree, workspace, checker, ctx, agentRunner.layout)
                 prompt = basePrompt
             }
         }
@@ -690,7 +691,13 @@ internal fun resetToBaseline(worktree: File) {
 }
 
 /** Re-exports the annotated baseline into the agent workspace and restores helper files. */
-internal fun prepareRepairWorkspace(worktree: File, workspace: File, checker: CheckerConfig, ctx: RunContext) {
+internal fun prepareRepairWorkspace(
+    worktree: File,
+    workspace: File,
+    checker: CheckerConfig,
+    ctx: RunContext,
+    layout: AgentLayout = AgentLayout.HOST,
+) {
     FileOps.exportSanitized(
         worktree, workspace, testReadOnly = true,
         testRoots = ctx.testRoots
@@ -715,12 +722,19 @@ internal fun prepareRepairWorkspace(worktree: File, workspace: File, checker: Ch
         )
     }
     writeCheckerInitScript(workspace)
-    writeRunCheckerScript(workspace, checker, ctx)
+    writeRunCheckerScript(workspace, checker, ctx, layout)
+    Git.initSnapshot(workspace)
 }
 
 /** Re-exports accepted edits back into the agent workspace before the next agent turn. */
-internal fun refreshWorkspace(worktree: File, workspace: File, checker: CheckerConfig, ctx: RunContext) {
-    prepareRepairWorkspace(worktree, workspace, checker, ctx)
+internal fun refreshWorkspace(
+    worktree: File,
+    workspace: File,
+    checker: CheckerConfig,
+    ctx: RunContext,
+    layout: AgentLayout = AgentLayout.HOST,
+) {
+    prepareRepairWorkspace(worktree, workspace, checker, ctx, layout)
 }
 
 /**
@@ -729,7 +743,7 @@ internal fun refreshWorkspace(worktree: File, workspace: File, checker: CheckerC
  * runs matches the checker that scores its repair.
  */
 internal fun writeCheckerInitScript(workspace: File) {
-    CheckerInitScript.writeTo(workspace.parentFile.resolve(".pipeline-init"))
+    CheckerInitScript.writeTo(AgentLayout.initDir(workspace))
 }
 
 /**
@@ -737,7 +751,12 @@ internal fun writeCheckerInitScript(workspace: File) {
  * kept outside the workspace; the stage additionally enforces the budget on its own
  * checker invocations.
  */
-internal fun writeRunCheckerScript(workspace: File, checker: CheckerConfig, ctx: RunContext) {
+internal fun writeRunCheckerScript(
+    workspace: File,
+    checker: CheckerConfig,
+    ctx: RunContext,
+    layout: AgentLayout = AgentLayout.HOST,
+) {
     val max = ctx.config.agent.maxCheckerInvocations
     val script = workspace.resolve("run-checker.sh")
     script.writeText(
@@ -746,7 +765,7 @@ internal fun writeRunCheckerScript(workspace: File, checker: CheckerConfig, ctx:
         # Agent-side selected-checker entrypoint (budget-enforced). Not part of the audited diff.
         set -u
         SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-        COUNT_DIR="${'$'}SCRIPT_DIR/../.checker-invocations"
+        COUNT_DIR="${layout.counterDir}"
         MAX=$max
         mkdir -p "${'$'}COUNT_DIR"
         COUNT_FILE="${'$'}COUNT_DIR/count"
@@ -757,8 +776,8 @@ internal fun writeRunCheckerScript(workspace: File, checker: CheckerConfig, ctx:
         fi
         echo $((${'$'}COUNT + 1)) > "${'$'}COUNT_FILE"
         $HARNESS_ENV_PLACEHOLDER
-        exec ${ctx.build.wrapperExecutable} ${qualifiedTask(ctx.build, ctx.build.checkerTask)} --init-script "${'$'}SCRIPT_DIR/../.pipeline-init/checker.init.gradle"
-        """.trimIndent().replace(HARNESS_ENV_PLACEHOLDER, harnessEnvExports(checker, ctx)),
+        exec ${ctx.build.wrapperExecutable} ${qualifiedTask(ctx.build, ctx.build.checkerTask)} --init-script "${layout.initScript}"${agentGradleArgs(layout)}
+        """.trimIndent().replace(HARNESS_ENV_PLACEHOLDER, harnessEnvExports(checker, ctx, layout)),
     )
     script.setExecutable(true)
 }
@@ -772,8 +791,8 @@ internal const val HARNESS_ENV_PLACEHOLDER = "@@HARNESS_ENV@@"
  * helpers build exactly as the builds that score it. Expects `SCRIPT_DIR` to be
  * the workspace directory.
  */
-internal fun harnessEnvExports(checker: CheckerConfig, ctx: RunContext): String = listOf(
-    "export CHECKERFRAMEWORK_HOME=\"${ctx.config.environment.checkerFrameworkHome}\"",
+internal fun harnessEnvExports(checker: CheckerConfig, ctx: RunContext, layout: AgentLayout = AgentLayout.HOST): String = listOfNotNull(
+    "export CHECKERFRAMEWORK_HOME=\"${layout.checkerFrameworkHome ?: ctx.config.environment.checkerFrameworkHome}\"",
     "export CUSTOM_QUAL_JAR_PATH=\"${'$'}SCRIPT_DIR/.agent-libs/custom-quals.jar\"",
     "export CF_PROCESSOR=\"${checker.processor}\"",
     "export CF_AQUALS=\"${checker.qualifierClassNames.joinToString(",") { it.value }}\"",
@@ -781,6 +800,8 @@ internal fun harnessEnvExports(checker: CheckerConfig, ctx: RunContext): String 
     "export CF_SOURCE_COMPATIBILITY=\"${ctx.sourceCompatibility}\"",
     "export CF_TARGET_COMPATIBILITY=\"${ctx.targetCompatibility}\"",
     "export GUARDRAILS_MODE=\"${ctx.config.guardrails.mode.name.lowercase()}\"",
+    agentJavaHome(ctx, layout)?.let { "export JAVA_HOME=\"$it\"" },
+    layout.gradlePrelude.ifBlank { null },
 ).joinToString("\n")
 
 /**
@@ -846,6 +867,21 @@ internal fun repairCastRule(policy: CastPolicy): String = when (policy) {
             "  Suppressions, `@AssumeAssertion`, and edits to declarations, tests, or\n" +
             "  build files remain forbidden."
 }
+
+/**
+ * The JDK that runs the agent's Gradle: the benchmark's `runtime_jdk` from the
+ * image in an agent container, or null to inherit, as the harness does on the host.
+ */
+internal fun agentJavaHome(ctx: RunContext, layout: AgentLayout): String? =
+    if (layout.jdkHomes.isEmpty()) null
+    else layout.jdkHomes[ctx.build.runtimeJdk]
+        ?: throw IllegalArgumentException(
+            "runtime_jdk '${ctx.build.runtimeJdk}' is not in the runtime image (it has ${layout.jdkHomes.keys.joinToString()})"
+        )
+
+/** The layout's Gradle arguments, single-quoted, with a leading space; empty on the host. */
+internal fun agentGradleArgs(layout: AgentLayout): String =
+    layout.gradleArgs.joinToString("") { " '" + it.replace("'", "'\\''") + "'" }
 
 /** Records one guardrail event per violation; violations are treated opaquely as text. */
 internal fun appendRepairViolationEvents(

@@ -22,8 +22,10 @@ import pipeline.stages.CheckerConfig
 import pipeline.stages.Fqcn
 import pipeline.stages.GuardrailsMode
 import pipeline.stages.TestCoordinate
+import pipeline.ports.ExecSpec
+import pipeline.ports.ExecutionBackend
+import pipeline.ports.Mount
 import pipeline.util.Git
-import pipeline.util.Processes
 
 /**
  * Executes `./gradlew` in the target worktree. Checker runs use a dedicated
@@ -35,8 +37,45 @@ class GradleBuildRunner(
     private val build: BuildSection,
     private val sourceCompatibility: String,
     private val targetCompatibility: String,
-    private val concurrency: Semaphore = Semaphore(2)
-) : BuildRunner {
+    private val concurrency: Semaphore = Semaphore(2),
+    /**
+     * Arguments added to every invocation. Preflight passes
+     * `-Porg.gradle.java.installations.auto-download=false` so a missing
+     * toolchain fails instead of being downloaded into the Gradle home.
+     */
+    private val extraGradleArgs: List<String> = emptyList(),
+    /** Where Gradle runs: on the host, or in a build container (plan section 3.1). */
+    private val backend: ExecutionBackend = LocalBackend()
+) : BuildRunner, pipeline.ports.GradleTaskRunner {
+
+    init {
+        // Fail at construction, before any run starts, on a JDK the image lacks.
+        (backend as? DockerBackend)?.image?.jdkHome(build.runtimeJdk)
+    }
+
+    override suspend fun runTasks(
+        worktreeDir: File,
+        tasks: List<String>,
+        checker: CheckerConfig?,
+        extraInitScripts: List<File>,
+        extraEnv: Map<String, String>,
+        writableDirs: List<File>
+    ): BuildResult {
+        val env = baseEnv().toMutableMap()
+        val args = mutableListOf(build.wrapperExecutable)
+        args += tasks
+        args += listOf("--console=plain", "--stacktrace", "--no-watch-fs")
+        extraInitScripts.forEach { args += listOf("--init-script", it.absolutePath) }
+        if (checker != null) addCheckerInit(worktreeDir, checker, emptyList(), args, env)
+        env.putAll(extraEnv)
+        val result = runGradle(worktreeDir, args, env, writableDirs)
+        return BuildResult(
+            success = result.exitCode == 0 && !result.timedOut,
+            exitCode = result.exitCode,
+            output = result.output,
+            timedOut = result.timedOut
+        )
+    }
 
     private val logger = KotlinLogging.logger {}
 
@@ -192,9 +231,21 @@ class GradleBuildRunner(
         )
     }
 
-    private fun baseEnv(): Map<String, String> = buildMap {
-        if (config.environment.javaHome.isNotBlank()) put("JAVA_HOME", config.environment.javaHome)
-        if (config.environment.gradleUserHome.isNotBlank()) put("GRADLE_USER_HOME", config.environment.gradleUserHome)
+    /**
+     * The JDK and Gradle home. On the host they come from the configuration or
+     * the inherited environment; in a container they come from the image, and
+     * the host paths in `environment.*` are ignored (plan section 3.2).
+     */
+    private fun baseEnv(): Map<String, String> = when (val b = backend) {
+        is DockerBackend -> mapOf(
+            "JAVA_HOME" to b.image.jdkHome(build.runtimeJdk),
+            "GRADLE_USER_HOME" to b.image.gradleHome,
+            "HOME" to b.image.home,
+        )
+        else -> buildMap {
+            if (config.environment.javaHome.isNotBlank()) put("JAVA_HOME", config.environment.javaHome)
+            if (config.environment.gradleUserHome.isNotBlank()) put("GRADLE_USER_HOME", config.environment.gradleUserHome)
+        }
     }
 
     private fun checkerEnv(
@@ -234,7 +285,8 @@ class GradleBuildRunner(
     private suspend fun runGradle(
         worktreeDir: File,
         args: List<String>,
-        env: Map<String, String>
+        env: Map<String, String>,
+        writableDirs: List<File> = emptyList()
     ): pipeline.util.ProcResult = concurrency.withPermit { withContext(Dispatchers.IO) {
         // Application/repair/verification run `git clean -fdx` before their
         // builds, which deletes the ignored stub. Re-establish it immediately
@@ -245,87 +297,41 @@ class GradleBuildRunner(
             Git.ensureGradleSettingsIsolation(worktreeDir, File(build.wrapperExecutable).name)
         }.onFailure { logger.warn(it) { "Cannot prepare Gradle settings isolation for $worktreeDir" } }
         val timeoutSeconds = maxOf(60L, config.agent.timeoutMs / 1000L)
-        Processes.run(args, worktreeDir, environment = env, timeoutSeconds = timeoutSeconds)
+        val backendArgs = (backend as? DockerBackend)?.toolchainArgs.orEmpty()
+        val spec = ExecSpec(
+            command = args + extraGradleArgs + backendArgs,
+            cwd = worktreeDir.absoluteFile,
+            environment = env,
+            mounts = buildMounts(worktreeDir, args, env, writableDirs),
+        )
+        backend.run(spec, timeoutSeconds)
     } }
+}
 
-    private fun findTestXml(worktreeDir: File): List<File> =
-        worktreeDir.walkTopDown()
-            .filter { it.isFile && it.extension == "xml" && it.absolutePath.contains("test-results") }
-            .sortedBy { it.absolutePath }
-            .toList()
+/** Environment variables that name harness files a build reads (single paths). */
+private val HARNESS_PATH_VARIABLES = listOf("CHECKERFRAMEWORK_HOME", "CUSTOM_QUAL_JAR_PATH")
 
-    private fun parseTestXml(file: File): List<TestOutcome> {
-        val outcomes = mutableListOf<TestOutcome>()
-        val doc = runCatching {
-            val factory = DocumentBuilderFactory.newInstance()
-            factory.isNamespaceAware = false
-            factory.newDocumentBuilder().parse(file)
-        }.getOrNull() ?: return emptyList()
-        val cases = doc.getElementsByTagName("testcase")
-        for (i in 0 until cases.length) {
-            val node = cases.item(i) as? Element ?: continue
-            val suiteName = (node.parentNode as? Element)?.getAttribute("name").orEmpty()
-            val className = node.getAttribute("classname").ifEmpty { suiteName }
-            val method = node.getAttribute("name")
-            if (className.isBlank() || method.isBlank()) continue
-            val fqcn = runCatching { Fqcn(className) }.getOrNull() ?: continue
-            val timeMs = node.getAttribute("time").toDoubleOrNull()?.let { (it * 1000).toLong() } ?: 0L
-            var status = TestStatus.PASSED
-            var failureMessage: String? = null
-            val children = node.childNodes
-            for (j in 0 until children.length) {
-                val child = children.item(j) as? Element ?: continue
-                when (child.tagName) {
-                    "failure" -> {
-                        status = TestStatus.FAILED
-                        failureMessage = child.getAttribute("message").ifEmpty { child.textContent.trim() }
-                    }
-                    "error" -> {
-                        status = TestStatus.ERROR
-                        failureMessage = child.getAttribute("message").ifEmpty { child.textContent.trim() }
-                    }
-                    "skipped" -> status = TestStatus.SKIPPED
-                }
-            }
-            outcomes.add(
-                TestOutcome(
-                    testClass = fqcn,
-                    testMethod = method,
-                    status = status,
-                    durationMs = timeMs,
-                    failureMessage = failureMessage?.take(4000)
-                )
-            )
-        }
-        return outcomes
-    }
-
-    private val checkerLinePattern =
-        Regex("""^(.+\.java):(\d+):\s*(error|warning):\s*(?:\[([^\]]+)\]\s*)?(.*)$""")
-
-    private fun parseCheckerDiagnostics(output: String): List<CheckerDiagnostic> {
-        val diagnostics = mutableListOf<CheckerDiagnostic>()
-        output.lineSequence().forEach { rawLine ->
-            val line = rawLine.trim()
-            val match = checkerLinePattern.matchEntire(line) ?: return@forEach
-            val (path, row, severity, category, message) = match.destructured
-            diagnostics.add(
-                CheckerDiagnostic(
-                    filePath = path,
-                    lineNumber = row.toIntOrNull() ?: 0,
-                    columnNumber = null,
-                    severity = severity,
-                    errorCategory = category,
-                    message = message.trim()
-                )
-            )
-        }
-        // Gradle echoes failing diagnostics in the task summary and again in the
-        // build failure section; count each unique diagnostic once.
-        return diagnostics.distinctBy {
-            listOf(it.filePath, it.lineNumber, it.severity, it.errorCategory, it.message)
-        }
-    }
+/**
+ * What a build container sees (plan section 3.2): the worktree, writable; the
+ * Git directories its `.git` file points to, read-only, so build scripts that
+ * call `git` work; and each harness file at its own path, read-only: the init
+ * scripts passed on the command line, the Checker Framework, the qualifier jar,
+ * and `CF_EXTRA_CLASSPATH` entries. [writableDirs] are output directories a
+ * caller asked for. Nothing else of the host, in particular not the project
+ * root, `data/`, `.cache/` as a whole, or `.env`.
+ */
+internal fun buildMounts(
+    worktreeDir: File,
+    args: List<String>,
+    env: Map<String, String>,
+    writableDirs: List<File> = emptyList()
+): List<Mount> = buildList {
+    add(Mount(worktreeDir.absoluteFile, readOnly = false))
+    Git.externalGitDirs(worktreeDir).forEach { add(Mount(it, readOnly = true)) }
+    args.zipWithNext().filter { it.first == "--init-script" }.forEach { add(Mount(File(it.second).absoluteFile)) }
+    HARNESS_PATH_VARIABLES.mapNotNull { env[it] }.filter { it.isNotBlank() }.forEach { add(Mount(File(it).absoluteFile)) }
+    env["CF_EXTRA_CLASSPATH"]?.split(File.pathSeparator)?.filter { it.isNotBlank() }?.forEach { add(Mount(File(it).absoluteFile)) }
+    writableDirs.forEach { add(Mount(it.absoluteFile, readOnly = false)) }
 }
 
 private val checkerCrashPattern =
@@ -352,4 +358,83 @@ internal fun isTestCompileFailure(exitCode: Int, noXml: Boolean, output: String)
     if (mentionsCompileFailure) return true
     if (output.contains("No tests found for given includes")) return false
     return noXml
+}
+
+internal fun findTestXml(worktreeDir: File): List<File> =
+    worktreeDir.walkTopDown()
+        .filter { it.isFile && it.extension == "xml" && it.absolutePath.contains("test-results") }
+        .sortedBy { it.absolutePath }
+        .toList()
+
+internal fun parseTestXml(file: File): List<TestOutcome> {
+    val outcomes = mutableListOf<TestOutcome>()
+    val doc = runCatching {
+        val factory = DocumentBuilderFactory.newInstance()
+        factory.isNamespaceAware = false
+        factory.newDocumentBuilder().parse(file)
+    }.getOrNull() ?: return emptyList()
+    val cases = doc.getElementsByTagName("testcase")
+    for (i in 0 until cases.length) {
+        val node = cases.item(i) as? Element ?: continue
+        val suiteName = (node.parentNode as? Element)?.getAttribute("name").orEmpty()
+        val className = node.getAttribute("classname").ifEmpty { suiteName }
+        val method = node.getAttribute("name")
+        if (className.isBlank() || method.isBlank()) continue
+        val fqcn = runCatching { Fqcn(className) }.getOrNull() ?: continue
+        val timeMs = node.getAttribute("time").toDoubleOrNull()?.let { (it * 1000).toLong() } ?: 0L
+        var status = TestStatus.PASSED
+        var failureMessage: String? = null
+        val children = node.childNodes
+        for (j in 0 until children.length) {
+            val child = children.item(j) as? Element ?: continue
+            when (child.tagName) {
+                "failure" -> {
+                    status = TestStatus.FAILED
+                    failureMessage = child.getAttribute("message").ifEmpty { child.textContent.trim() }
+                }
+                "error" -> {
+                    status = TestStatus.ERROR
+                    failureMessage = child.getAttribute("message").ifEmpty { child.textContent.trim() }
+                }
+                "skipped" -> status = TestStatus.SKIPPED
+            }
+        }
+        outcomes.add(
+            TestOutcome(
+                testClass = fqcn,
+                testMethod = method,
+                status = status,
+                durationMs = timeMs,
+                failureMessage = failureMessage?.take(4000)
+            )
+        )
+    }
+    return outcomes
+}
+
+private val checkerLinePattern =
+    Regex("""^(.+\.java):(\d+):\s*(error|warning):\s*(?:\[([^\]]+)\]\s*)?(.*)$""")
+
+internal fun parseCheckerDiagnostics(output: String): List<CheckerDiagnostic> {
+    val diagnostics = mutableListOf<CheckerDiagnostic>()
+    output.lineSequence().forEach { rawLine ->
+        val line = rawLine.trim()
+        val match = checkerLinePattern.matchEntire(line) ?: return@forEach
+        val (path, row, severity, category, message) = match.destructured
+        diagnostics.add(
+            CheckerDiagnostic(
+                filePath = path,
+                lineNumber = row.toIntOrNull() ?: 0,
+                columnNumber = null,
+                severity = severity,
+                errorCategory = category,
+                message = message.trim()
+            )
+        )
+    }
+    // Gradle echoes failing diagnostics in the task summary and again in the
+    // build failure section; count each unique diagnostic once.
+    return diagnostics.distinctBy {
+        listOf(it.filePath, it.lineNumber, it.severity, it.errorCategory, it.message)
+    }
 }

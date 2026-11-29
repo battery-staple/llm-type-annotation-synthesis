@@ -138,6 +138,66 @@ object Git {
 
     fun revParse(cwd: File, ref: String): String = requireOk(run(cwd, "rev-parse", ref), "git rev-parse $ref")
 
+    /**
+     * Git directories outside [worktree] that Git needs to work in it: for a
+     * linked worktree, the repository its `.git` file points to (the common
+     * directory, which contains the per-worktree directory) and any object
+     * alternates. Empty for a worktree that holds its own `.git` directory and
+     * no alternates. Read from the files directly, without running git.
+     */
+    fun externalGitDirs(worktree: File): List<File> {
+        val root = worktree.absoluteFile
+        val dotGit = root.resolve(".git")
+        val result = mutableListOf<File>()
+        val common: File = when {
+            dotGit.isFile -> {
+                val line = dotGit.readLines().firstOrNull { it.startsWith("gitdir:") } ?: return emptyList()
+                val gitDir = File(line.removePrefix("gitdir:").trim()).let { if (it.isAbsolute) it else root.resolve(it) }
+                val commonFile = gitDir.resolve("commondir")
+                val common = if (commonFile.isFile) {
+                    File(commonFile.readText().trim()).let { if (it.isAbsolute) it else gitDir.resolve(it) }
+                } else gitDir
+                val normalizedCommon = common.toPath().normalize().toFile()
+                result += normalizedCommon
+                if (!gitDir.toPath().normalize().startsWith(normalizedCommon.toPath())) result += gitDir.toPath().normalize().toFile()
+                normalizedCommon
+            }
+            dotGit.isDirectory -> dotGit
+            else -> return emptyList()
+        }
+        val alternates = common.resolve("objects/info/alternates")
+        if (alternates.isFile) {
+            alternates.readLines().map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("#") }.forEach { raw ->
+                val dir = File(raw).let { if (it.isAbsolute) it else common.resolve("objects").resolve(it) }
+                val normalized = dir.toPath().normalize().toFile()
+                if (!normalized.toPath().startsWith(root.toPath())) result += normalized
+            }
+        }
+        return result
+    }
+
+    /**
+     * Turns an agent workspace into a one-commit repository holding exactly its
+     * current files. Build scripts that call `git` during configuration
+     * (`git describe`, `git rev-parse HEAD`) then work, while the workspace still
+     * carries no project history. The identity is passed inline, and hooks,
+     * templates, and signing from the user's Git configuration are disabled.
+     */
+    fun initSnapshot(dir: File) {
+        val noUserConfig = arrayOf(
+            "-c", "core.hooksPath=/dev/null",
+            "-c", "commit.gpgsign=false",
+            "-c", "user.name=pipeline",
+            "-c", "user.email=pipeline@localhost",
+        )
+        requireOk(run(dir, *noUserConfig, "init", "-q", "--template=", "."), "git init (workspace snapshot)")
+        requireOk(run(dir, *noUserConfig, "add", "-A", "-f", "."), "git add (workspace snapshot)")
+        requireOk(
+            run(dir, *noUserConfig, "commit", "-q", "--no-verify", "--allow-empty", "-m", "workspace snapshot"),
+            "git commit (workspace snapshot)"
+        )
+    }
+
     /** Like [requireOk] but preserves the exact stdout bytes (unified diffs need their trailing newline). */
     fun requireOkRaw(result: ProcResult, action: String): String {
         if (result.exitCode != 0) {

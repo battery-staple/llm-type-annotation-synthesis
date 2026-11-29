@@ -436,3 +436,343 @@ the crawler) are not listed unless the code had to interpret the plan.
 The historical `docs/critique_report.md` and
 `docs/additional_future_improvements.md` are not updated to reflect these
 features; they describe an earlier draft and remain historical context.
+
+## Build integration for third-party repositories (Dockerization plan, Phase 0)
+
+61. **The qualifier jar is compiled with `--release 8`.** `JavacRunner` runs in
+    the pipeline's JVM and previously wrote that JVM's class-file version (65 on
+    JDK 21), which a JDK 17 toolchain rejects ("bad class file ... wrong version
+    65.0", JSqlParser). Version 52 is readable by every JDK in the envelope and
+    does not depend on a configured Java level, which may be a default. The
+    synthesis prompt requires Java 8 qualifier sources and names the same
+    `javac --release 8 -proc:none` command.
+62. **Module projects keep `module-info.java`.** Excluding the descriptor from
+    the main source set did not avoid module mode (javac found it through
+    `-sourcepath`) and stripped it from the project's own compile. Every
+    `JavaCompile` task except `checkerPass` whose sources contain a descriptor
+    now gets `--add-reads <module>=ALL-UNNAMED[,<automatic harness modules>]`,
+    `--add-modules` for harness jars with an `Automatic-Module-Name`
+    (checker-qual), and `-Xlint:-exports`. The last one is needed because a
+    qualifier on an exported API makes javac warn that the qualifier's module is
+    not exported, which `-Xlint:all -Werror` builds fail on; the warning exists
+    only because of the harness jars. `checkerPass` alone compiles in classpath
+    mode, without the descriptor and with an empty source path. A harness jar
+    that is an explicit module is rejected. Synthesis rejects qualifier packages
+    that the project declares at C-1 (a split package stays unreadable).
+63. **checker-qual is on the main compile classpath.** Without it, javac warns
+    "Cannot find annotation method 'value()' in type 'SubtypeOf'" (fatal under
+    `-Werror`, Agrona), and a `package-info.java` importing checker-qual
+    defaulting annotations does not compile.
+64. **`checkerPass` gets the checker's compiler configuration, not the
+    project's.** It is a `JavaCompile` task, so `withType(JavaCompile)` blocks
+    configured it with the project's `-Werror`, `-Xlint`, Error Prone plugin,
+    and similar flags. A `doFirst` action now keeps only an allowlist of flags
+    that decide whether sources compile (`--release`, `--add-exports`,
+    `--add-modules`, `--limit-modules`, `--enable-preview`, `-encoding`, boot
+    class path options, `-parameters`), drops every other flag together with its
+    value, removes argument providers other than the harness's own (Error Prone
+    adds `-Xplugin:ErrorProne` through one), disables Error Prone when its
+    extension is present, and restores the processor path and fork options.
+    This deviates from the plan's "set `compilerArgs` to exactly the checker
+    flags": Agrona passes `--release` through `compilerArgs`, and projects using
+    JDK-internal APIs need their `--add-exports`. Unknown flags are dropped,
+    because a missing flag fails visibly while an unknown kept flag could change
+    the diagnostics silently. The checker's own flags come from a
+    `CommandLineArgumentProvider`, because projects may assign an immutable list
+    to `compilerArgs` (RoaringBitmap assigns a Kotlin `listOf`), on which the
+    old `addAll` threw while the task was created.
+65. **The application agent gets a compile-only helper.** `run-compile.sh` runs
+    the compile and `compileTestJava` tasks through the harness init script with
+    the harness environment, so qualifier imports resolve as in the harness
+    compile. It never runs the checker: seeing checker errors would let the
+    agent steer placements toward or away from errors, which is what
+    `prompt.tell_non_triviality_error` measures. The prompt no longer asks the
+    agent to set up a classpath, and it states the non-triviality requirement
+    only when that flag is true (previously it always did, so the flag had no
+    effect).
+66. **Agent workspaces are one-commit Git repositories without project history,
+    and they never contain agent instruction files.** After the sanitized
+    export, application and repair workspaces get a synthetic one-commit `.git`,
+    so build scripts that call `git` during configuration (JSqlParser's
+    `git describe`) work in agent helpers; this was planned for Phase 2 but is
+    needed on the host. `AGENTS.md`, `CLAUDE.md`, `opencode.json(c)`,
+    `.opencode/`, and `.claude/` are excluded from every export at any depth;
+    RoaringBitmap, caffeine, and wiremock ship such files, and OpenCode reads
+    them as instructions.
+67. **Build-stage cache keys hash `checker.init.gradle`.** The template is a
+    resource, so `StageCodeFingerprint` did not see template-only changes.
+    Application, repair, and verification keys now include its hash; synthesis
+    and triage, which do not use it, are unaffected.
+
+## Build-integration preflight (Dockerization plan, Phase 0.5)
+
+68. **Preflight is an optional pipeline stage between ingestion and triage.**
+    It is off by default, so a run has the original six stages and step
+    numbers; `pipeline run --preflight` or `preflight.enabled: true` adds it
+    (the plan has it always on). `pipeline preflight` always runs it. It runs
+    checks P1-P7 at clean C-1 in its own worktree, with no LLM call, and stops
+    at the first failure. An unsupported repository is a successful,
+    cacheable preflight whose report says `unsupported`; the run ends with
+    lifecycle status `unsupported`, the outcome is stored in
+    `preflight_results`, and `v_evaluation_verdicts` gives it outcome kind
+    `unsupported` and no verdict, so it is excluded from evaluation metrics.
+    With preflight, the step numbers after ingestion shift by one (triage is
+    step 3); without it they are unchanged.
+69. **P7 runs the full test suite**, which the plan did not have. Application
+    and verification both run the full suite under the build timeout, so a
+    suite that cannot finish (`suite_timeout`) or already fails at C-1
+    (`suite_fails_at_baseline`) means no run on that repository can reach a
+    verdict. `preflight.suite_check: false` or `pipeline preflight
+    --skip-suite` skips it.
+70. **The source level comes from the build.** P1 reads the compile task's
+    `release`, then a `--release` in its `compilerArgs` (Agrona), then its
+    `sourceCompatibility`; P2 then reads the class-file version of the
+    compiled classes, which also covers builds where a plugin sets the level
+    at execution time (RoaringBitmap). Preflight's own checker runs use that
+    level. A `benchmarks.yaml` value that disagrees is reported in the report,
+    not used; the later stages still use the configured value until the
+    section 7.5 change feeds the probe value into `checkerPass`.
+71. **Preflight never downloads a toolchain and never uses the build cache.**
+    Every preflight Gradle call passes
+    `-Porg.gradle.java.installations.auto-download=false`, so a missing JDK is
+    `jdk_unavailable` on the host as in Docker, and `--no-build-cache`.
+    `cleanTest` removes a test task's outputs but not Gradle's build cache, so
+    in a project that enables the cache (JSqlParser, resilience4j) the test
+    task was restored `FROM-CACHE`: JSqlParser's 7,550-test suite "ran" in 1 s,
+    which makes P7's timeout check meaningless and ties the result to this
+    machine's cache. The later stages pass neither flag and keep the project's
+    cache setting: repaired code has new inputs, so verification misses the
+    cache anyway, and up-to-date checks already skip repeated unchanged
+    builds within one worktree.
+72. **Cache key: the build configuration, not the sources.** The key hashes
+    every committed file except Java sources under the production and test
+    roots (Java files in `buildSrc` and in included builds, found by their own
+    settings file, count as build logic), plus the P6 test class source, the
+    init script, the probe templates, and the configuration that affects
+    builds. Outcomes that depend on the sources, such as a checker crash on new
+    syntax or a newly failing test, are rechecked by the later stages.
+73. **Reason codes added to the plan's list**: `gradle_runtime_unsupported`,
+    `init_script_failure`, `checker_jdk_unsupported`, `checker_misreport`,
+    `suite_timeout`, and `suite_fails_at_baseline`. The codes were fixed, and
+    `expected_preflight` predictions recorded, in a commit before the first
+    preflight run.
+74. **CAS directory artifacts validate by digest.** `CasEngine.validateArtifacts`
+    treated only `custom_quals_src` as a directory, so any other registered
+    directory (preflight's logs) made its bundle fail validation and never hit.
+75. **CAS staging directories carry their owner's PID.** Startup cleanup
+    deleted every `.staging-*` directory, so starting a second pipeline process
+    destroyed a bundle another process was still writing (it wiped an
+    in-progress preflight). Only directories of dead owners are removed now;
+    directories with the old naming are removed after six hours.
+76. **The checker flag sanitizer runs directly before the compile action.** A
+    project `doFirst` runs at execution time and can append `-proc:none`,
+    which silently disabled the checker because the sanitizer ran first. After
+    the task graph is ready, the init script inserts the sanitizer behind every
+    `doFirst`, before the first action that is not a `doFirst`/`doLast`
+    closure; if none exists, it runs first as before.
+77. **Project argument providers pass through the allowlist** instead of being
+    dropped whole. Error Prone's `-Xplugin:ErrorProne` is still dropped, while
+    an `--add-exports` a project supplies through a provider is kept, so
+    sources that compile normally also compile in `checkerPass`.
+78. **The init script registers its per-project setup with
+    `gradle.beforeProject`, not `allprojects`.** An init-script `allprojects`
+    block, even an empty one, breaks `buildSrc` convention plugins that use
+    type-safe version-catalog accessors ("Extension of type 'LibrariesForLibs'
+    does not exist"); wiremock failed P3 on it, and the pre-Phase-0 template
+    had the same problem.
+79. **Gradle fixture tests.** `src/fixtureTest` runs the real init script with
+    Gradle TestKit on generated offline projects, one per build condition that
+    broke the harness (module descriptors, `-Werror`, inherited and late
+    compiler flags, argument providers, immutable `compilerArgs`, the agent's
+    compile helper). Every checker assertion requires planted errors to be
+    reported, so a checker that silently did not run fails the test. The suite
+    runs under `./gradlew check`, not `./gradlew test`.
+
+## Builds in a container (Dockerization plan, Phase 1)
+
+80. **Build containers mount each harness file at its own path instead of a
+    copied `.harness/` directory.** The plan copies the init script, qualifier
+    jar, and `checker-qual.jar` into a per-run directory before each build. The
+    harness files already live at fixed host paths outside the worktree (the
+    init script next to it, the qualifier jar in its CAS bundle, the Checker
+    Framework under `vendor/`), so each is bind-mounted read-only at that path:
+    the same isolation, with no copying and no path rewriting in the
+    environment. The mounts are derived from the invocation itself (every
+    `--init-script` argument, `CHECKERFRAMEWORK_HOME`, `CUSTOM_QUAL_JAR_PATH`,
+    `CF_EXTRA_CLASSPATH`), plus the worktree (writable) and the Git
+    directories its `.git` file points to and their alternates (read-only).
+    Both backends therefore use the vendored Checker Framework; the image gets
+    its own copy in Phase 2, when agents need `/harness`.
+81. **Preflight's P1 probe gets one writable directory.** The probe init
+    script writes its report from inside Gradle, to `.preflight-harness/`
+    next to the worktree, which the plan did not cover. `GradleTaskRunner.runTasks`
+    takes `writableDirs`, and only that call passes one. It runs only the
+    repository's own C-1 build scripts.
+82. **Docker-mode cache-key fields are added in Phase 1, not Phase 3.**
+    Without them a Docker run would be served the bundles of local runs, and
+    the parity comparison would compare a run with itself. `execution_backend`,
+    `image_id`, and `runtime_jdk` enter the shared `runtime_environment` map only
+    when the backend is `docker`, so every local key, and every existing bundle,
+    is unchanged. As the plan says, this covers every stage, synthesis
+    included, although Phase 1 synthesis still runs on the host.
+83. **`runtime_jdk` is a `build:` field, and only Docker mode reads it.**
+    `build:` is shared by `benchmarks.yaml` and `repos.yaml` entries and already
+    reaches the build runner. The default is `"21"`. The local backend keeps
+    using `environment.java_home` or the inherited `JAVA_HOME`, because the host
+    has no JDK registry to select from. jobrunr sets `"25"` (its Micronaut
+    build plugin needs Gradle itself on JDK 25), so its preflight result is
+    expected to differ between backends. A `runtime_jdk` the image lacks fails
+    when the runners are created, before any run starts.
+84. **Every Docker-mode Gradle invocation uses only the image's JDKs.** It
+    passes `-Porg.gradle.java.installations.auto-detect=false`,
+    `auto-download=false`, and `paths=` listing the image's JDKs. On the host only
+    preflight disables downloads; the other stages are unchanged. The image's
+    JDK list, JDK root, Gradle home, and user home come from its labels, which
+    startup reads, so the code does not hard-code the image layout.
+85. **`ExecutionHandle` exists and builds use it; agents keep their own
+    process handling until Phase 2.** A build timeout now runs `docker rm -f`
+    on the container before killing the `docker` client. `AgentRunner` moves
+    onto the handle in Phase 2, when the agent runs in a container and the
+    handle matters.
+86. **Per-container limits, the owner label, and shutdown cleanup arrive
+    early.** Every build container gets `--memory` (`execution.build_memory`)
+    and `--cpus`, the label `lltas.owner_pid`, and a shutdown hook removes the
+    process's containers. Startup refuses a `build_memory` larger than the
+    Docker VM and warns when `concurrency.builds` times it exceeds the VM. The
+    dead-owner reconciliation, agent limits, and Linux `--user` remain Phase 3.
+87. **The image has JDKs 8, 11, 17, 21, and 25, not 26.** The Phase 0.5
+    preflight rows need 8 (reactor-core tests), 17 (JSqlParser), 21, and 25
+    (reactor-core compile, jobrunr's Gradle runtime); 11 matches a JDK the host
+    already had. caffeine, the only repository that needs 26, is disabled.
+    Base images are pinned by multi-arch digest.
+88. **The container's clock and locale are fixed**: UTC and `C.UTF-8`.
+    Host runs use the machine's time zone. Tests that depend on the zone (the
+    cmsx DTSTAMP test that already fails at C-1 on some commits) may behave
+    differently, and parity runs list such differences rather than copying the
+    host's zone into the container.
+89. **`--backend local|docker`** on `run`, `preflight`, and `init` overrides
+    `execution.backend` for one command, for parity runs. The resolved image ID
+    is written to `execution.image_id` in the run's configuration, so the
+    `evaluation_runs` config snapshot names the exact image; a configured
+    `image_id` that does not match the image refuses to start.
+90. **The image carries the tools build scripts shell out to**: git, curl,
+    and the common archive formats (xz, bzip2, zstd, zip). Agrona's build
+    bootstraps a Zig toolchain from a `.tar.xz` on Linux; without `xz` its P2
+    failed in the container while passing on the host, which has `xz` from
+    Homebrew. The list is about what any build may assume of a developer
+    machine, not about one repository.
+91. **A container that never started is an error, not a result.** `docker
+    run` exits 125 for daemon and client errors (image removed, mount source
+    missing, daemon gone). The Docker backend throws
+    `ExecutionInfrastructureException` for those, so the run fails instead of
+    being recorded as a failed build. In the first Phase 1 preflight batch,
+    rebuilding the image tag mid-batch let Docker Desktop delete the image the
+    batch was pinned to, and six repositories were recorded as `unknown`
+    before this check existed (those `preflight_results` rows carry image ID
+    `sha256:b950885a…`).
+92. **A TLS connection cut mid-handshake is a network failure.** Preflight
+    retries network failures, but its patterns did not include
+    `SSLHandshakeException` ("Remote host terminated the handshake"), so a
+    reset while the Gradle wrapper downloaded its distribution was recorded as
+    P1 `unknown` (jobrunr, first Docker run on the new image). Those messages
+    and "Connection reset" are now transient.
+93. **A task that fails before `checkerPass` runs is
+    `checker_prerequisite_failed`**, a new reason code, now in the plan's §7.3 list. P5
+    used to report any build where `checkerPass` never ran as
+    `checker_silent`, which hid jobrunr's real failure (`:core:npmInstall`,
+    reached through `main.output`). The message names the failed task.
+94. **Local parity runs used Corretto 21.0.13.1, not the image's Temurin
+    21.0.13.** The Phase 1 exit criterion pins the host `JAVA_HOME` to the
+    image's JDK 21. The host has no Temurin 21, and the two builds are the same
+    OpenJDK release, so the runs used the host's Corretto. No parity difference
+    traced to the JDK vendor.
+
+## Agents in a container (Dockerization plan, Phase 2)
+
+95. **OpenCode comes from its GitHub release binary, pinned by version and
+    per-architecture SHA-256.** The npm package `opencode-ai` stops at 1.19.6;
+    2.x (the host's 2.3.2, from Homebrew) is published as release tarballs by
+    `anomalyco/opencode`. The image installs the glibc build for arm64 or
+    amd64, checks the digest from the release's `SHA256SUMS`, and labels the
+    version `lltas.opencode`. Docker-mode `run` refuses to start when the
+    host's `opencode --version` differs, because each session's database is
+    seeded from the host's global one (schema, migrations, credentials).
+96. **The model catalog is baked into the image.** A spike behind a logging
+    proxy showed OpenCode contacting only `models.opencode.ai` (the catalog,
+    `experimental/v2.0/api.json`, fetched at every start) and `opencode.ai`
+    (the `opencode-go` provider); tool sessions downloaded nothing else (no LSP
+    servers or packages; `opencode-pty` is unpacked from the binary). The
+    image fetches the catalog once at build time and sets
+    `OPENCODE_MODELS_PATH` and `OPENCODE_DISABLE_MODELS_FETCH=true`, so the
+    egress allowlist is the provider alone and every session of an image sees
+    the same catalog. Host runs still fetch it live. Rebuilding the image can
+    change the catalog; the image ID, recorded with every run, identifies it.
+97. **One egress proxy per pipeline process, on a shared internal network.**
+    The plan (§3.11) had one proxy shared across runs and processes. Startup
+    creates the `--internal` network `lltas-agents` if missing and starts
+    `lltas-egress-<pid>` from the runtime image (tinyproxy), labelled with the
+    owner PID, so the shutdown hook removes it with the process's other
+    containers and two processes never share or reconfigure one proxy. The
+    proxy allows HTTPS `CONNECT` on port 443 to the exact names in the new
+    setting `execution.agent_egress_hosts` (default `opencode.ai`) and denies
+    everything else. Agent containers get `HTTPS_PROXY` only: OpenCode needs
+    no plain HTTP, and without an HTTP proxy setting plain HTTP has no route.
+98. **The agent network follows `repair.internet_access` instead of a new
+    `execution.agent_network` setting.** `false` (the default) is the proxied
+    internal network; `true` is the default bridge, with a warning. One
+    setting, already in the synthesis cache key, avoids two that could
+    disagree. There is no `none` mode: an agent with no route to the LLM
+    cannot work, and the host-side relay that would allow it (§6 fallback) was
+    not needed, since OpenCode honors `HTTPS_PROXY`.
+99. **Project config is disabled by environment, and the permission config
+    is a root-owned file.** OpenCode reads `opencode.json`, `.opencode/`,
+    `AGENTS.md`, and `CLAUDE.md` from the workspace. The export already drops
+    them (Phase 0); agent containers also set
+    `OPENCODE_DISABLE_PROJECT_CONFIG=true`, which covers files an agent writes
+    for a later session (synthesis reuses its workspace across retries). The
+    value must be `true`: `1` is ignored, which `opencode debug config`
+    showed. A control run with a planted `AGENTS.md` followed it without the
+    flag and ignored it with the flag. `OPENCODE_DISABLE_CLAUDE_CODE=true` stops
+    reading `~/.claude`. The deny rules for `webfetch` and `websearch` live in
+    `/etc/lltas/opencode.json`, set as `OPENCODE_CONFIG`. A root-owned
+    `OPENCODE_CONFIG_DIR` does not work, because OpenCode writes `service.json`
+    into its config directory. That file is merged after the agent-writable
+    `~/.config/opencode`, and the last matching rule wins: in a live check
+    with an `allow` planted there, the agent's `webfetch` call and a JS
+    `fetch` through the `execute` tool were both refused with "Permission
+    denied: webfetch".
+100. **In a container the prompt goes on stdin.** Linux limits one `execve`
+    argument to 128 KiB (`MAX_ARG_STRLEN`), and repair prompts carry up to
+    60,000 characters of checker errors plus 30,000 of feedback, more in
+    bytes. macOS has no per-argument limit, which is why the host path never
+    hit it. `opencode run` without a message reads stdin (checked with a
+    175 KB prompt: 25,038 input tokens). Host sessions still pass the prompt
+    as an argument.
+101. **Agent-side Gradle runs offline from the shared Gradle home.** The
+    `lltas-gradle-home` volume is mounted read-only at `/gradle-ro`, with
+    `GRADLE_RO_DEP_CACHE=/gradle-ro/caches` and a container-local
+    `GRADLE_USER_HOME`. The helpers copy the build's wrapper distribution out
+    of the read-only home on first use, without its zip (the wrapper writes
+    lock files next to it, so a read-only distribution fails), and pass
+    `--offline` plus the image's toolchain arguments. They export `JAVA_HOME`
+    for the benchmark's `runtime_jdk`, as the harness does. On the host the
+    helpers are byte-for-byte unchanged.
+102. **Agents use the vendored Checker Framework, mounted at
+    `/opt/checker-framework`**, not a copy installed in the image, so the
+    agent's checker and the harness's use the same jars. The qualifier jars
+    stay in the workspace's `.agent-libs/`, so the prompts did not change.
+    The init script is mounted from `.pipeline-init/` beside the workspace at
+    `/harness`, and the checker-invocation counter from
+    `.checker-invocations/` at `/state/checker-invocations`. Both are the
+    same host directories as before, so the budget is still shared across a
+    stage's sessions.
+103. **A blank `environment.checker_framework_home` is refused in Docker
+    mode.** The containment canary found that `File("")` resolves to the
+    working directory, so a blank value mounted the project root, `data/`
+    included, at `/opt/checker-framework`. `ProjectConfig.load` always fills
+    the field, so no run was affected; agent-container startup now refuses a
+    value that is not a directory.
+104. **The runtime image tag is now `lltas-runtime:0.2`.** It adds OpenCode,
+    ripgrep (OpenCode's search tools), tinyproxy, the model catalog, and the
+    agent config. The new image ID changes every Docker-mode cache key, so no
+    Phase 1 Docker bundle is reused by a run whose agents ran in containers.

@@ -183,8 +183,68 @@ data class BuildSection(
     val subproject: String = "",
     @SerialName("compile_task") val compileTask: String = "compileJava",
     @SerialName("test_task") val testTask: String = "test",
-    @SerialName("checker_task") val checkerTask: String = "checkerPass"
+    @SerialName("checker_task") val checkerTask: String = "checkerPass",
+    /**
+     * Feature version of the JDK that runs Gradle in the runtime image (set as
+     * `JAVA_HOME` there). Old Gradle wrappers cannot run on JDK 21, and some
+     * build plugins need a newer one. The local backend ignores it and uses
+     * `environment.java_home` or the inherited `JAVA_HOME`.
+     */
+    @SerialName("runtime_jdk") val runtimeJdk: String = "21"
 )
+
+@Serializable
+enum class ExecutionBackendKind {
+    @SerialName("local") LOCAL,
+    @SerialName("docker") DOCKER;
+
+    val identifier: String get() = name.lowercase()
+}
+
+/**
+ * Where harness builds and agent sessions run (Dockerization plan, section
+ * 3.1). `local` runs Gradle and OpenCode on the host as before; `docker` runs
+ * each Gradle invocation and each agent session in its own container from
+ * [image]. Agent containers reach only [agentEgressHosts] through a proxy,
+ * unless `repair.internet_access` is true (plan section 3.7).
+ */
+@Serializable
+data class ExecutionSection(
+    val backend: ExecutionBackendKind = ExecutionBackendKind.LOCAL,
+    /** Image reference (tag or ID) for build containers. */
+    val image: String = "lltas-runtime:0.2",
+    /**
+     * The image's ID. Blank: resolved from [image] at startup and recorded
+     * here, so the run's config snapshot names the exact image. Set: startup
+     * refuses to run if [image] resolves to a different ID.
+     */
+    @SerialName("image_id") val imageId: String = "",
+    /** Memory limit per build container (`docker run --memory`). */
+    @SerialName("build_memory") val buildMemory: String = "6g",
+    /** CPU limit per build container (`docker run --cpus`). */
+    val cpus: Double = 4.0,
+    /** Memory limit per agent container, including the checker runs its helpers start. */
+    @SerialName("agent_memory") val agentMemory: String = "6g",
+    /**
+     * Hosts agent containers may reach (HTTPS only, exact names): the LLM
+     * provider. The `opencode-go` models are served by opencode.ai.
+     */
+    @SerialName("agent_egress_hosts") val agentEgressHosts: List<String> = listOf("opencode.ai"),
+) {
+    init {
+        require(cpus > 0) { "execution.cpus must be positive" }
+        listOf("build_memory" to buildMemory, "agent_memory" to agentMemory).forEach { (key, value) ->
+            require(Regex("""\d+[bkmg]?""", RegexOption.IGNORE_CASE).matches(value)) {
+                "execution.$key must look like 6g or 6144m, got '$value'"
+            }
+        }
+        agentEgressHosts.forEach { host ->
+            require(Regex("""[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+""").matches(host)) {
+                "execution.agent_egress_hosts entries must be plain host names, got '$host'"
+            }
+        }
+    }
+}
 
 @Serializable
 data class CacheSection(
@@ -196,6 +256,24 @@ data class CacheSection(
 data class VerificationSection(
     val scope: VerificationScope = VerificationScope.FULL_SUITE,
     val baseline: String = "none"
+)
+
+/**
+ * Build-integration preflight (Dockerization plan, section 7.3). When enabled
+ * it runs between ingestion and triage; a repository outside the supported
+ * envelope ends with lifecycle status `unsupported` before any LLM call. Off by
+ * default: `pipeline run --preflight` (or `enabled: true`) turns it on, and
+ * `pipeline preflight` always runs it.
+ */
+@Serializable
+data class PreflightSection(
+    val enabled: Boolean = false,
+    /**
+     * Check P7: run the full test task at clean C-1 under the build timeout.
+     * Application and verification both run the full suite, so a suite that
+     * cannot finish or already fails means the run cannot reach a verdict.
+     */
+    @SerialName("suite_check") val suiteCheck: Boolean = true
 )
 
 @Serializable
@@ -216,6 +294,8 @@ data class ProjectConfig(
     val prompt: PromptSection = PromptSection(),
     val cache: CacheSection = CacheSection(),
     val verification: VerificationSection = VerificationSection(),
+    val preflight: PreflightSection = PreflightSection(),
+    val execution: ExecutionSection = ExecutionSection(),
     @Transient val sourceFile: File = File("project_config.yaml")
 ) {
     fun effectiveFreedomPolicy(): EffectiveFreedomPolicy = FreedomPolicy.from(synthesis)

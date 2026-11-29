@@ -1,0 +1,11 @@
+#!/bin/sh
+# Starts the agent egress proxy. Each argument is one filter line (an
+# anchored extended regex for an allowed host), built by the pipeline from
+# execution.agent_egress_hosts.
+set -eu
+if [ "$#" -eq 0 ]; then
+  echo "usage: lltas-egress-proxy HOST_REGEX..." >&2
+  exit 2
+fi
+printf '%s\n' "$@" > /tmp/lltas-egress-allowlist
+exec tinyproxy -d -c /etc/lltas/tinyproxy.conf

@@ -144,6 +144,11 @@ class StageArtifactWriter(
 
 data class CasBundle(val dir: File, val manifest: ArtifactsManifest)
 
+/** Staging directory names: `.staging-p<owner pid>-<nanos>-<thread>`. */
+object CasStaging {
+    const val PREFIX = ".staging-p"
+}
+
 class CasEngine(
     private val root: File,
     val enabled: Boolean = true
@@ -157,7 +162,11 @@ class CasEngine(
     fun createStagingDir(stage: StageName): File {
         val parent = stageDir(stage)
         parent.mkdirs()
-        val staging = parent.resolve(".staging-${System.nanoTime()}-${Thread.currentThread().id}")
+        // The owner's PID lets startup cleanup in another pipeline process tell
+        // an abandoned bundle from one that is still being written.
+        val staging = parent.resolve(
+            "${CasStaging.PREFIX}${ProcessHandle.current().pid()}-${System.nanoTime()}-${Thread.currentThread().id}"
+        )
         staging.mkdirs()
         return staging
     }
@@ -197,7 +206,10 @@ class CasEngine(
     fun validateArtifacts(dir: File, manifest: ArtifactsManifest): Boolean {
         return manifest.artifacts.all { artifact ->
             val file = dir.resolve(artifact.path)
-            if (artifact.path == ArtifactNames.CUSTOM_QUALS_SRC_DIR) {
+            // Any registered directory (custom_quals_src, preflight_logs) is
+            // verified by its digest; only the synthesis directory was before,
+            // so a bundle with another directory never validated.
+            if (artifact.path == ArtifactNames.CUSTOM_QUALS_SRC_DIR || file.isDirectory) {
                 file.isDirectory && directoryDigest(file) == artifact.sha256.toString()
             } else {
                 file.isFile && file.length() == artifact.sizeBytes && Hashing.sha256(file) == artifact.sha256.toString()
@@ -274,6 +286,7 @@ object StageCodeFingerprint {
 
     private fun stageClassFragment(stage: StageName): String = when (stage) {
         StageName.INGESTION -> "Ingestion"
+        StageName.PREFLIGHT -> "Preflight"
         StageName.TRIAGE -> "Triage"
         StageName.SYNTHESIS -> "Synthesis"
         StageName.APPLICATION -> "Application"
@@ -293,6 +306,13 @@ object StageCodeFingerprint {
     }
 }
 
+private val CHECKER_INIT_SCRIPT_SHA: String by lazy { Hashing.sha256(pipeline.runners.CheckerInitScript.template()) }
+
+/** Stages whose Gradle invocations pass `checker.init.gradle`. */
+private val INIT_SCRIPT_STAGES = setOf(
+    StageName.PREFLIGHT, StageName.APPLICATION, StageName.REPAIR, StageName.VERIFICATION
+)
+
 /** Deterministic cache-key construction shared by every stage. */
 object CacheKeys {
     fun compute(
@@ -303,17 +323,32 @@ object CacheKeys {
         configSlice: Map<String, Any?>,
         promptTemplate: String?,
         extra: Map<String, Any?> = emptyMap(),
-        includeSampleIdentity: Boolean = true
+        includeSampleIdentity: Boolean = true,
+        /** Hash of `checker.init.gradle`; a parameter only so tests can show what it invalidates. */
+        initScriptSha: String = CHECKER_INIT_SCRIPT_SHA
     ): CasKey {
-        val runtime = mapOf(
-            "java_version" to System.getProperty("java.version"),
-            "java_vendor" to System.getProperty("java.vendor"),
-            "os_name" to System.getProperty("os.name"),
-            "checker_framework_home" to ctx.config.environment.checkerFrameworkHome,
-            "source_compatibility" to ctx.sourceCompatibility,
-            "target_compatibility" to ctx.targetCompatibility,
-            "gradle_wrapper" to ctx.build.wrapperExecutable
-        )
+        val runtime = buildMap<String, Any?> {
+            put("java_version", System.getProperty("java.version"))
+            put("java_vendor", System.getProperty("java.vendor"))
+            put("os_name", System.getProperty("os.name"))
+            put("checker_framework_home", ctx.config.environment.checkerFrameworkHome)
+            put("source_compatibility", ctx.sourceCompatibility)
+            put("target_compatibility", ctx.targetCompatibility)
+            put("gradle_wrapper", ctx.build.wrapperExecutable)
+            // The init script is a resource, not bytecode, so StageCodeFingerprint
+            // does not see it. Only stages whose builds use it hash it, so a
+            // template change does not invalidate synthesis bundles.
+            if (stage in INIT_SCRIPT_STAGES) put("checker_init_script", initScriptSha)
+            // Docker-mode builds run in a pinned image, so their results must
+            // never be mixed with host results. Added only in Docker mode, the
+            // same way RETIRED_CHECKER_QUALS_KEY kept old keys valid: local
+            // keys, and every existing bundle, are unchanged.
+            if (ctx.config.execution.backend == pipeline.config.ExecutionBackendKind.DOCKER) {
+                put("execution_backend", ctx.config.execution.backend.identifier)
+                put("image_id", ctx.config.execution.imageId)
+                put("runtime_jdk", ctx.build.runtimeJdk)
+            }
+        }
         // Deterministic stages omit sample identity: a different seed cannot
         // change their output, so including it would only create duplicate
         // bundles for byte-identical artifacts.

@@ -1,9 +1,12 @@
 # Dockerization Plan: Containerized Builds and Agent Sessions
 
 Status: proposed (2026-11-23), revised the same day after a review against the
-code. Nothing in this plan is implemented yet. The bug 1 and bug 2 fixes
-(§7.5, §7.6) were checked with javac and Gradle 9.8 on minimal projects, not
-yet on the eval repos.
+code. Phases 0, 0.5, 1, and 2 are implemented on branch `dockerization` (see
+the status sections in §5); Phases 3 and 4 are not started. The Phase 0 review changed
+four parts of the design: the `init.d` script turned out to be written by a
+pipeline agent (§1), bug 4 uses an allowlist rather than clearing every
+inherited flag (§7.5), module projects also need `-Xlint:-exports` (§7.6), and
+the synthetic `.git` moved from Phase 2 to Phase 0 (§3.8).
 
 This plan runs the pipeline's builds and agent sessions inside controlled Docker
 containers so each target project builds in a known, pinned environment and
@@ -158,8 +161,8 @@ failure seen inside Docker can only come from Docker.
 | 2. Module projects cannot read the classpath jars; javac finds `module-info.java` through `-sourcepath` despite the exclusion | No | Keep `module-info.java` and pass `--add-modules`/`--add-reads` from `checker.init.gradle` (§7.6). |
 | 3. `checker-qual.jar` missing from the main compile classpath (breaks `-Werror` projects) | No | Add it to the main compile classpath in `checker.init.gradle`; module projects also need §7.6. |
 | 4. `checkerPass` inherits project compiler flags (`-Werror`, `-Xlint`) | No | Clear inherited `compilerArgs` in `checker.init.gradle`. |
-| `run-compile.sh` fails because the agent workspace has no `.git` | Partly | Synthetic one-commit `.git` in the workspace (§3.8); helper must also use the init script. |
-| Application prompt contradicts its tooling | No | Give the application agent a run-checker helper; fix the prompt. |
+| `run-compile.sh` fails because the agent workspace has no `.git` | Partly | Synthetic one-commit `.git` in the workspace (§3.8, done in Phase 0); helper uses the init script. |
+| Application prompt contradicts its tooling | No | Compile-only `run-compile.sh` through the init script; the agent never runs the checker, and the prompt states the non-triviality requirement only when `prompt.tell_non_triviality_error` is true (done in Phase 0). |
 | Agent not contained (filesystem search, `/tmp` writes, web requests, reads under `$HOME`) | **Yes** | Workspace-only mounts and an egress allowlist for agents; narrow mounts for build containers too, because they run agent-written code (§3.2, §3.6, §3.7). |
 | Caffeine pins JDK 26; Gradle would auto-download it | **Yes** | Pinned JDKs in the image, toolchain auto-download disabled, clear discard when a JDK is missing. |
 | Target repositories ship agent instruction files (`AGENTS.md` in RoaringBitmap, caffeine, wiremock; `CLAUDE.md` in caffeine, wiremock) that OpenCode reads | No | Exclude agent instruction and config files from every workspace export (§3.6). |
@@ -168,14 +171,29 @@ failure seen inside Docker can only come from Docker.
 
 ### Hidden host state
 
-`~/.gradle/init.d/zz-cf-compile-init.gradle` exists on the development machine.
-Gradle applies it to every build on the host: it adds `CUSTOM_QUAL_JAR_PATH` to
-`compileJava`/`compileTestJava` and rewrites `JavaCompile` arguments. Containers
-will not have it, so host and container runs would diverge. Phase 0 moves its
-behavior into `src/main/resources/templates/checker.init.gradle`, or deletes it
-if it is obsolete. Host runs currently depend on it, so after removing it,
-re-run `synthetic-id-swap` and `cmsx` on the host to confirm their verdicts are
-unchanged.
+`~/.gradle/init.d/zz-cf-compile-init.gradle` existed on the development machine.
+Gradle applied it to every build on the host: it added `CUSTOM_QUAL_JAR_PATH`
+to `compileJava`/`compileTestJava` and converted `JavaCompile` arguments to
+plain strings.
+
+**A pipeline agent wrote it.** The repair agent of cmsx run `0113bc38`
+created it with a shell heredoc at 2026-11-22T21:48Z (transcript
+`logs/transcripts/0113bc38-…/cbd078b2-….jsonl`, turns 49 and 52) to make its
+own checker invocations work, then rewrote it to get past a `GStringImpl`
+cast error. It is not harness configuration: it is an agent escape that changed
+the environment of every later host build, including the harness builds that
+score agents. All host runs after that time ran with it: the cmsx batch from
+22:19Z (including the `cmsx-be6f19da` success), and every JSqlParser,
+RoaringBitmap, Agrona, and caffeine run.
+
+Its two effects are already covered by the template (the qualifier jar on both
+compile classpaths; harness arguments are built as `String`s), so it was not
+migrated. Phase 0 moved it to `~/.gradle/init.d-quarantine/` (reversible).
+`synthetic-id-swap` and `cmsx` should be re-run on the host to confirm that
+their verdicts do not depend on it. Only one host write turned up in the
+transcripts; other agents only read under `$HOME` (`~/.gradle/caches`,
+`~/.m2`) while searching for jars. Until agents run in containers (Phase 2),
+the same escape remains possible on the host.
 
 Other host state that containers will not have:
 
@@ -403,6 +421,9 @@ which nothing reads. This makes the setting effective.
 
 ### 3.8 Synthetic `.git` in agent workspaces
 
+Implemented in Phase 0 (`Git.initSnapshot`), because agent helpers need it on
+the host too.
+
 After the sanitized export, run `git init && git add -A && git commit` in the
 workspace, with the identity passed inline (`-c user.name=… -c user.email=…`).
 Build scripts that call `git` during configuration then work, and there is
@@ -511,9 +532,10 @@ Modified:
 - `src/main/kotlin/pipeline/stages/ApplicationStage.kt` (`prepareWorkspace`),
   `src/main/kotlin/pipeline/stages/RepairStage.kt` (`prepareRepairWorkspace`,
   `writeRunCheckerScript`), and `src/main/kotlin/pipeline/stages/SynthesisStage.kt`
-  (`CHECKER_QUAL_JAR`): container paths with no `../` references, synthetic
-  `.git`, run-checker helper for application, budget counter in the session
-  state mount.
+  (`CHECKER_QUAL_JAR`): container paths with no `../` references (both
+  `run-compile.sh` and `run-checker.sh` still reach `../.pipeline-init`), budget
+  counter in the session state mount. The synthetic `.git` and the
+  compile-only application helper were done in Phase 0.
 - `src/main/kotlin/pipeline/stages/SynthesisStage.kt`: reject qualifier
   packages that are also packages of the project (§7.6).
 - `src/main/kotlin/pipeline/util/Support.kt` (`exportSanitized`): exclude
@@ -562,15 +584,298 @@ Corpus measurement (§7.4), new:
 
 | Phase | Work | Exit criteria | Estimate |
 |---|---|---|---|
-| **0. Harness fixes (no Docker)** | Bug 1 as a fixed `--release 8` (§7.5); bug 2 as the module-project design (§7.6); bug 3; bug 4 as the clean `checkerPass` configuration (§7.5); qualifier-package check in synthesis; move or remove the `init.d` script; application run-checker helper and prompt fix; agent instruction files excluded from the export | The JSqlParser and Agrona probe files pass on the host, and so does every other eval repo with the same triggering condition (see "Requirement: Fixes Must Be General"): the module fix on JSqlParser, RoaringBitmap, caffeine, and picocli (including its `src/main/java9` descriptor and JPMS test subprojects). `synthetic-id-swap` and `cmsx` verdicts unchanged after the `init.d` script is removed | 2–3 days |
+| **0. Harness fixes (no Docker)** | Bug 1 as a fixed `--release 8` (§7.5); bug 2 as the module-project design (§7.6); bug 3; bug 4 as the clean `checkerPass` configuration (§7.5); qualifier-package check in synthesis; quarantine the agent-written `init.d` script; compile-only application helper and prompt fix; synthetic `.git` (moved from Phase 2); agent instruction files excluded from the export; init script hashed into build-stage cache keys | The JSqlParser and Agrona probe files pass on the host, and so does every other eval repo with the same triggering condition (see "Requirement: Fixes Must Be General"): the module fix on JSqlParser, RoaringBitmap, caffeine, and picocli (including its `src/main/java9` descriptor and JPMS test subprojects). `synthetic-id-swap` and `cmsx` verdicts unchanged after the `init.d` script is removed | 2–3 days |
 | **0.5 Preflight (no Docker)** | Preflight stage, reason codes, `preflight_results` table, `pipeline preflight` CLI (§7.3); run on the 12 eval repos | Every eval repo ends in `pass` or a specific reason code, never `unknown`; results match the known issues in §1 | 2–3 days |
 | **1. Builds in a container** | Runtime image, `ExecutionBackend` with `ExecutionHandle`, `--init`, Gradle volume, narrow same-path mounts and harness directory, environment allowlist, `runtime_jdk`, image identity recorded, Docker startup checks | synthetic-id-swap and cmsx give the same verdicts on `local` and `docker`, with the host `JAVA_HOME` pinned to the image's JDK 21 for the local runs; preflight results on the 12 eval repos are identical on both backends except for the listed host-state differences (§1); JSqlParser checker time measured on both | 2–3 days |
-| **2. Agents in a container** | OpenCode in the container (all agent stages and the triage classifier), `/workspace` and `/harness` mounts, helper scripts on container paths, synthetic `.git`, offline Gradle for agents, egress proxy, OpenCode permission config, OpenCode version check, runtime downloads baked into the image | Containment canary test passes (below) | 3–4 days |
+| **2. Agents in a container** | OpenCode in the container (all agent stages and the triage classifier), `/workspace` and `/harness` mounts, helper scripts on container paths, offline Gradle for agents, egress proxy, OpenCode permission config, OpenCode version check, runtime downloads baked into the image | Containment canary test passes (below) | 3–4 days |
 | **3. Hardening** | Per-kind resource limits, labels and orphan cleanup, Ctrl+C handling, Docker-mode-only cache-key fields, Linux user and volume ownership, Docker-optional tests, README | A run killed with Ctrl+C leaves no containers; `./gradlew test` passes on a machine without Docker; existing local CAS bundles still hit after the cache-key change | 1–2 days |
 | **4. Corpus measurement** | Corpus tool (§4), sample selection, preflight on the sample, report (§7.4) | Selection rule fixed before running; report with pass rates per stratum and the reason-code distribution | 2–3 days |
 
 Phase 0.5 can run in parallel with Phase 0. Its probe checks reproduce bugs 1–4
 automatically, so they also serve as the regression tests for the Phase 0 fixes.
+
+### Phase 0 status (2026-11-23)
+
+Implemented on branch `dockerization`; the decisions behind each change
+are recorded in `deviations.md` items 61–67. Verified on the host with JDK 21
+running Gradle, using scripted versions of preflight checks P3–P5 (fixed
+`ProbeTop`/`ProbeBottom` lattice compiled with `--release 8`; a probe-annotated
+file in one main and one test package; `checkerPass` on that tree, then with
+one planted ill-typed return):
+
+| Repository (parent commit) | Trigger | P3 compile | P4 probe | P5 checker clean / planted |
+|---|---|---|---|---|
+| synthetic-id-swap `56aa665a` | none | pass | pass | 0 errors / exactly 1 |
+| cmsx `7ee122ff` | AutoValue, custom roots | pass | pass | 0 / exactly 1 |
+| JSqlParser `84f780cd` | JDK 17 toolchain, `module-info`, JavaCC | pass | pass | 0 / exactly 1 |
+| Agrona `21abef93` | `-Xlint:all -Werror`, `--release` in `compilerArgs` | pass | pass | 0 / exactly 1 |
+| RoaringBitmap `2863e96d` | `module-info` (moduleplugin), immutable `compilerArgs` | pass | pass | 0 / exactly 1 |
+| picocli `10509c0a` | Error Prone, `java9` descriptor | pass | pass | 0 / exactly 1 |
+| picocli JPMS test build | named modules | compiles; `module-info.class` kept | — | — |
+| caffeine | JDK 26 toolchain | not run: no JDK 26 (Phase 1) | | |
+
+With the old template, the same probes fail as described in the Background
+(bugs 2 and 3 on a minimal module project, bug 1 with a version-65 jar), and
+RoaringBitmap fails while creating `checkerPass`. That last failure was not in
+the original list.
+
+Not yet done for the Phase 0 exit: re-running `synthetic-id-swap` and `cmsx`
+through the full pipeline on the host to compare verdicts now that the
+agent-written `init.d` script is gone (this runs LLM agents), and a full
+pipeline run of JSqlParser and Agrona.
+
+### Phase 0.5 status (2026-11-23)
+
+Done on branch `dockerization`. Preflight is an opt-in stage
+(`pipeline run --preflight`) plus the standalone `pipeline preflight`
+command; `deviations.md` items 68-79 record the decisions. Predictions
+(`expected_preflight`) were committed before the first run, together with the
+reason-code list.
+
+Results on the eval repositories, one target per repository, with no
+toolchain downloads and no Gradle build cache:
+
+| Repository | Result | Suite (P7) | Prediction | Basis |
+|---|---|---|---|---|
+| synthetic-id-swap | pass | 5 tests, 1 s | pass | phase0_probes |
+| cmsx (`cmsx-assignment-extension`) | pass | 569 tests, 33 s | pass | phase0_probes |
+| JSqlParser (`jsqlparser-index-kind`) | pass | 7,550 tests, 19 s | pass | phase0_probes |
+| RoaringBitmap (`roaringbitmap-runcontainer-foreach`) | pass | 35,607 tests, 59 s | pass | phase0_probes |
+| Agrona (`agrona-readline-unsigned`) | pass | 20,725 tests, 20 s | pass | phase0_probes |
+| picocli | pass | 2,281 tests, 3 s | pass | phase0_probes |
+| reactor-core | pass | 10,026 tests, 148 s | `checker_jdk_unsupported` | blind |
+| resilience4j | pass | 249 tests, 10 s | pass | blind |
+| JsonPath | pass | 930 tests, 1 s | pass | blind |
+| wiremock | pass | 5,372 tests, 47 s | `suite_timeout` | blind |
+| jobrunr | unsupported, P1 `gradle_runtime_unsupported` | - | `test_requires_docker` | blind |
+| caffeine | disabled | - | `suite_timeout` | phase0_probes |
+
+Every repository ends in `pass` or a specific reason code; none is
+`unknown`. jobrunr's Micronaut build plugin needs Gradle itself to run on
+JDK 25, which the Phase 1 `runtime_jdk` setting provides. caffeine is
+commented out of the manifests: its full suite cannot finish within the build
+timeout (`docs/candidate_commits.md`, "Disabled for now: caffeine"). All six
+`phase0_probes` predictions that produced a result were right, but only two of
+the five blind ones. Reading build files alone predicts preflight poorly.
+
+The first run of this set ended in two `unknown` results, which led to fixes
+that apply to any repository:
+
+- An init-script `allprojects` block broke `buildSrc` convention plugins that
+  use version-catalog accessors (wiremock, P3). Setup now uses
+  `gradle.beforeProject`.
+  This change broke reactor-core, whose `pass` above predates it; see
+  "Known gaps" under Phase 1.
+- A build plugin that needs a newer JVM than the one running Gradle (jobrunr)
+  is now classified as `gradle_runtime_unsupported`.
+
+Two gaps in the Phase 0 sanitizer were found by review and fixed: a project
+`doFirst` could still add `-proc:none` after the sanitizer, and a project's
+argument providers were dropped whole instead of passing through the
+allowlist. The build cache had to be disabled for preflight: in projects that
+enable it, the test task was restored `FROM-CACHE`, and JSqlParser's suite
+"ran" in 1 s.
+
+A 20-commit cmsx crawl with preflight enabled ended with 6 commits
+`unsupported` at P7 (`suite_fails_at_baseline`): `ICSFactoryTest`'s DTSTAMP
+test (2 commits; it looks clock-dependent) and `ViewAsTest.testAssignments`
+(4 commits) already fail at C-1. Those commits never reached triage.
+
+Regression tests for the Phase 0 and 0.5 fixes are in the `fixtureTest`
+suite (Gradle TestKit, run by `./gradlew check`) and in unit tests. Each
+was checked to fail against the code before its fix. One fix has no
+fixture test: the `beforeProject` change needs a `buildSrc` with Kotlin DSL
+catalog accessors, which requires downloading the `kotlin-dsl` plugin; the
+wiremock preflight covers it.
+
+### Phase 1 status (2026-11-24)
+
+The exit criteria are met on branch `dockerization`; `deviations.md` items
+80–94 record the decisions. Image `lltas-runtime:0.1` =
+`sha256:7939b5b2…`. Local runs used Corretto 21.0.13.1 as `JAVA_HOME`; the
+image's JDK 21 is Temurin 21.0.13 (same release, different vendor build;
+item 91).
+
+**Full-run parity.** Each benchmark ran once per backend, independently
+(stage cache off, Docker with `--build-jobs 1`):
+
+| Benchmark | Backend | Run | Verdict | Remaining errors | Wall time |
+|---|---|---|---|---|---|
+| synthetic-id-swap | local | `8af2409c` | full_success | 0 | 3.7 min |
+| synthetic-id-swap | docker | `68704085` | full_success | 0 | 7.2 min |
+| cmsx-assignment-extension | local | `338ac406` | fixer_incomplete | 60 | 71 min |
+| cmsx-assignment-extension | docker | `d8550b2c` | fixer_incomplete | 6 | 54 min |
+
+The verdicts match. The cmsx runs differ in their paths, and the differences
+trace back to the agents, not to the backend:
+
+- They diverged at synthesis, before any build ran: 16 rules locally against
+  17 in Docker. Application then annotated 23 files with 60 initial errors
+  locally, against 17 files with 25 errors in Docker.
+- Repair used all four sessions (`repair.retry_turns`) on both backends and
+  every session was discarded.
+  - Locally, all four were rejected by guardrails: changes to local-variable
+    annotations under the `frozen` policy, plus signature changes in the last
+    session.
+  - In Docker, two sessions were rejected by guardrails and two ended with
+    real type errors (19 and 6 `argument`/`assignment`/`return` errors). No
+    build crashed or was killed.
+- Remaining errors is the last count the checker reported. The final local
+  session was rejected before its checker run, so the count stayed at the
+  application value.
+- T_reg failed and the full suite passed (563 tests) on both.
+
+**Preflight parity.** All 11 enabled eval repositories give the same result
+on both backends, except for two host-state differences:
+
+- jobrunr: on the host it stops at P1 `gradle_runtime_unsupported`, because
+  the local backend cannot run its Gradle on JDK 25. In Docker
+  (`runtime_jdk: 25`) it reaches P5 and stops at
+  `checker_prerequisite_failed` (`:core:npmInstall`; see Known gaps).
+- Agrona: 20,725 tests on the host against 20,728 in Docker.
+  `:agrona:bundleNativeLibrary` is skipped on macOS, so the extra three are
+  most likely Linux-only native tests.
+
+reactor-core fails P5 on both backends (Known gaps).
+
+The Docker test suites ran 1.5–2× slower; picocli ran 4× slower (33 s
+against 8 s). The picocli run was an outlier and did not reproduce:
+rerun on 2026-11-25, its Docker P7 took 13 s (1.5×).
+
+- The whole preflight was slow that time: 773 s against 183 s on the
+  rerun. Its P6 took 612 s while Gradle reported a 21 s build, so the
+  time went outside the build, not into the tests.
+- The cause is unknown. In the same batch, Agrona's P2 and P6 were also
+  far slower than on the host, and shortly before, six repositories failed
+  at once with `docker run` exit 125.
+- Most of the remaining gap is fixed overhead per build. Each container
+  starts a new Gradle daemon and configures the build from scratch (about
+  3 s), and `docker run` adds about 1 s. The `:test` task itself ran about
+  1.5× slower (3.0–3.9 s against 1.9 s); 8 CPUs instead of 4 made no
+  difference.
+- This overhead matters most for small suites. The suite duration is the
+  wall time of the whole Gradle invocation, so for picocli, whose tests
+  take about 2 s, the overhead dominates the ratio.
+
+**JSqlParser checker time** (P5, clean plus planted checker runs): 284 s on
+the host, 332 s in Docker.
+
+#### Known gaps (future work)
+
+- **reactor-core: `checkerPass` misses the project's compile conventions.**
+  P5 fails with `diagnostics_unparsed` on both backends with the current init
+  script; the Phase 0.5 `pass` was recorded before setup moved from
+  `allprojects` to `gradle.beforeProject` (deviation 78).
+  - Cause: reactor's root build applies `java-library` and its
+    `JavaConventions` plugin to every subproject from
+    `configure(subprojects)`, while the root project is evaluated. The
+    conventions add an `afterEvaluate` that sets every existing `JavaCompile`
+    task to the JDK 25 compiler, source/target 8, and a JDK 8 boot
+    classpath, using an eager `withType(JavaCompile).forEach`. Our
+    `beforeProject` hook runs later, just before each subproject is evaluated,
+    so our `afterEvaluate` (which registers `checkerPass`) runs after
+    reactor's and `checkerPass` keeps the default compiler. It then fails on
+    JDK 8 internals such as `sun.misc.SharedSecrets`. With `allprojects`, our
+    hook was installed before the root build script ran, so `checkerPass`
+    already existed when reactor's loop ran.
+  - Reproduced on the host with a minimal init script that uses the same hook
+    pattern, so Docker is not involved.
+  - A tested candidate fix: register `checkerPass` as soon as the Java plugin
+    is applied and configure it in our `afterEvaluate`. Not adopted: no
+    viable reactor-core commit has been extracted yet, and making `checkerPass`
+    visible to project conventions earlier could break a repository that
+    relies on the opposite order. Revisit if another repository fails the same
+    way, or when reactor-core commits are needed.
+- **jobrunr: the checker pulls in a resource build that needs npm.** With
+  `runtime_jdk: "25"`, jobrunr passes P1 to P4 in Docker and fails P5
+  (`checker_prerequisite_failed`): `checkerPass` puts `main.output` on its
+  classpath, so Gradle first runs `processResources`, which depends on
+  `:core:npmInstall`, and the image has no npm. Until this fix the failure was
+  misreported as `checker_silent`. Left unsupported, because its tests are
+  also predicted to need Docker (Testcontainers), which build containers do
+  not provide. Three ways to widen the envelope, none adopted: give
+  `checkerPass` only `main.output.classesDirs` (applies to every repository),
+  add Node.js to the image, or build from jobrunr's own `Dockerfile-build`
+  (§7.5, "build from the repository's own environment").
+
+### Phase 2 status (2026-11-24)
+
+The exit criterion is met on branch `dockerization`: the containment canary
+(`ContainmentCanaryTest`, both parts) passes against image
+`lltas-runtime:0.2` = `sha256:b277a6ae…`. `deviations.md` items 95–104
+record the decisions.
+
+**Spikes first (§6).** Each was run in a throwaway container before any code
+was written:
+
+- OpenCode 2.3.2 runs on arm64 from the release tarball and honors
+  `HTTPS_PROXY`. With the agent on an `--internal` network and a logging
+  proxy as its only route, a session that writes, compiles, reads, and edits
+  a file contacted only `models.opencode.ai` (the model catalog) and
+  `opencode.ai` (the provider). With the catalog baked into the image, only
+  `opencode.ai`. Nothing else was downloaded at runtime.
+- Config precedence: `OPENCODE_DISABLE_PROJECT_CONFIG=true` drops the
+  workspace `opencode.json`, `.opencode/`, and `AGENTS.md`. The value `1`
+  does not. The image's root-owned config is merged after anything the agent
+  can write, and its deny rule held in a live check (item 96).
+- OpenCode's private server binds to loopback only, so agent containers on
+  the shared internal network cannot reach each other's sessions.
+- A single argument over 128 KiB fails in a Linux container, so prompts go on
+  stdin (item 97).
+
+**What runs where.** All four OpenCode callers go through the same
+container path: synthesis, application, repair, and the triage classifier.
+Each session is one container with the mounts in §3.2: `/workspace`,
+`/harness`, `/state`, `/session`, `/opt/checker-framework`, and
+`/gradle-ro`. Agents reach the provider through a per-process tinyproxy on the
+internal network `lltas-agents` (item 94). Helper scripts use container
+paths, `--offline` Gradle from the read-only shared home, and the
+benchmark's `runtime_jdk`. On the host they are unchanged.
+
+**End-to-end run.** `synthetic-id-swap` with `--backend docker --build-jobs 1`
+(run `970c75c8`): full_success, 0 remaining errors, 5 minutes. Every stage
+ran its agent in a container. Synthesis compiled its qualifiers with the
+image's `javac`, application ran `run-compile.sh`, and repair ran
+`run-checker.sh`, all offline. cmsx was not re-run (about an hour per run).
+
+**What the canary found.** The first canary run reported the project root
+mounted at `/opt/checker-framework`, because a blank
+`checker_framework_home` resolves to the working directory. Startup now
+refuses it (item 100). The rest of the first run's reports were test errors,
+fixed before the canary passed.
+
+#### Known gaps (Phase 2)
+
+- **The application agent can run the checker by hand.** In run `970c75c8`
+  it copied the environment from `run-compile.sh` and ran `./gradlew
+  :checkerPass --init-script /harness/checker.init.gradle`. The init script
+  registers `checkerPass` in every build, so this was equally possible on
+  the host (where it reads `../.pipeline-init`). Containers do not change it.
+  It matters for the `prompt.tell_non_triviality_error` ablation, which
+  assumes the agent cannot see checker errors. Not addressed: the fix
+  changes what the application agent can do, which is an experiment-design
+  decision.
+- **Agent memory is not governed across containers.** Each agent container
+  is limited to `execution.agent_memory`, but `concurrency.agents` times that
+  limit is not checked against the VM, and agent-side checker runs share no
+  semaphore (§3.10). Phase 3.
+- **A crashed process leaves its proxy and agent containers.** The shutdown
+  hook removes them on a normal exit or Ctrl+C. Removing containers whose
+  owner process is dead is Phase 3, as for build containers.
+- **The allowlist is per host.** An agent can fetch any HTTPS URL on
+  `opencode.ai`, not only the API; tinyproxy sees only the `CONNECT` host.
+- **Host-mode agents load the user's Claude Code skills.** On the host,
+  OpenCode reads `~/.claude/` (Claude Code skills and `CLAUDE.md`) and
+  `~/.config/opencode/AGENTS.md` into every local-backend session. Containers
+  set `OPENCODE_DISABLE_CLAUDE_CODE=true` and have neither. The local backend
+  is unchanged.
+- **Scratch cleanup leaves the repair workspace's test tree.** The export
+  makes test sources read-only, and `RuntimeCleanup` does not make them
+  writable before deleting them. This affects host runs too (`8af2409c`).
+- **Triage's step-cap message.** `OpenCodeSingleShotLlmClient` labels a
+  step-cap kill by exit code 130. A container killed by `docker rm -f` is
+  not guaranteed to exit with 130 (not yet observed), in which case the
+  failure is reported as "no message". The run fails the same way either way.
 
 ### Containment canary test
 
@@ -693,21 +998,36 @@ it as unsupported with a reason, and it is excluded from evaluation metrics.
 
 Preflight automates the probe files used to diagnose bugs 1–4. It runs after
 ingestion and before triage, so an unsupported repository costs a few build
-minutes and no LLM tokens. It runs on either execution backend.
+minutes and no LLM tokens. It runs on either execution backend. As
+implemented, the stage is opt-in: `pipeline run --preflight` (or
+`preflight.enabled: true`) adds it, and a run without it keeps the original
+six stages and step numbers. `pipeline preflight` always runs it.
 
 Checks, in order. The first failure ends preflight:
 
 | Check | What it does | Typical reason codes |
 |---|---|---|
-| P1 Environment | Static checks: wrapper present, Gradle version parsed, no Lombok/MapStruct, no `com.android.*`. Then a short Gradle probe (an init script that only reports, no compile) gives each subproject's source level, release, and toolchain; check that the runtime and toolchain JDKs are available and the source level is ≤ 21 | `build_tool_unsupported`, `gradle_too_old`, `jdk_unavailable`, `source_level_unsupported`, `processor_unsupported` |
+| P1 Environment | Static checks: wrapper present, Gradle version parsed, no Lombok/MapStruct, no `com.android.*`. Then a short Gradle probe (an init script that only reports, no compile) gives each subproject's source level, release, and toolchain; check that the runtime and toolchain JDKs are available and the source level is ≤ 21. The source level is the first of the compile task's `release`, a `--release` in its `compilerArgs`, and its `sourceCompatibility`; after P2 it is confirmed from the class-file version the compile produced | `build_tool_unsupported`, `gradle_too_old`, `gradle_runtime_unsupported`, `jdk_unavailable`, `source_level_unsupported`, `processor_unsupported` |
 | P2 Baseline compile | `compileJava` and `compileTestJava` at C-1 with no init script | `baseline_compile_failed` |
-| P3 Integration compile | The same tasks with the init script and a fixed probe lattice (`ProbeTop` / `ProbeBottom`, jar built with `--release 8`, as in production) | `qualifier_jar_version`, `module_mode`, `werror_interaction`, `foreign_compiler_plugin` |
-| P4 Probe annotation | In a scratch copy, add one `@ProbeTop` to a field or parameter in one main file and one test file; compile main and test | `qualifier_not_on_classpath` |
-| P5 Checker run | Run `checkerPass` twice: on the probe-annotated tree (must finish without a crash, with the checker invoked), then with one deliberately ill-typed assignment (must report exactly one error at the expected location) | `checker_crash`, `checker_silent`, `diagnostics_unparsed` |
+| P3 Integration compile | The same tasks with the init script and a fixed probe lattice (`ProbeTop` / `ProbeBottom`, jar built with `--release 8`, as in production) | `qualifier_jar_version`, `module_mode`, `werror_interaction`, `foreign_compiler_plugin`, `init_script_failure` |
+| P4 Probe annotation | In a scratch worktree, add a new probe-annotated file to an existing package of the main and of the test sources; compile main and test | `qualifier_not_on_classpath` |
+| P5 Checker run | Run `checkerPass` twice: on the probe-annotated tree (must finish without a crash, with the checker invoked), then with one deliberately ill-typed assignment (must report exactly one error at the expected location) | `checker_crash`, `checker_jdk_unsupported`, `checker_silent`, `checker_prerequisite_failed`, `checker_misreport`, `diagnostics_unparsed` |
 | P6 Test harness | Run one test class with the probe jar on the classpath; JUnit XML must appear | `test_xml_missing`, `test_requires_docker` |
+| P7 Full suite | Run the full test task at clean C-1 with the init script, under the pipeline's build timeout. Application and verification both run the full suite, so a repository whose suite cannot finish or already fails cannot reach a verdict. Added in Phase 0.5; `preflight.suite_check: false` skips it | `suite_timeout`, `suite_fails_at_baseline`, `test_xml_missing`, `test_requires_docker` |
 
 Any check can also end in `timeout`. A failure that matches no known pattern is
-`unknown`, and the raw log tail is kept.
+`unknown`, and the raw log tail is kept. Codes added in Phase 0.5:
+`gradle_runtime_unsupported` (Gradle cannot run on the JDK that launches it),
+`init_script_failure` (`checker.init.gradle` itself throws, as it did on
+RoaringBitmap's immutable `compilerArgs` before Phase 0), `checker_jdk_unsupported`
+(the checker's compiler fork cannot start on the toolchain JDK, for example
+JDK 8, which rejects `--add-exports`), and `checker_misreport` (the planted error
+is reported more than once or at the wrong place).
+
+Preflight runs every Gradle invocation with
+`-Porg.gradle.java.installations.auto-download=false`, so a missing toolchain
+JDK is `jdk_unavailable` on the host as it will be in Docker, instead of
+depending on what Gradle happened to download earlier.
 
 The source level comes from the build, never from configuration defaults.
 Entries without `source_compatibility` fall back to the global `"17"` in
@@ -773,10 +1093,19 @@ argument.
   flags) and projects that build on JDK 25 while their sources are 21 or lower.
 - **Give `checkerPass` a clean compiler configuration.** Rather than inheriting
   the project's `JavaCompile` settings and undoing them one at a time (`-Werror`,
-  `-Xlint`, Error Prone), set `compilerArgs` to exactly the checker flags. Keep
-  only the harness's own argument providers, and disable Error Prone on the
-  task when its extension is present. This is how Phase 0 should fix bug 4. The
-  five Error Prone repositories in §7.1 verify it.
+  `-Xlint`, Error Prone), a `doFirst` action keeps an allowlist of flags that
+  decide whether the sources compile (`--release`, `--add-exports`,
+  `--add-modules`, `--limit-modules`, `--enable-preview`, `-encoding`, boot
+  class path options, `-parameters`) and drops everything else with its value.
+  It keeps only the harness's own argument providers and disables Error Prone
+  when its extension is present. The plan first said "exactly the checker
+  flags", but Agrona passes `--release` through `compilerArgs` and projects
+  that use JDK-internal APIs need their `--add-exports`. Unknown flags are
+  dropped, because a missing flag fails visibly while an unknown kept flag could
+  change the diagnostics silently. The checker's own flags come from a
+  `CommandLineArgumentProvider`, because projects may assign an immutable list
+  to `compilerArgs` (RoaringBitmap), on which `addAll` throws while the task is
+  created. This is the bug 4 fix; picocli exercises it with Error Prone.
 - **Compile the qualifier jar with a fixed `--release 8`.** This is the bug 1
   fix; P3 verifies it on every repository. `--release N` sets the accepted
   syntax, the class-file version, and the standard library compiled against,
@@ -793,6 +1122,46 @@ argument.
   synthesis retry feedback. JDK 21 and JDK 27 javac both still accept
   `--release 8` but warn that it will be removed, so the pipeline's JDK stays
   pinned.
+- **Future work, not adopted: build from the repository's own environment.**
+  Every repository now builds in the shared runtime image. A repository that
+  needs tools beyond Java, such as Node.js or a Docker CLI, therefore ends
+  `unsupported`. The proposal: when a repository ships its own environment
+  description, build its containers from that description, and otherwise
+  fall back to the shared image. Candidates are a `.devcontainer/` or
+  `devcontainer.json`, or a build Dockerfile.
+  - Why it fits the generality requirement: the description is a fact found
+    in the repository, not a workaround the harness writes. No code checks
+    benchmark IDs, and the same rule applies to every repository.
+  - Eval repositories (2026-11-24): none ships a devcontainer.
+    - jobrunr has `Dockerfile-build` at its preflight commit. That image adds
+      Node.js and the Docker CLI, the two things its P5 and P7 checks lack
+      (Phase 1 known gaps).
+    - resilience4j has a Gitpod `Dockerfile`.
+    - Coverage is unknown, so the corpus tool (§7.4) should count
+      repositories that ship either kind of file before any of this is built.
+  - The harness's own requirements still apply. These are the JDKs at known
+    paths with the `lltas.*` labels, the Checker Framework and other
+    same-path mounts, the Gradle home volume, and the environment allowlist.
+    The likely shape is a derived image: the repository's image with a fixed
+    harness layer on top. A base image that lacks a usable shell or package
+    manager would fall back to the shared image or end `unsupported`.
+  - Comparability: each repository would build in a different environment.
+    Results would record where the environment came from (repository or
+    shared image) along with the image ID, and the corpus report would show
+    pass rates for each source.
+  - Reproducibility and provenance:
+    - These files often use floating tags (`FROM node:26`) and devcontainer
+      "features" downloaded at build time. They would need resolving to
+      digests and recording.
+    - The description can change between C-1 and C, so it is read at one
+      fixed commit, the preflight or target commit.
+    - The derived image ID goes into the build-stage cache keys.
+  - Containment (Phase 2): devcontainer `runArgs`, `privileged`, mounts, the
+    Docker socket, and lifecycle commands (`postCreateCommand`) are ignored.
+    Only the image or Dockerfile is used, so nothing the repository specifies
+    reaches the host. A repository whose tests need a Docker daemon
+    (Testcontainers) stays `test_requires_docker` even when its image
+    includes the Docker CLI.
 
 ### 7.6 Module Projects (Bug 2)
 
@@ -813,7 +1182,12 @@ gives the module read access to the harness jars with javac flags, much as
      the name in the same `--add-reads` list. Gradle puts such a jar on the
      `--module-path`, where `ALL-UNNAMED` does not reach it. checker-qual
      declares `Automatic-Module-Name: org.checkerframework.checker.qual`, so
-     without this step bug 3 returns in module projects.
+     without this step bug 3 returns in module projects;
+   - `-Xlint:-exports`. A qualifier on an exported API makes javac warn
+     "class ProbeTop in module  is not exported", which `-Xlint:all -Werror`
+     builds fail on. The warning exists only because of the harness jars. This
+     case was missing from the first fixture, which had no annotated public
+     API.
 
    The flags come from a `CommandLineArgumentProvider` evaluated when the task
    runs, like the existing `CheckerQualsArgumentProvider`, so plugins that
@@ -847,13 +1221,16 @@ init script and a version with these changes:
 | `checkerPass` with one planted ill-typed assignment | fails at `compileJava` | exactly one `[assignment]` error at the planted line |
 | Same project without `module-info.java` | not run | builds; no flags added |
 
-Not yet verified:
+Phase 0 verified this on JSqlParser, RoaringBitmap, and picocli (including
+its JPMS test build); see "Phase 0 status" in §5. Still not verified:
 
-- **Test runtime in module mode.** Tests that reflect on the annotations at
-  runtime would need the same flags as JVM arguments on `Test` tasks. Test
-  compilation passed.
-- **The eval repos.** JSqlParser, RoaringBitmap, caffeine, and picocli (the
-  Phase 0 exit criterion).
+- **Test runtime in module mode.** RoaringBitmap's tests run on the classpath
+  and pass with the annotated tree; picocli's JPMS test build compiles, but its
+  `test` task finds no tests at baseline (no `useJUnitPlatform()`). Tests that
+  run on the module path and reflect on the annotations would need the same
+  flags as JVM arguments on `Test` tasks.
+- **caffeine.** Its runtime toolchain is `max(javaVersion, 26)` unless it builds
+  on GraalVM, and no JDK 26 is installed; it waits for the Phase 1 image.
 - **Version mismatch.** A project that ships a different checker-qual version
   than the harness; the test used the same jar twice.
 

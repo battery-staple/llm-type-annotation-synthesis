@@ -123,7 +123,96 @@ python3 analysis/inspect_cache.py
   --stop-after triage        # ingestion + triage only
 ```
 
-The run is finalized with the database lifecycle status `stopped_after_<stage>` (the CLI prints `lifecycle_status: stopped` plus the `stopped_after` line) and records no evaluation verdict. Completed stages are still published to the CAS, so re-running the same command without the flag reuses their bundles instead of repeating the work. Accepted values are `ingestion|triage|synthesis|application|repair|verification`; `verification` is the same as omitting the flag, and an unknown value is rejected with that list. A discard or halt in the named stage still ends the run as `discarded`/`failed`, regardless of the stop point.
+The run is finalized with the database lifecycle status `stopped_after_<stage>` (the CLI prints `lifecycle_status: stopped` plus the `stopped_after` line) and records no evaluation verdict. Completed stages are still published to the CAS, so re-running the same command without the flag reuses their bundles instead of repeating the work. Accepted values are `ingestion|preflight|triage|synthesis|application|repair|verification` (`preflight` only with `--preflight`); `verification` is the same as omitting the flag, and an unknown value is rejected with that list. A discard or halt in the named stage still ends the run as `discarded`/`failed`, regardless of the stop point.
+
+### Preflight (optional stage)
+
+By default a run has the six stages above. `--preflight` adds a seventh,
+between ingestion and triage, that checks the build integration before any LLM
+call (checks P1-P7 in `docs/dockerization_plan.md`, section 7.3):
+
+```bash
+./build/install/pipeline/bin/pipeline run \
+  --config project_config.yaml \
+  --benchmark synthetic-id-swap \
+  --preflight
+```
+
+Preflight checks the environment and source level, a baseline compile, a
+compile with the harness init script and a fixed probe lattice, a
+probe-annotated compile, two checker runs (one must report exactly one planted
+error), one test class, and the full test suite under the build timeout. A
+repository outside the supported envelope ends with lifecycle status
+`unsupported` and a reason code, recorded in `preflight_results`, and is
+excluded from evaluation metrics; the run then makes no LLM call. Results are
+cached on the build configuration, so commits that change only Java sources
+share one result.
+
+- `preflight.enabled: true` in `project_config.yaml` turns the stage on for
+  every run, as `--preflight` does for one run.
+- `preflight.suite_check: false` skips P7, the full-suite check.
+- `--stop-after preflight` stops after the stage and requires `--preflight`.
+- With preflight, every later stage's step number moves up by one (triage is
+  step 3 instead of 2). Without it, step numbers are unchanged.
+
+Preflight can also run on its own, without the rest of the pipeline. This
+command always runs it, whatever `preflight.enabled` says:
+
+```bash
+# --manifest takes benchmarks.yaml or repos.yaml; --id is repeatable (omit it for every entry)
+./build/install/pipeline/bin/pipeline preflight \
+  --config project_config.yaml \
+  --manifest benchmarks.yaml \
+  --id jsqlparser-index-kind
+```
+
+For a benchmark it checks the parent commit; for a `repos.yaml` entry,
+`preflight_commit` or the head of the default branch. `--skip-suite` skips the
+full suite and `--no-cache` ignores cached results. The summary compares each
+outcome with the entry's `expected_preflight` prediction. Preflight never lets
+Gradle download a toolchain, so a missing JDK is reported as `jdk_unavailable`,
+and it runs with `--no-build-cache`, so the full suite really runs even in
+projects that enable Gradle's build cache. The other stages keep the project's
+cache setting.
+
+### Builds and agents in Docker (optional)
+
+`execution.backend: docker` (or `--backend docker` on `run`, `preflight`, and
+`init`) runs every harness Gradle invocation and every agent session in its
+own container from a pinned runtime image, instead of on the host
+(`docs/dockerization_plan.md`, Phases 1 and 2). Build the image once:
+
+```bash
+docker build -f docker/runtime.Dockerfile -t lltas-runtime:0.2 docker
+```
+
+The image holds Temurin JDKs 8, 11, 17, 21, and 25. Gradle runs on the JDK
+named by the benchmark's `build.runtime_jdk` (default `"21"`; the local backend
+ignores it), and toolchains come only from the image, never from a download. A
+build container sees the worktree (writable), the Git mirror and harness files such
+as the init script, qualifier jar, and Checker Framework (read-only, at their
+host paths), and a shared Gradle home in the Docker volume
+`lltas-gradle-home`, but not the project root, `data/`, `.cache/`, `.env`, or
+the host's `~/.gradle`. Startup stops before creating a run if the daemon or
+the image is missing, and records the image ID in the run's configuration
+snapshot (`execution.image_id`). Docker-mode results get their own cache keys.
+Each container is limited to `execution.build_memory` (default `6g`) and
+`execution.cpus` (default 4); with a Docker VM of about 8 GB, use
+`--build-jobs 1`.
+
+Agent sessions (synthesis, application, repair, and the triage classifier)
+run OpenCode inside an agent container, so its tools cannot reach the host.
+An agent container sees its workspace at `/workspace` (writable), the checker
+init script at `/harness`, the Checker Framework, and the shared Gradle home
+(all read-only), and its private OpenCode database at `/session`; its
+helpers run Gradle `--offline`. Its only network route is a proxy that allows
+HTTPS to `execution.agent_egress_hosts` (default `opencode.ai`, which serves
+the `opencode-go` models); with `repair.internet_access: true` it uses the
+default bridge network instead. Project-level OpenCode config and instruction
+files are ignored, and the image's config denies the web tools. The image's
+OpenCode must be the host's version (2.3.2), because each session's database
+is seeded from the host's; startup refuses a mismatch. Agent containers are
+limited to `execution.agent_memory` (default `6g`).
 
 ### Crawler mode
 

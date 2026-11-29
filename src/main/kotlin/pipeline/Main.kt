@@ -17,7 +17,13 @@ import pipeline.config.BenchmarkManifestLoader
 import pipeline.config.ModelSection
 import pipeline.config.ProjectConfig
 import pipeline.db.SQLiteDatabaseManager
+import pipeline.config.ExecutionBackendKind
+import pipeline.ports.ExecutionBackend
 import pipeline.runners.CoroutineOpenCodeRunner
+import pipeline.runners.DockerAgentSandbox
+import pipeline.runners.DockerBackend
+import pipeline.runners.ExecutionBackends
+import pipeline.runners.LocalBackend
 import pipeline.runners.GradleBuildRunner
 import pipeline.runners.JavacRunner
 import pipeline.runners.OpenCodeDb
@@ -27,6 +33,7 @@ import pipeline.stages.AutomatedTriageStage
 import pipeline.stages.BenchmarkEntry
 import pipeline.stages.IngestionStage
 import pipeline.stages.ManifestTriageStage
+import pipeline.stages.PreflightStage
 import pipeline.stages.RepairStage
 import pipeline.stages.StageName
 import pipeline.stages.SynthesisStage
@@ -72,15 +79,67 @@ private fun checkRepoClean(benchmarkRepo: File) {
     }
 }
 
+/**
+ * Preflight never lets Gradle download a toolchain, so a missing JDK is
+ * `jdk_unavailable` on the host as it will be in a container.
+ */
+internal const val NO_TOOLCHAIN_DOWNLOAD = "-Porg.gradle.java.installations.auto-download=false"
+
+/**
+ * Preflight never reads or writes Gradle's build cache. Projects that enable it
+ * (`org.gradle.caching=true`, as JSqlParser and resilience4j do) would otherwise
+ * restore test results from an earlier build: P7 then measures a suite that
+ * did not run, and the verdict depends on what this machine's cache holds. The
+ * other stages keep the project's cache setting.
+ */
+internal const val NO_BUILD_CACHE = "--no-build-cache"
+
+/** Every argument preflight adds to its Gradle invocations. */
+internal val PREFLIGHT_GRADLE_ARGS = listOf(NO_TOOLCHAIN_DOWNLOAD, NO_BUILD_CACHE)
+
+/** Gradle runners for one build configuration, sharing one build semaphore and one backend. */
+internal class Runners(
+    config: ProjectConfig,
+    section: pipeline.config.BuildSection,
+    source: String,
+    target: String,
+    backend: ExecutionBackend = LocalBackend()
+) {
+    private val builds = Semaphore(config.concurrency.builds)
+    val build = GradleBuildRunner(config, section, source, target, builds, backend = backend)
+    val preflight = GradleBuildRunner(config, section, source, target, builds, PREFLIGHT_GRADLE_ARGS, backend)
+}
+
+/** Parses a `--backend` value. */
+internal fun parseBackend(raw: String): ExecutionBackendKind =
+    ExecutionBackendKind.entries.firstOrNull { it.identifier == raw.trim().lowercase() }
+        ?: throw UsageError("invalid --backend '$raw'; expected one of: ${ExecutionBackendKind.entries.joinToString { it.identifier }}")
+
+/**
+ * Applies a `--backend` override, then creates the backend. Docker mode runs
+ * its startup checks here, before any run is created, and records the image ID
+ * in the returned configuration.
+ */
+internal fun withBackend(config: ProjectConfig, override: String?): Pair<ProjectConfig, ExecutionBackend> {
+    val chosen = override?.let { config.copy(execution = config.execution.copy(backend = parseBackend(it))) } ?: config
+    return ExecutionBackends.create(chosen)
+}
+
 private fun buildOrchestrator(
     config: ProjectConfig,
-    buildRunner: GradleBuildRunner,
+    runners: Runners,
     db: SQLiteDatabaseManager,
     cas: CasEngine,
-    stopAfter: StageName? = null
+    stopAfter: StageName? = null,
+    agentSandbox: DockerAgentSandbox? = null
 ): PipelineOrchestrator {
+    val buildRunner = runners.build
     val openCodeDb = OpenCodeDb.prepare()
-    val agentRunner = CoroutineOpenCodeRunner(databasePath = openCodeDb?.absolutePath, concurrency = Semaphore(config.concurrency.agents))
+    val agentRunner = CoroutineOpenCodeRunner(
+        databasePath = openCodeDb?.absolutePath,
+        concurrency = Semaphore(config.concurrency.agents),
+        sandbox = agentSandbox
+    )
     val javac = JavacRunner()
     return PipelineOrchestrator(
         ingestion = IngestionStage(buildRunner),
@@ -93,16 +152,19 @@ private fun buildOrchestrator(
         database = db,
         config = config,
         automatedTriage = AutomatedTriageStage(OpenCodeSingleShotLlmClient(agentRunner = agentRunner), buildRunner),
-        stopAfter = stopAfter
+        stopAfter = stopAfter,
+        preflight = PreflightStage(runners.preflight, javac)
     )
 }
 
 class InitCommand : CliktCommand(name = "init", help = "Initialize the SQLite database and pre-warm shared Git/Gradle caches") {
     private val configPath by option("--config", help = "Path to project_config.yaml").required()
     private val skipPrewarm by option("--skip-prewarm", help = "Only initialize the database").flag()
+    private val backendOption by option("--backend", help = "Override execution.backend (local | docker)")
 
     override fun run() = runBlocking {
-        val config = loadConfig(configPath)
+        val loaded = loadConfig(configPath)
+        val (config, backend) = if (skipPrewarm) loaded to LocalBackend() else withBackend(loaded, backendOption)
         database(config).use { db ->
             echo("Initialized database ${config.paths.databaseFile().path}")
             if (!skipPrewarm) {
@@ -114,7 +176,10 @@ class InitCommand : CliktCommand(name = "init", help = "Initialize the SQLite da
                 val entries = BenchmarkManifestLoader.load(manifestFile, config)
                 val evalRepos = config.paths.evalRepos()
                 entries.forEach { entry ->
-                    val buildRunner = GradleBuildRunner(config, entry.build, entry.sourceCompatibility, entry.targetCompatibility, Semaphore(config.concurrency.builds))
+                    val buildRunner = GradleBuildRunner(
+                        config, entry.build, entry.sourceCompatibility, entry.targetCompatibility,
+                        Semaphore(config.concurrency.builds), backend = backend
+                    )
                     val repoName = File(entry.repoUrl).name.removeSuffix(".git")
                     val mirror = Git.ensureMirror(entry.repoUrl, evalRepos, repoName)
                     val dir = File(".worktrees/init/${entry.benchmarkId.canonical}")
@@ -142,6 +207,12 @@ class RunCommand : CliktCommand(name = "run", help = "Run the end-to-end pipelin
     private val jobs by option("--jobs", help = "Override triage.jobs (concurrent crawler commits; must be >= 1)").int()
     private val agentJobs by option("--agent-jobs", help = "Maximum concurrent agent/LLM calls (must be >= 1)").int()
     private val buildJobs by option("--build-jobs", help = "Maximum concurrent Gradle invocations (must be >= 1)").int()
+    private val backendOption by option("--backend", help = "Override execution.backend (local | docker)")
+    private val preflight by option(
+        "--preflight",
+        help = "Also run the build-integration preflight between ingestion and triage " +
+            "(off by default; same as preflight.enabled: true)"
+    ).flag()
     private val stopAfter by option(
         "--stop-after",
         help = "Stop once this stage succeeds and skip every later stage. " +
@@ -158,7 +229,7 @@ class RunCommand : CliktCommand(name = "run", help = "Run the end-to-end pipelin
             }
         }
         val loaded = loadConfig(configPath)
-        val config = loaded.let { c ->
+        val overridden = loaded.let { c ->
             var updated = model?.let { chosen ->
                 c.copy(
                     model = ModelSection(
@@ -196,8 +267,14 @@ class RunCommand : CliktCommand(name = "run", help = "Run the end-to-end pipelin
             if (agentJobs != null || buildJobs != null) updated = updated.copy(concurrency = updated.concurrency.copy(
                 agents = agentJobs ?: updated.concurrency.agents, builds = buildJobs ?: updated.concurrency.builds
             ))
+            if (preflight) updated = updated.copy(preflight = updated.preflight.copy(enabled = true))
             updated
         }
+        requirePreflightForStop(stopAfterStage, overridden.preflight.enabled)
+        val (config, backend) = withBackend(overridden, backendOption)
+        // Docker mode runs every agent session in a container too; its checks
+        // (OpenCode version, egress proxy) run here, before any run is created.
+        val agentSandbox = (backend as? DockerBackend)?.let { DockerAgentSandbox.create(config, it) }
         val cas = CasEngine(File(config.cache.stagesDir), config.cache.enabled)
         database(config).use { db ->
             // Sequential MVP: a run still marked running is stale.
@@ -214,8 +291,8 @@ class RunCommand : CliktCommand(name = "run", help = "Run the end-to-end pipelin
                 val target = pipeline.config.CrawlerManifestLoader.resolve(targets, benchmark)
                     ?: error("Repo '$benchmark' not found in ${crawlerFile.path}; known ids: ${targets.joinToString { it.benchmarkId.canonical }}")
                 checkRepoClean(File(target.repoUrl))
-                val buildRunner = GradleBuildRunner(config, target.build, target.sourceCompatibility, target.targetCompatibility, Semaphore(config.concurrency.builds))
-                val orchestrator = buildOrchestrator(config, buildRunner, db, cas, stopAfterStage)
+                val runners = Runners(config, target.build, target.sourceCompatibility, target.targetCompatibility, backend)
+                val orchestrator = buildOrchestrator(config, runners, db, cas, stopAfterStage, agentSandbox)
                 val outcomes = orchestrator.crawlAndRun(target, seed)
                 outcomes.forEach { printOutcome(it) }
             } else {
@@ -224,8 +301,8 @@ class RunCommand : CliktCommand(name = "run", help = "Run the end-to-end pipelin
                 val entry = BenchmarkManifestLoader.resolve(entries, benchmark)
                     ?: error("Benchmark '$benchmark' not found in ${manifestFile.path}; known ids: ${entries.joinToString { it.benchmarkId.canonical }}")
                 checkRepoClean(File(entry.repoUrl))
-                val buildRunner = GradleBuildRunner(config, entry.build, entry.sourceCompatibility, entry.targetCompatibility, Semaphore(config.concurrency.builds))
-                val orchestrator = buildOrchestrator(config, buildRunner, db, cas, stopAfterStage)
+                val runners = Runners(config, entry.build, entry.sourceCompatibility, entry.targetCompatibility, backend)
+                val orchestrator = buildOrchestrator(config, runners, db, cas, stopAfterStage, agentSandbox)
                 val outcome = orchestrator.runSingleSample(entry, seed)
                 printOutcome(outcome)
             }
@@ -244,8 +321,16 @@ class VerifyBenchmarkCommand : CliktCommand(name = "verify-benchmark", help = "V
     }
 }
 
+/** `--stop-after preflight` names a stage that only runs when preflight is enabled. */
+internal fun requirePreflightForStop(stopAfter: StageName?, preflightEnabled: Boolean) {
+    if (stopAfter == StageName.PREFLIGHT && !preflightEnabled) {
+        throw UsageError("--stop-after preflight requires --preflight (or preflight.enabled: true)")
+    }
+}
+
 internal fun lifecycleStatus(outcome: PipelineRunOutcome): String = when {
     outcome.limitSkipped -> "triage_only"
+    outcome.unsupportedReason != null -> PipelineOrchestrator.UNSUPPORTED_STATUS
     outcome.stoppedAfter != null -> "stopped"
     outcome.discarded -> "discarded"
     outcome.haltMessage != null -> "failed"
@@ -263,6 +348,9 @@ private fun printOutcome(outcome: PipelineRunOutcome) {
     if (outcome.stoppedAfter != null) {
         println("stopped_after:             ${outcome.stoppedAfter.identifier}")
     }
+    if (outcome.unsupportedReason != null) {
+        println("unsupported_reason:        ${outcome.unsupportedReason}")
+    }
     if (!outcome.limitSkipped) println("evaluation_verdict:        ${r.verdict.name.lowercase()}")
     println("regression_test_passed:    ${r.regressionTestPassed ?: "unknown"}")
     println("original_tests_passed:     ${r.originalTestsPassed ?: "unknown"}")
@@ -275,13 +363,13 @@ private fun printOutcome(outcome: PipelineRunOutcome) {
 
 class PipelineCli : CliktCommand(name = "pipeline") {
     override fun run() {
-        println("Use one of: init, run, verify-benchmark")
+        println("Use one of: init, run, verify-benchmark, preflight")
     }
 }
 
 fun main(args: Array<String>) {
     RuntimeCleanup.startup()
     PipelineCli()
-        .subcommands(InitCommand(), RunCommand(), VerifyBenchmarkCommand())
+        .subcommands(InitCommand(), RunCommand(), VerifyBenchmarkCommand(), PreflightCommand())
         .main(args)
 }
