@@ -17,6 +17,16 @@ selected checker, and enforces the policy below. It is not an oracle and
 reveals nothing about the "right" answer. If you cannot justify an annotation
 from the code in front of you, leave it out.
 
+## Field types describe intent, not just what the code proves
+
+A field's qualifier states the values the field is *meant* to hold. Choose it
+from the field's semantic role, not from the weakest qualifier the current code
+happens to satisfy. A defect elsewhere may let an invalid value reach the
+field; that does not change what the field is supposed to hold. Annotate the
+field with its correct semantic type rather than weakening it to a "provable"
+type, and leave the offending flow to be fixed. Narrow a field's type only
+when the field genuinely admits the weaker value by design.
+
 ## Placement policy
 
 {{placement_guide}}
@@ -109,8 +119,10 @@ signature edit and is not permitted even if the checker qual jar contains it.
 - Run `./run-checker.sh` before finishing. It invokes the selected checker with
   the project build and is budget-limited to {{max_checker_invocations}}
   invocations.
-- Fix every diagnostic on a declaration you annotated. Do not add code, casts,
-  suppressions, or helpers to silence it.
+- Fix every diagnostic the annotation itself causes (a malformed declaration or
+  a contract the method does not establish). Do not add code, casts,
+  suppressions, or helpers to silence them. Do not weaken a field's semantic
+  type to clear a flow diagnostic: such a diagnostic is expected and useful.
 - `@RequiresQualifier`, `@EnsuresQualifier`, and `@EnsuresQualifierIf` refer to
   parameters as `#1`, `#2`, ... and to fields as `this.field`. `result` is valid
   only in a non-void method's postcondition.

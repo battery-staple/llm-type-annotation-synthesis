@@ -59,6 +59,34 @@ class ApplicationPromptTest {
     }
 
     @Test
+    fun `field qualifiers are semantic rather than merely provable`() {
+        val prompt = render(false)
+        val normalized = prompt.replace(Regex("\\s+"), " ")
+        assertTrue(
+            normalized.contains("Field types describe intent, not just what the code proves"),
+            prompt,
+        )
+        assertTrue(
+            normalized.contains("not from the weakest qualifier the current code happens to satisfy"),
+            prompt,
+        )
+        assertTrue(
+            normalized.contains("rather than weakening it to a \"provable\" type"),
+            prompt,
+        )
+        assertTrue(
+            normalized.contains("Do not weaken a field's semantic type to clear a flow diagnostic"),
+            prompt,
+        )
+        // The self-check must not push the agent to silence a flow diagnostic
+        // by weakening the field's correct semantic type.
+        assertFalse(
+            normalized.contains("Fix every diagnostic on a declaration you annotated"),
+            prompt,
+        )
+    }
+
+    @Test
     fun `non-triviality requirement is stated only when the ablation flag is set`() {
         val stated = nonTrivialityRequirement(true)
         assertTrue(stated.contains("must still reject at least one"))

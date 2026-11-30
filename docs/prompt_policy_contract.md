@@ -80,6 +80,11 @@ pre-extension form.
   `this.field` is a field, `result` is a non-void return value;
   `@EnsuresQualifier` is a proof obligation, not a cast; `@EnsuresQualifierIf`
   must hold on every path returning the stated result.
+- Field qualifiers are semantic: the agent must annotate a field with the type
+  it is meant to hold, not the weakest qualifier the current (possibly buggy)
+  code proves. The self-check therefore scopes "fix every diagnostic" to
+  annotation-caused failures; the agent must not weaken a field's semantic type
+  to clear a flow diagnostic.
 - A small AST contract lint rejects only contradictions Checker Framework does
   not report directly: a contract naming the lattice bottom qualifier, or two
   contracts for the same target expression/result with different qualifiers.
@@ -151,7 +156,7 @@ thresholds, or a bounded ablation; it must never become an off-switch for them.
 | `src/test/kotlin/pipeline/stages/PromptTemplatesTest.kt` | Strict substitution, unknown/value-introduced placeholder errors, lenient `render()`. |
 | `src/test/kotlin/pipeline/config/FreedomPolicyTest.kt` | Ceiling/feature enablement, byte-identical L0–L2 lists and enabled-only late suffix, declarative contract/dependent rules, `requiredProcessor` hints, strict source-shape rule without guards, config-only overrides. |
 | `src/test/kotlin/pipeline/stages/SynthesisPromptTest.kt` | Level-specific rule rendering, feature promotion without template edits, strict source shape unless guards enabled, empty guard section below L4 and ids/signatures only at L4 (`guard-decision.json` reference). |
-| `src/test/kotlin/pipeline/stages/ApplicationPromptTest.kt` | Legacy mutation strings at L0–L2, policy-driven poly/guard rules, no unresolved placeholders, exactly-one literal-only call wording and helper ban, no `CertifiedGuards` reference when disabled, budgeted checker self-check and contract-expression rules. |
+| `src/test/kotlin/pipeline/stages/ApplicationPromptTest.kt` | Legacy mutation strings at L0–L2, policy-driven poly/guard rules, no unresolved placeholders, exactly-one literal-only call wording and helper ban, no `CertifiedGuards` reference when disabled, budgeted checker self-check and contract-expression rules, semantic (not merely provable) field qualifiers and the narrowed self-check. |
 | `src/test/kotlin/pipeline/stages/BoundaryRulesSectionTest.kt` | Boundary section empty below L3 or when explicitly disabled; pre-supplied stub rules in both prompts; no new rule text. |
 | `src/test/kotlin/pipeline/stages/GuardTemplatesTest.kt` | Deterministic emission, id/signature catalog, literal-only arguments, source/catalog digests, harness-emitted source round-trip, feature-gated helper validation. |
 | `src/test/kotlin/pipeline/stages/ValidateCertifiedHelpersTest.kt` | Decision validation (unknown id, non-literals, empty args, >1 guard), byte-exact emission, one-byte mutation rejection, agent-authored helper rejection, disabled-feature no-op. |
