@@ -84,8 +84,10 @@ Any contributor or autonomous agent working in this repository should adhere to 
     `cms.controller.persistence.AssignmentControllerImplTest#getSubmissionStatus_assignmentGraded_pastDue_hasExtension_accept`,
     `cmsx-authorized-user-admin-check`, which pins `41c074e6` (parent
     `3ac20f9c`) and supplies its missing regression test through `test_patch`,
-    and `cmsx-cli-token-authenticated-user`, which pins `3098c5d3` (parent
-    `909f9dc3`) and keeps the commit's own `GenerateTokenForCLITest` update.
+    `cmsx-cli-token-authenticated-user`, which pins `3098c5d3` (parent
+    `909f9dc3`) and keeps the commit's own `GenerateTokenForCLITest` update,
+    and `cmsx-3e06102a`, which pins the iCal date/description fix `3e06102a`
+    (parent `5420ef09`) and keeps the commit's own `ICSFactoryTest` update.
     CMSX uses a flat layout, so all CMSX entries declare
     `production_roots: ["src"]` and `test_roots: ["test", "regression/src"]`
     (see "CMSX benchmark" below).
@@ -427,6 +429,15 @@ Run it (from the repository root, after `./gradlew installDist`):
   the authorized (View As) user to the authenticated account. The commit
   already updates `GenerateTokenForCLITest`, so triage derives the test patch
   from the commit.
+- `cmsx-3e06102a` turns `3e06102a` ("Fix iCal download date and description
+  bugs, take 2 (#2972)") into a curated benchmark. `ICSFactoryImpl` generated
+  all-day assignment events one day early and formatted descriptions with a
+  week-based year (`YYYY`) and an unnormalised `EST` suffix. The commit already
+  adds `test/cms/controller/ics/ICSFactoryTest.java`, so triage derives the
+  test patch from the commit; the parameterized
+  `ICSFactoryTest#buildAssignmentsICS_createsCorrectAllDayEvent` fails on
+  parent `5420ef09` (expected `20230715` but was `20230714`) and passes on
+  `3e06102a`.
 - Crawler mode has a parallel per-commit scheduler, a hard downstream gate,
   finite child-process timeouts, and lifecycle-aware cleanup. `--depth` must
   be raised explicitly for large crawls; `--limit` gates downstream work, not

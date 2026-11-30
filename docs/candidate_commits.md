@@ -126,6 +126,8 @@ Added by hand after the review: `cmsx-authorized-user-admin-check` (`41c074e6`, 
 
 Also added by hand: `cmsx-cli-token-authenticated-user` (`3098c5d3`, parent `909f9dc3`, 2026-05-11, "Address privilege escalation issue."). This is the same authenticated-vs-authorized confusion in the CLI bootstrap path: `GenerateTokenForCLI` minted a Bearer token for `authorizedUser(em)` instead of `authenticatedUser(em)`, letting an administrator who was viewing as a student obtain a CLI token for that student. The commit updates `GenerateTokenForCLITest` itself, so the manifest derives the test patch from the commit and needs no hand-written `test_patch`.
 
+Also added by hand: `cmsx-3e06102a` (`3e06102a`, parent `5420ef09`, 2025-10-15, "Fix iCal download date and description bugs, take 2 (#2972)"). `ICSFactoryImpl` created each all-day event from `dueDate - MILLIS_PER_DAY` instead of the assignment's local due date in a canonical ET zone, and formatted descriptions with week-based `YYYY` plus only an `EDT` → `ET` replacement. The commit adds `test/cms/controller/ics/ICSFactoryTest.java` itself, so the manifest derives the test patch from the commit and needs no hand-written `test_patch`. `ICSFactoryTest#buildAssignmentsICS_createsCorrectAllDayEvent` was checked manually: it fails on parent `5420ef09` (expected `20230715` but was `20230714`) and passes on `3e06102a`. No `expected_fit` label is recorded: this is a date/time and formatting regression, not checker-driven.
+
 Rejected promotion: caffeine `5993fc2e` (equals-receiver reversal). Flagging `cachedValue.equals(value)` needs a receiver qualifier on the JDK's `Object.equals`, which requires `.astub` overlays (not in MVP).
 
 ## Disabled for now: caffeine (2026-11-23)
