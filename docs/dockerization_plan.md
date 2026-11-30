@@ -971,7 +971,8 @@ In scope:
 
 - Gradle 7.0 or later, with a wrapper and the `java` or `java-library` plugin.
   The 7.0 floor is a conservative choice; the corpus measurement (§7.4) can
-  lower it.
+  lower it. The implementation experimentally accepts Gradle 4.2 and later
+  (`deviations.md` items 109-116); open decision 4 still decides the envelope.
 - Java source level 8 through 21.
 - Annotation processors other than Lombok and MapStruct.
 - Projects that also contain Kotlin, as long as the Java sources compile on

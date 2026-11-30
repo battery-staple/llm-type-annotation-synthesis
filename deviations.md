@@ -857,3 +857,84 @@ features; they describe an earlier draft and remain historical context.
     the violation's real category and file path instead of a hardcoded
     `EXECUTABLE_EDIT`/null, and repair checker rows carry the invocation time
     instead of the stage's final telemetry-flush timestamp.
+
+## Gradle before 7.0
+
+109. **The preflight floor is Gradle 4.2, not 7.0.** The plan (§7.2, open
+    decision 4) proposes 7.0. 4.2 is the oldest API `checker.init.gradle`
+    compiles against (checked against the 4.2.1, 4.6, 8.10.2, and 9.9.1 API
+    jars, each with its own Groovy). It is experimental: preflight checks P2-P7
+    decide whether a particular old build integrates, and open decision 4 still
+    decides the supported envelope. On the host, a Gradle 4.6 build and a
+    Gradle 4.2.1 build (both Java 8, Gradle on JDK 8) pass every preflight
+    check, including the planted checker error and the full test suite. No
+    old-Gradle benchmark has run past triage.
+110. **The init script is two files.** Groovy resolves the types an init script
+    names when it compiles it, even in branches that never run, so the
+    `CommandLineArgumentProvider` classes (Gradle 4.6) made the whole script
+    fail to compile on older Gradle. They move unchanged into
+    `checker-providers.gradle`, `CheckerStubsArgumentProvider` (`CF_ASTUBS`)
+    included, and that file registers a factory for each. `checker.init.gradle`
+    applies it from its own directory on Gradle 4.6 and later. The harness
+    writes both files, the init-script cache-key hash covers both, build
+    containers mount the providers file beside `--init-script`, and agents see
+    both through the `.pipeline-init/` mount (item 102). Newer Gradle APIs are
+    used only behind version flags: `register`/`named`/`configureEach` (4.9),
+    `JavaPluginExtension` (4.10, before it the java plugin convention),
+    `destinationDirectory` (6.1), modularity (6.4). On 4.6 and later the checker
+    configuration is unchanged.
+111. **Before Gradle 4.6 the flag sanitizer adds the checker's arguments
+    itself.** There are no argument providers, so it appends `-Aquals`, the
+    checker flags, and `-Astubs` (when `CF_ASTUBS` names any stub files) to the
+    compiler arguments, and declares them, and the stub files, as task inputs.
+    Module projects are not supported on that path.
+112. **Harness options are fitted to the wrapper's Gradle version**
+    (`GradleCliCompat`). Gradle stops on an unknown option, so `--no-watch-fs`
+    (6.5) and `--no-configuration-cache` (6.6) are dropped for older wrappers,
+    at `runGradle`, the one point every harness Gradle call goes through. The
+    P1 probe reports no toolchain before 6.7 (not `jdk_unavailable`), reads
+    the source level from the java plugin convention before 4.10, and the
+    classes directory from `destinationDir` before 6.1.
+113. **Before Gradle 7.0 every build runs without a daemon.** Older Gradle
+    cannot give a reused daemon the client's environment on arm64 ("Unable
+    able to set daemon's environment variables to match the client"), so the
+    harness's `CHECKERFRAMEWORK_HOME` and `CF_*` variables would come from the
+    build that started the daemon. Without a daemon the build runs in the
+    wrapper JVM, which old `gradlew` scripts cap at `-Xmx64m`, so `GRADLE_OPTS`
+    starts with the heap the version's daemon would have had (1 GiB before 5.0,
+    512 MiB and a 256 MiB metaspace from 5.0), ahead of any inherited value.
+    The agent helpers (`run-compile.sh`, `run-checker.sh`) call Gradle
+    themselves, so they get the same `--no-daemon` and `GRADLE_OPTS`, computed
+    from the workspace's wrapper when they are written. On the host a daemon
+    is shared across sessions and stages, so without this an agent's checker
+    could run with another stage's `CF_AQUALS`. Builds on 7.0 and later are
+    unchanged.
+114. **On a JDK 8 Gradle without toolchains, the checker runs in an external
+    javac** from `CF_FORK_JAVA_HOME` (Gradle before 6.7 running on JDK 8: the
+    JDK 8 launcher rejects the `--add-exports` flags the checker needs). The
+    JDK is 21, as the plan pins the checker (§7.5). Gradle passes
+    `forkOptions.jvmArgs` to an external javac unchanged, so the checker's JVM
+    flags get a `-J` prefix on that path. In Docker mode the variable is the
+    image's JDK 21, for harness builds and agent helpers alike; on the host it
+    is inherited from the pipeline's environment.
+115. **Host agent helpers export the configured `environment.java_home`.** The
+    harness runs Gradle on it; the helpers inherited the pipeline's own
+    `JAVA_HOME` (JDK 21), which Gradle 4 cannot start on. When `java_home` is
+    blank nothing changes, so item 101's "byte-for-byte unchanged on the host"
+    still holds for such configurations. The helpers still inherit
+    `GRADLE_USER_HOME` rather than the configured one; that only costs
+    downloads.
+116. **Known gap: the checker sees JDK 21's class library.** `checkerPass`
+    sets only `sourceCompatibility` and `targetCompatibility`, so the external
+    javac gets `-source 8 -target 8` and compiles against JDK 21's library, not
+    the Java 8 API (a project's own `--release` or `-bootclasspath` is kept,
+    but old builds rarely pass one). A project that compiles on JDK 8 can
+    still behave differently under the checker if it relies on APIs removed or
+    changed after 8. Open, with two candidate fixes on that path:
+    `-bootclasspath` set to the class library (`jre/lib/rt.jar`) of the JDK 8
+    that runs Gradle, via `options.bootstrapClasspath` (`options.bootClasspath`
+    on older Gradle), which is closest to the original build and keeps JDK 8's
+    internal classes; or `--release 8`, which needs no JDK 8 but exposes only
+    the public Java 8 API and cannot be combined with `-source`/`-target`.
+    Gradle before 6.6 has no `options.release` and passes `-source`/`-target`
+    itself, so whether `--release` in `compilerArgs` works there is unverified.
