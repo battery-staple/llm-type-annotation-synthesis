@@ -1,9 +1,13 @@
 package pipeline.util
 
 import java.io.File
+import java.nio.file.FileVisitResult
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
+import java.nio.file.SimpleFileVisitor
 import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 import kotlin.io.path.isDirectory
@@ -197,16 +201,75 @@ object FileOps {
         ASTUB_SUFFIX
     )
 
-    fun deleteRecursively(file: File) {
-        if (!file.exists()) return
-        file.walkBottomUp().forEach { f ->
-            runCatching { f.setWritable(true, false) }
-            runCatching { f.delete() }
+    /**
+     * Deletes [file] and everything below it, and returns the paths that could
+     * not be deleted.
+     *
+     * Symbolic links are removed, never followed. Agents and the code they write
+     * own the trees this deletes, and a link they leave behind resolves on the
+     * host: following it would delete whatever it names (`File.walk` and
+     * `File.deleteRecursively` both do). Read-only directories, such as the
+     * repair workspace's test tree, are made writable before their children are
+     * deleted.
+     */
+    fun deleteRecursively(file: File): List<Path> {
+        val root = file.toPath()
+        if (!Files.exists(root, LinkOption.NOFOLLOW_LINKS)) return emptyList()
+        val failed = mutableListOf<Path>()
+        fun delete(path: Path) {
+            // add(), not +=: a Path is also an Iterable of its name elements.
+            runCatching { Files.deleteIfExists(path) }.onFailure { failed.add(path) }
         }
-        if (file.exists()) {
-            runCatching { file.setWritable(true, false) }
-            runCatching { file.deleteRecursively() }
-        }
+        Files.walkFileTree(root, object : SimpleFileVisitor<Path>() {
+            override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
+                val f = dir.toFile()
+                if (!f.canWrite() || !f.canExecute() || !f.canRead()) {
+                    f.setReadable(true, true); f.setWritable(true, true); f.setExecutable(true, true)
+                }
+                return FileVisitResult.CONTINUE
+            }
+
+            override fun visitFile(path: Path, attrs: BasicFileAttributes): FileVisitResult {
+                delete(path)
+                return FileVisitResult.CONTINUE
+            }
+
+            override fun visitFileFailed(path: Path, exc: java.io.IOException): FileVisitResult {
+                // A directory without read permission fails before preVisitDirectory.
+                val f = path.toFile()
+                if (Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS) && !(f.canRead() && f.canExecute()) &&
+                    f.setReadable(true, true) && f.setExecutable(true, true)
+                ) failed.addAll(deleteRecursively(f)) else delete(path)
+                return FileVisitResult.CONTINUE
+            }
+
+            override fun postVisitDirectory(dir: Path, exc: java.io.IOException?): FileVisitResult {
+                delete(dir)
+                return FileVisitResult.CONTINUE
+            }
+        })
+        return failed
+    }
+
+    /**
+     * Removes every symbolic link below [root] and returns their paths. The host
+     * reads and writes agent workspaces after a session; in a container a link
+     * can only name container paths, but on the host the same link resolves
+     * against the host's files. Exported workspaces contain no links, so any
+     * link found here was created by the agent.
+     */
+    fun removeSymlinks(root: File): List<Path> {
+        if (!Files.isDirectory(root.toPath(), LinkOption.NOFOLLOW_LINKS)) return emptyList()
+        val links = mutableListOf<Path>()
+        Files.walkFileTree(root.toPath(), object : SimpleFileVisitor<Path>() {
+            override fun visitFile(path: Path, attrs: BasicFileAttributes): FileVisitResult {
+                if (attrs.isSymbolicLink) links.add(path)
+                return FileVisitResult.CONTINUE
+            }
+
+            override fun visitFileFailed(path: Path, exc: java.io.IOException): FileVisitResult = FileVisitResult.CONTINUE
+        })
+        return links.filter { link -> runCatching { Files.deleteIfExists(link) }.isSuccess }
     }
 
     fun isWithin(child: File, parent: File): Boolean {

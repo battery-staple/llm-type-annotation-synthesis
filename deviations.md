@@ -857,3 +857,104 @@ features; they describe an earlier draft and remain historical context.
     the violation's real category and file path instead of a hardcoded
     `EXECUTABLE_EDIT`/null, and repair checker rows carry the invocation time
     instead of the stage's final telemetry-flush timestamp.
+
+## Hardening (Dockerization plan, Phase 3)
+
+109. **Host cleanup never follows symbolic links.** `FileOps.deleteRecursively`,
+    `RuntimeCleanup.deleteTree`, the CAS staging cleanup, and Kotlin's own
+    `File.deleteRecursively` all descended into links to directories. An agent
+    can create a link to any path; inside its container it names container
+    paths, but the host deletes the workspace afterwards, and there the same
+    link names the host's files, so cleanup would have deleted, for example, the
+    user's home directory contents. The plan's containment design (mounts and
+    network) did not cover this. All of them now use one implementation that
+    removes links without following them. The host also removes every link from
+    an agent's workspace and session directory when its container exits, before
+    it reads the session database or stages files there; workspace exports
+    contain no links, so any link is the agent's.
+110. **The same function deletes read-only trees.** The repair export makes the
+    test tree read-only, directories included, and cleanup tried to delete the
+    children before the directory was writable. Directories are now opened up on
+    the way down. This was a Phase 2 known gap, on both backends.
+111. **`run-checker.sh` works in agent containers again.** Since d6016ec the
+    helper filters its output through `python3
+    ../.pipeline-init/redact-checker-output.py`. The image had no `python3`, and
+    a container has nothing beside its workspace, so the agent saw only
+    `python3: command not found`. Most agents then put a `python3` of their own
+    on `PATH`, usually one that passes everything through, and so saw
+    unredacted contract and bound literals. Docker runs between d6016ec
+    (2026-11-29) and this change are affected. The image now has `python3`; the
+    container helper calls `/usr/bin/python3 -I /harness/...`, which `PATH` and
+    `PYTHONPATH` do not reach; and the command is a required field of
+    `AgentLayout`, so a new layout cannot inherit the host's. An integration test
+    runs the real helper in a real agent container with such a stand-in on
+    `PATH`. The host helper is unchanged.
+112. **Agents may run the checker by hand, and it is recorded.** The plan's
+    Phase 2 known gap asked whether the application agent may run `checkerPass`
+    itself. Since item 105 it has `run-checker.sh`, with a budget and redacted
+    output; running Gradle directly has neither. Decided 2026-12-03: allow it,
+    because any block inside the container can be copied around, and record it.
+    The new table `agent_checker_use` has one row per application and repair
+    session with the number of helper runs and by-hand runs, counted from the
+    session's shell commands (a lower bound: a command run from a script or in a
+    loop is undercounted). It covers both backends and failed attempts, and
+    `analysis/evaluate_metrics.py` summarizes it. A stage restored from the cache
+    adds no rows; the run that produced the bundle has them.
+113. **Agent memory: a warning and shared checker slots, not fewer agents.**
+    Startup warns when `concurrency.agents` x `execution.agent_memory` exceeds
+    the Docker host's memory, and does not lower the number of agents or refuse
+    to start, because the limits are caps and the one large consumer is the
+    checker. `run-checker.sh` takes one of N slots before a run, N being how many
+    `agent_memory` limits fit the host (at least one). A slot is a `flock` on a
+    file in the volume `lltas-agent-locks`, which agent containers mount
+    read-only, so the limit holds across pipeline processes, an agent cannot
+    delete a lock file, and a lock ends with its container. The run is counted
+    against the budget after the slot is taken. Waiting counts against the
+    session timeout. By-hand checker runs (item 112) take no slot; their
+    container's `--memory` still bounds them. `run-compile.sh` needs none.
+114. **Containers name their owner by PID, start time, and scope.** The plan's
+    label was the PID alone. A reused PID would keep an orphan alive, and on a
+    Docker daemon shared with another machine or PID namespace, a live run's PID
+    looks dead, so cleanup would remove its containers. `lltas.owner_start` and
+    `lltas.owner_scope` (a hash of the machine's identity and PID namespace)
+    settle both; containers of another scope are never touched, including those
+    from versions without the label. `lltas.run_id` is taken from the logging
+    context that every stage runs in; the egress proxy and standalone preflight
+    have none.
+115. **Ctrl+C stops the threads that wait for containers.** The shutdown hook
+    already removed the process's containers, but other threads keep running
+    while hooks do: a killed build returned exit code 137 or 130, which a stage
+    could record and cache as a failed build, and a retry could start a new
+    container after the cleanup. Now the hook first marks the backend as
+    closing. From then on no container starts, and a thread that waits for one
+    stops instead of getting its exit code. The cleanup repeats until two
+    listings in a row are empty, because a `docker run` that was cut off can
+    leave a container that appears late.
+116. **Linux: the host user, a generated passwd entry, and a Gradle volume per
+    user.** With `--user uid:gid`, a uid without a passwd entry makes older JDKs
+    set `user.home` to `?`, and builds write into a directory of that name, so a
+    generated `/etc/passwd` and `/etc/group` are mounted read-only. The plan had
+    startup change the ownership of the one `lltas-gradle-home` volume; two
+    users of one machine would take it from each other, so on Linux the volume is
+    `lltas-gradle-home-<uid>`. The image's Gradle home and home directory are
+    world-writable with the sticky bit, which a new volume inherits; a volume
+    the container user cannot write to is handed over once with `chown`. Rootless
+    Docker, `userns-remap`, Docker Desktop for Linux, and a pipeline running as
+    root are refused, because agents would run as root in their containers.
+117. **Host agents no longer read `~/.claude`.** They get
+    `OPENCODE_DISABLE_CLAUDE_CODE=true`, as agents in containers do, so the
+    user's own Claude Code skills and `CLAUDE.md` are not part of an experiment.
+    Checked by capturing OpenCode's request to a local stand-in model: both
+    appear in it without the variable and neither with it. Local runs from
+    before this change could contain them.
+118. **The step cap is reported, not inferred.** `AgentRunResult.stepCapped` is
+    set when the runner kills a session at its cap. Triage inferred it from exit
+    code 130, which a container removed by `docker rm -f` does not return (137).
+119. **The runtime image tag is now `lltas-runtime:0.3`.** It adds `python3` and
+    the directory modes of item 116. On the machine that built 0.2 the model
+    catalog layer came from the build cache, so both images have the same
+    catalog. The new image ID changes every Docker-mode cache key.
+120. **Three tests that failed on some machines pass.** Two
+    `GitWorktreeLifecycleTest` cases compared paths through macOS's `/var` link,
+    and `OpenCodeDbTest` expected an `account_state` row that not every OpenCode
+    login creates. They now compare real paths and the host's own database.

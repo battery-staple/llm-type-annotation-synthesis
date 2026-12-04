@@ -28,6 +28,8 @@ import pipeline.stages.AgentTranscriptEvent
 import pipeline.util.TranscriptStream
 import pipeline.stages.TokenUsage
 import pipeline.util.Env
+import pipeline.util.FileOps
+import pipeline.util.RuntimeCleanup
 
 private data class StreamReasoning(
     val sessionId: String?,
@@ -68,8 +70,29 @@ class CoroutineOpenCodeRunner(
 
     override val layout: AgentLayout get() = sandbox?.layout ?: AgentLayout.HOST
 
-    /** A started session: its process or container, its private DB, and how to clean up after it. */
-    private class Session(val handle: ExecutionHandle, val databaseFile: File, val cleanup: () -> Unit)
+    /**
+     * A started session: its process or container, its private DB, what to do
+     * once it has exited and before the host reads its files, and how to clean
+     * up after it.
+     */
+    private class Session(
+        val handle: ExecutionHandle,
+        val databaseFile: File,
+        val afterExit: () -> Unit = {},
+        val cleanup: () -> Unit,
+    )
+
+    /**
+     * Links an agent made in its container name container paths, but the host
+     * would resolve them against its own files when it opens the session
+     * database, stages synthesis sources, or exports the next workspace.
+     */
+    private fun scrubLinks(workspace: File, sessionDir: File) {
+        val removed = FileOps.removeSymlinks(workspace) + FileOps.removeSymlinks(sessionDir)
+        if (removed.isNotEmpty()) {
+            log.warn { "Removed ${removed.size} symbolic link(s) the agent left in its workspace, e.g. ${removed.first()}" }
+        }
+    }
 
     /** A host OpenCode process; [kill] is the graceful-then-forcible tree kill used before containers. */
     private inner class HostAgentHandle(private val process: Process) : ExecutionHandle {
@@ -109,6 +132,9 @@ class CoroutineOpenCodeRunner(
         env["PWD"] = cwd.absolutePath
         env["PIPELINE_AGENT_SEED"] = seed.toString()
         env["PIPELINE_AGENT_TEMPERATURE"] = temperature.toString()
+        // The user's own Claude Code skills and ~/.claude/CLAUDE.md are not part
+        // of the experiment; agent containers never see them either.
+        env["OPENCODE_DISABLE_CLAUDE_CODE"] = "true"
         // Isolate session storage: `run --standalone` still defaults to
         // ~/.local/share/opencode/opencode.db, so concurrent pipeline agents
         // plus SIGKILL in terminateTree() corrupts the user's chats
@@ -158,12 +184,12 @@ class CoroutineOpenCodeRunner(
         temperature: Double,
         environment: Map<String, String>,
     ): Session {
-        val sessionDir = Files.createTempDirectory("opencode-session-").toFile()
+        val sessionDir = Files.createTempDirectory("${RuntimeCleanup.SESSION_DIR_PREFIX}${ProcessHandle.current().pid()}-").toFile()
         val dbFile = sessionDir.resolve(DockerAgentSandbox.SESSION_DB)
         try {
             OpenCodeDb.cloneForInvocation(databasePath?.let(::File), dbFile)
         } catch (t: Throwable) {
-            sessionDir.deleteRecursively()
+            FileOps.deleteRecursively(sessionDir)
             throw IllegalStateException("Could not seed private OpenCode database", t)
         }
         val command = listOf(DockerAgentSandbox.OPENCODE, "run", "--standalone", "--auto", "--format", "json", "--thinking", "-m", model)
@@ -174,7 +200,7 @@ class CoroutineOpenCodeRunner(
         val handle = try {
             sandbox.backend.start(sandbox.spec(command, cwd, sessionDir, env - "OPENCODE_DB"))
         } catch (t: Throwable) {
-            sessionDir.deleteRecursively()
+            FileOps.deleteRecursively(sessionDir)
             throw t
         }
         // Written from a thread: a prompt larger than the pipe buffer would
@@ -182,7 +208,7 @@ class CoroutineOpenCodeRunner(
         Thread({
             runCatching { handle.stdin.bufferedWriter(Charsets.UTF_8).use { it.write(prompt) } }
         }, "opencode-stdin").apply { isDaemon = true; start() }
-        return Session(handle, dbFile) { sessionDir.deleteRecursively() }
+        return Session(handle, dbFile, { scrubLinks(cwd, sessionDir) }) { FileOps.deleteRecursively(sessionDir) }
     }
 
     override suspend fun runAgent(
@@ -231,6 +257,7 @@ class CoroutineOpenCodeRunner(
         var stepsCounted = 0
         var parsed = 0
         var timedOut = false
+        var stepCapped = false
         val startedNanos = System.nanoTime()
         var cumPrompt = 0L
         var cumCompletion = 0L
@@ -337,6 +364,7 @@ class CoroutineOpenCodeRunner(
             while (true) {
                 drainAvailable()
                 if (stepsCounted >= maxSteps && process.isAlive()) {
+                    stepCapped = true
                     process.kill()
                     break
                 }
@@ -372,6 +400,7 @@ class CoroutineOpenCodeRunner(
                     if (process.waitFor(5, TimeUnit.SECONDS)) process.exitValue() else -1
                 }.getOrDefault(-1)
             }
+            runCatching { session.afterExit() }.onFailure { log.warn(it) { "Could not check the agent workspace for links" } }
             try {
                 val databaseFile: File? = session.databaseFile
                 if (databaseFile != null && sessionIds.isNotEmpty()) {
@@ -456,7 +485,8 @@ class CoroutineOpenCodeRunner(
             stepsCounted = stepsCounted,
             transcript = transcript,
             timedOut = timedOut,
-            unmeteredSteps = unmeteredSteps
+            unmeteredSteps = unmeteredSteps,
+            stepCapped = stepCapped
         )
     } }
 

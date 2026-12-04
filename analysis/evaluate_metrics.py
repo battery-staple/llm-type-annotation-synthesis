@@ -229,6 +229,20 @@ def main() -> int:
         ORDER BY run_id, events DESC
     """))
 
+    section("Agent checker runs")
+    if columns(connection, "agent_checker_use"):
+        print("  Per run and stage, counted from the agents' shell commands (a lower bound).")
+        print("  helper_runs: run-checker.sh, budgeted and redacted. by_hand_runs: Gradle directly, neither.")
+        print_table(query(connection, """
+            SELECT run_id, stage, COUNT(*) AS sessions,
+                   SUM(helper_runs) AS helper_runs, SUM(by_hand_runs) AS by_hand_runs
+            FROM agent_checker_use
+            GROUP BY run_id, stage
+            ORDER BY run_id, stage
+        """))
+    else:
+        print("  Unavailable: this database predates agent_checker_use.")
+
     section("Final checker errors")
     print_table(query(connection, """
         WITH latest AS (

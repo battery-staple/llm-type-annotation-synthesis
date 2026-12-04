@@ -1,7 +1,7 @@
 # Runtime image for harness builds and agent sessions (Dockerization plan,
 # sections 3.2-3.7).
 #
-#   docker build -f docker/runtime.Dockerfile -t lltas-runtime:0.2 docker
+#   docker build -f docker/runtime.Dockerfile -t lltas-runtime:0.3 docker
 #
 # Every JDK a build may need, at fixed paths, so toolchains never come from
 # the host or from a download. The base images are pinned by multi-arch
@@ -95,6 +95,20 @@ RUN userdel --remove ubuntu 2>/dev/null || true \
  && useradd --create-home --uid 1000 --home-dir /home/lltas --shell /bin/bash lltas \
  && mkdir -p /gradle-home \
  && chown lltas:lltas /gradle-home
+
+# On a native Linux engine, containers run as the host user, whose uid is not
+# the one above. Both directories must be writable for any uid; the sticky bit
+# keeps users from removing each other's files. A new Gradle home volume starts
+# with this directory's mode.
+RUN chmod 1777 /home/lltas /gradle-home
+
+# Python runs the checker output filter in agent containers
+# (redact-checker-output.py). A layer of its own, after the model catalog, so
+# adding it did not fetch a newer catalog.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends python3-minimal \
+ && rm -rf /var/lib/apt/lists/* \
+ && python3 -I -c 'import argparse, re, sys'
 
 ENV JAVA_HOME=/opt/java/21 \
     PATH=/opt/java/21/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \

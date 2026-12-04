@@ -667,7 +667,7 @@ internal fun refreshWorkspace(
 internal fun writeCheckerInitScript(workspace: File) {
     val initDir = AgentLayout.initDir(workspace)
     CheckerInitScript.writeTo(initDir)
-    initDir.resolve("redact-checker-output.py").writeText(checkerOutputRedactorScript())
+    initDir.resolve(AgentLayout.REDACTOR_FILE).writeText(checkerOutputRedactorScript())
 }
 
 /**
@@ -811,17 +811,21 @@ internal fun writeRunCheckerScript(
           echo "checker invocation budget exhausted (${'$'}COUNT/${'$'}MAX)" >&2
           exit 2
         fi
+        $CHECKER_SLOT_PLACEHOLDER
         echo $((${'$'}COUNT + 1)) > "${'$'}COUNT_FILE"
         $HARNESS_ENV_PLACEHOLDER
-        exec > >(python3 "${'$'}SCRIPT_DIR/../.pipeline-init/redact-checker-output.py" --token '[REDACTED]') 2>&1
+        exec > >(${layout.redactCommand} --token '[REDACTED]') 2>&1
         exec ${ctx.build.wrapperExecutable} ${qualifiedTask(ctx.build, ctx.build.checkerTask)} --init-script "${layout.initScript}"${agentGradleArgs(layout)}
-        """.trimIndent().replace(HARNESS_ENV_PLACEHOLDER, harnessEnvExports(checker, ctx, layout)),
+        """.trimIndent()
+            .replace("$CHECKER_SLOT_PLACEHOLDER\n", layout.checkerSlotPrelude.ifBlank { null }?.plus("\n").orEmpty())
+            .replace(HARNESS_ENV_PLACEHOLDER, harnessEnvExports(checker, ctx, layout)),
     )
     script.setExecutable(true)
 }
 
 /** Substituted after `trimIndent`, so the multi-line exports do not change the indent it strips. */
 internal const val HARNESS_ENV_PLACEHOLDER = "@@HARNESS_ENV@@"
+private const val CHECKER_SLOT_PLACEHOLDER = "@@CHECKER_SLOT@@"
 
 /**
  * Shell `export` lines giving an agent-side Gradle invocation the environment

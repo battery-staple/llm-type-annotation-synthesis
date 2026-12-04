@@ -15,12 +15,16 @@ object RuntimeCleanup {
     private const val DB_AGE_HOURS = 24L
     private const val LEGACY_STAGING_HOURS = 6L
 
+    /** Agent-container session directories in the temp directory: `lltas-session-<pid>-...`. */
+    const val SESSION_DIR_PREFIX = "lltas-session-"
+
     fun startup(logDir: File = logDirectory(), projectDir: File = File("."), now: Instant = Instant.now()) {
         bestEffort("run log retention") { pruneRunLogs(File(logDir, "runs"), RUN_LOG_LIMIT, RUN_LOG_DAYS, now) }
         bestEffort("CAS staging cleanup") { pruneCasStaging(projectDir.resolve(".cache/stages")) }
         bestEffort("stale OpenCode database cleanup") {
             pruneOpenCodeDatabases(projectDir.resolve("data"), File(System.getProperty("java.io.tmpdir")), now)
         }
+        bestEffort("stale agent session cleanup") { pruneAgentSessions(File(System.getProperty("java.io.tmpdir"))) }
     }
 
     fun logDirectory(): File = File(
@@ -65,6 +69,19 @@ object RuntimeCleanup {
         }
     }
 
+    /**
+     * Removes session directories of agent containers whose pipeline process is
+     * dead. Each holds a private OpenCode database with provider credentials; a
+     * process that ends normally deletes its own.
+     */
+    fun pruneAgentSessions(tempDirectory: File) {
+        tempDirectory.listFiles { file -> file.isDirectory && file.name.startsWith(SESSION_DIR_PREFIX) }
+            .orEmpty().forEach { dir ->
+                val pid = dir.name.removePrefix(SESSION_DIR_PREFIX).substringBefore('-').toLongOrNull() ?: return@forEach
+                if (ProcessHandle.of(pid).map { !it.isAlive }.orElse(true)) deleteTree(dir)
+            }
+    }
+
     fun pruneOpenCodeDatabases(dataDirectory: File, tempDirectory: File, now: Instant = Instant.now()) {
         val cutoff = now.minus(Duration.ofHours(DB_AGE_HOURS)).toEpochMilli()
         val currentPid = ProcessHandle.current().pid()
@@ -84,11 +101,11 @@ object RuntimeCleanup {
             }
     }
 
+    /** [FileOps.deleteRecursively], which never follows symbolic links, with a warning per leftover. */
     fun deleteTree(directory: File) {
-        if (!directory.exists()) return
-        directory.walkBottomUp().forEach { file ->
-            if (!file.delete() && file.exists()) cleanupLog.warn { "Could not delete ${file.path}" }
-        }
+        val failed = FileOps.deleteRecursively(directory)
+        failed.take(5).forEach { cleanupLog.warn { "Could not delete $it" } }
+        if (failed.size > 5) cleanupLog.warn { "Could not delete ${failed.size - 5} more paths under ${directory.path}" }
     }
 
     private inline fun bestEffort(label: String, action: () -> Unit) {

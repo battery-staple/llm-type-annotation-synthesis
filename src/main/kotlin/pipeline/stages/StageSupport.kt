@@ -958,6 +958,24 @@ object AgentTelemetry {
             }
     }
 
+    /** One record per application or repair session, with zero counts included, so "never by hand" is recorded too. */
+    fun checkerUse(ctx: RunContext, stage: StageName, transcript: List<AgentTranscriptEvent>): List<pipeline.db.AgentCheckerUseRecord> {
+        if (stage != StageName.APPLICATION && stage != StageName.REPAIR) return emptyList()
+        val indexes = sessionIndexes(transcript)
+        return transcript.withIndex().groupBy({ indexes[it.index] }, { it.value }).map { (session, events) ->
+            val counts = events.fold(AgentCheckerUse.Counts()) { sum, event -> sum + AgentCheckerUse.of(event, ctx.build.checkerTask) }
+            pipeline.db.AgentCheckerUseRecord(
+                useId = TelemetryIds.id(),
+                runId = ctx.runId,
+                stepId = ctx.stepId,
+                stage = stage.identifier,
+                sessionIndex = session,
+                helperRuns = counts.helperRuns,
+                byHandRuns = counts.byHandRuns
+            )
+        }
+    }
+
     /**
      * One record per metered STEP_FINISH. Latency is the per-call value measured
      * by the runner between STEP_START and STEP_FINISH; reasoning events carry no

@@ -29,7 +29,8 @@ sealed interface AgentNetwork {
  * - `/state`: the checker-invocation counter, writable, next to `/harness`;
  * - `/session`: this session's private OpenCode database, writable;
  * - `/opt/checker-framework`: the vendored Checker Framework, read-only;
- * - `/gradle-ro`: the shared Gradle home, read-only, for offline builds.
+ * - `/gradle-ro`: the shared Gradle home, read-only, for offline builds;
+ * - `/locks`: the checker slots, read-only (see [checkerSlotPrelude]).
  *
  * OpenCode's tools execute inside OpenCode's own process, so running
  * OpenCode in the container contains every tool call. Project-level OpenCode
@@ -41,15 +42,20 @@ class DockerAgentSandbox(
     private val checkerFrameworkHome: File,
     val network: AgentNetwork,
     private val memory: String,
+    /** How many agent-side checker runs may run at once on this Docker host. */
+    private val checkerSlots: Int = 1,
 ) {
     /** Paths and Gradle settings the stages write into agent helper scripts. */
     val layout: AgentLayout = AgentLayout(
         initScript = "$HARNESS/${CheckerInitScript.FILE_NAME}",
         counterDir = "$STATE/checker-invocations",
+        // The absolute path keeps a `python3` the agent puts on PATH out of the filter.
+        redactCommand = "/usr/bin/python3 -I $HARNESS/${AgentLayout.REDACTOR_FILE}",
         checkerFrameworkHome = CHECKER_FRAMEWORK,
         jdkHomes = backend.image.jdks,
         gradleArgs = listOf("--offline") + backend.toolchainArgs,
         gradlePrelude = WRAPPER_PRELUDE,
+        checkerSlotPrelude = checkerSlotPrelude(checkerSlots),
         workspacePath = WORKSPACE,
     )
 
@@ -102,6 +108,7 @@ class DockerAgentSandbox(
                 workdir = WORKSPACE,
                 memory = memory,
                 gradleHomeReadOnlyAt = GRADLE_RO,
+                readOnlyVolumes = mapOf(LOCKS_VOLUME to LOCKS),
                 interactive = true,
             ),
         )
@@ -125,6 +132,11 @@ class DockerAgentSandbox(
         const val SESSION_DB = "opencode.db"
         const val CHECKER_FRAMEWORK = "/opt/checker-framework"
         const val GRADLE_RO = "/gradle-ro"
+        const val LOCKS = "/locks"
+
+        /** Shared by every pipeline process on the Docker host, so the limit is host-wide. */
+        const val LOCKS_VOLUME = "lltas-agent-locks"
+        private const val MAX_CHECKER_SLOTS = 64
         const val AGENT_NETWORK = "lltas-agents"
         const val PROXY_PORT = 8888
         const val LABEL_EGRESS = "egress"
@@ -154,6 +166,49 @@ class DockerAgentSandbox(
             fi
         """.trimIndent()
 
+        /**
+         * How many agent containers' memory limits fit the Docker host at once,
+         * and so how many of the agents' checker runs (a 4 GB heap each, the one
+         * large consumer in an agent container) may overlap. At least one.
+         */
+        internal fun checkerSlots(vmBytes: Long?, agentLimit: Long): Int =
+            if (vmBytes == null || agentLimit <= 0) 1 else (vmBytes / agentLimit).coerceIn(1, MAX_CHECKER_SLOTS.toLong()).toInt()
+
+        /** Warning for agent containers that together could exceed the Docker host's memory, or null. */
+        internal fun memoryWarning(vmBytes: Long?, agentLimit: Long, agents: Int, slots: Int): String? {
+            if (vmBytes == null || agentLimit * agents <= vmBytes) return null
+            return "concurrency.agents=$agents x execution.agent_memory (${agentLimit / DockerBackend.MIB} MiB) exceeds the Docker host's " +
+                "${vmBytes / DockerBackend.MIB} MiB. At most $slots agent-side checker run(s) will run at once; further run-checker.sh " +
+                "calls wait, which counts against the agent's session timeout. Use --agent-jobs to lower the number of agents, " +
+                "or give Docker more memory."
+        }
+
+        /**
+         * Shell lines that take one of [slots] host-wide checker slots before a
+         * checker run. A slot is an exclusive `flock` on a file in a volume every
+         * agent container mounts read-only, so an agent can neither remove a lock
+         * file nor, once its container is gone, keep the lock. Descriptor 9 is
+         * inherited by the Gradle client, so the slot is held until the checker
+         * finishes (the JVM closes it in the daemon it starts). The run is
+         * counted against the budget only after the slot is taken, so an agent
+         * whose tool call times out while waiting loses nothing.
+         */
+        internal fun checkerSlotPrelude(slots: Int, dir: String = LOCKS): String = """
+            lltas_waiting=
+            while [ -r "$dir/slot-0" ]; do
+              for ((lltas_i = 0; lltas_i < $slots; lltas_i++)); do
+                [ -r "$dir/slot-${'$'}lltas_i" ] || continue
+                exec 9<"$dir/slot-${'$'}lltas_i"
+                flock -n 9 && break 2
+              done
+              if [ -z "${'$'}lltas_waiting" ]; then
+                echo "waiting for another checker run to finish (this does not use up your budget)" >&2
+                lltas_waiting=1
+              fi
+              sleep 1
+            done
+        """.trimIndent()
+
         /** tinyproxy filter lines: each allowed host exactly, case-insensitive (the filter is). */
         internal fun egressFilter(hosts: List<String>): List<String> =
             hosts.map { "^" + it.lowercase().replace(".", "\\.") + "$" }
@@ -172,7 +227,7 @@ class DockerAgentSandbox(
          * - under `repair.internet_access: false`, the internal agent network
          *   exists and this process's egress proxy is listening on it.
          */
-        fun create(config: ProjectConfig, backend: DockerBackend, docker: String = "docker", hostOpenCode: String = "opencode"): DockerAgentSandbox {
+        fun create(config: ProjectConfig, backend: DockerBackend, hostOpenCode: String = "opencode"): DockerAgentSandbox {
             // Mounted into every agent container. A blank path would resolve to the
             // working directory, which is the project root with all pipeline state.
             val checkerHome = config.environment.checkerFrameworkHome
@@ -197,28 +252,38 @@ class DockerAgentSandbox(
                     "seeded from the host's database, whose schema only the same version reads; install OpenCode " +
                     "$imageVersion on the host or rebuild the image with OPENCODE_VERSION=$hostVersion."
             }
-            val vmBytes = runCatching {
-                Processes.run(listOf(docker, "info", "--format", "{{.MemTotal}}"), File("."), timeoutSeconds = 60).stdout.trim().toLongOrNull()
-            }.getOrNull()
+            val vmBytes = backend.vmMemoryBytes
             val limit = DockerBackend.parseMemory(config.execution.agentMemory)
-            if (vmBytes != null) {
-                check(limit <= vmBytes) {
-                    "execution.agent_memory ${config.execution.agentMemory} exceeds the Docker VM's memory (${vmBytes / (1024 * 1024)} MiB)"
-                }
+            check(vmBytes == null || limit <= vmBytes) {
+                "execution.agent_memory ${config.execution.agentMemory} exceeds the Docker VM's memory (${vmBytes!! / DockerBackend.MIB} MiB)"
             }
+            val slots = checkerSlots(vmBytes, limit)
+            memoryWarning(vmBytes, limit, config.concurrency.agents, slots)?.let { logger.warn { it } }
+            prepareCheckerSlots(backend)
             val network = if (config.repair.internetAccess) {
                 logger.warn { "repair.internet_access is true: agent containers use the default bridge network, with no egress filter" }
                 AgentNetwork.Open
             } else {
-                startEgressProxy(config, backend, docker)
+                startEgressProxy(config, backend)
             }
-            logger.info { "Agent containers: OpenCode $imageVersion, memory ${config.execution.agentMemory}, network $network" }
-            return DockerAgentSandbox(backend, File(checkerHome), network, config.execution.agentMemory)
+            logger.info { "Agent containers: OpenCode $imageVersion, memory ${config.execution.agentMemory}, checker slots $slots, network $network" }
+            return DockerAgentSandbox(backend, File(checkerHome), network, config.execution.agentMemory, slots)
         }
 
-        private fun startEgressProxy(config: ProjectConfig, backend: DockerBackend, docker: String): AgentNetwork.Proxied {
-            fun dockerCmd(vararg args: String, timeout: Long = 60) =
-                Processes.run(listOf(docker) + args.toList(), File("."), timeoutSeconds = timeout)
+        /** Creates the slot files, owned by root, in the volume agent containers mount read-only. */
+        private fun prepareCheckerSlots(backend: DockerBackend) {
+            val volume = backend.docker("volume", "create", LOCKS_VOLUME)
+            check(volume.exitCode == 0) { "cannot create Docker volume $LOCKS_VOLUME: ${volume.output.trim()}" }
+            val created = backend.docker(
+                "run", "--rm", "--network", "none", "--user", "0:0", *backend.labelArgs("setup").toTypedArray(),
+                "--mount", "type=volume,source=$LOCKS_VOLUME,target=$LOCKS", backend.image.id,
+                "bash", "-c", "cd $LOCKS && touch slot-{0..${MAX_CHECKER_SLOTS - 1}} && chmod 644 slot-* && chmod 755 .",
+            )
+            check(created.exitCode == 0) { "cannot create the agents' checker slots: ${created.output.trim()}" }
+        }
+
+        private fun startEgressProxy(config: ProjectConfig, backend: DockerBackend): AgentNetwork.Proxied {
+            fun dockerCmd(vararg args: String, timeout: Long = 60) = backend.docker(*args, timeout = timeout)
 
             if (dockerCmd("network", "inspect", AGENT_NETWORK).exitCode != 0) {
                 val created = dockerCmd("network", "create", "--internal", "--label", "${DockerBackend.LABEL_KIND}=agent-network", AGENT_NETWORK)
@@ -227,14 +292,14 @@ class DockerAgentSandbox(
                     "cannot create the internal Docker network $AGENT_NETWORK: ${created.output.trim()}"
                 }
             }
-            val pid = ProcessHandle.current().pid()
-            val name = "lltas-egress-$pid"
-            dockerCmd("rm", "-f", name)
+            val name = "lltas-egress-${backend.owner.pid}"
+            // Only this process's own proxy, by owner label: another machine or PID
+            // namespace on the same daemon can have a pipeline with the same PID.
+            backend.removeOwnContainers(LABEL_EGRESS)
             val hosts = config.execution.agentEgressHosts
             val started = dockerCmd(
                 "run", "--detach", "--rm", "--init", "--name", name,
-                "--label", "${DockerBackend.LABEL_OWNER_PID}=$pid",
-                "--label", "${DockerBackend.LABEL_KIND}=$LABEL_EGRESS",
+                *backend.labelArgs(LABEL_EGRESS).toTypedArray(),
                 "--memory", "256m", "--cpus", "1",
                 backend.image.id, "lltas-egress-proxy", *egressFilter(hosts).toTypedArray(),
             )

@@ -28,7 +28,7 @@ class AgentSandboxTest {
     )
 
     private fun sandbox(docker: String = "docker", network: AgentNetwork = AgentNetwork.Proxied("lltas-agents", "http://lltas-egress-1:8888")) =
-        DockerAgentSandbox(DockerBackend(image, "6g", 2.0, docker = docker, ownerPid = 1), File("/vendor/cf"), network, "5g")
+        DockerAgentSandbox(DockerBackend(image, "6g", 2.0, docker = docker, owner = ContainerOwner(1, "t", "scope")), File("/vendor/cf"), network, "5g")
 
     private fun envOf(args: List<String>): Map<String, String> =
         args.withIndex().filter { it.value == "--env" }.map { args[it.index + 1] }
@@ -54,6 +54,7 @@ class AgentSandboxTest {
             assertEquals(
                 listOf(
                     "type=volume,source=lltas-gradle-home,target=/gradle-ro,readonly",
+                    "type=volume,source=lltas-agent-locks,target=/locks,readonly",
                     "type=bind,source=${root.resolve("run_1/.pipeline-init")},target=/harness,readonly",
                     "type=bind,source=/vendor/cf,target=/opt/checker-framework,readonly",
                     "type=bind,source=$session,target=/session",
@@ -117,9 +118,23 @@ class AgentSandboxTest {
     fun `a blank Checker Framework home is refused, not resolved to the project root`() {
         // File("") is the working directory: the project root, with data/ and .env.
         val error = kotlin.test.assertFailsWith<IllegalStateException> {
-            DockerAgentSandbox.create(pipeline.config.ProjectConfig(), sandbox(docker = "/nonexistent/docker").backend, docker = "/nonexistent/docker")
+            DockerAgentSandbox.create(pipeline.config.ProjectConfig(), sandbox(docker = "/nonexistent/docker").backend)
         }
         assertTrue("checker_framework_home" in error.message.orEmpty(), error.message)
+    }
+
+    @Test
+    fun `checker slots follow how many agent limits fit the Docker host`() {
+        val gib = 1024L * 1024 * 1024
+        assertEquals(1, DockerAgentSandbox.checkerSlots((7.7 * gib).toLong(), 6 * gib))
+        assertEquals(2, DockerAgentSandbox.checkerSlots(12 * gib, 6 * gib))
+        assertEquals(1, DockerAgentSandbox.checkerSlots(null, 6 * gib), "unknown memory is treated as tight")
+        assertEquals(64, DockerAgentSandbox.checkerSlots(4096 * gib, gib))
+
+        assertEquals(null, DockerAgentSandbox.memoryWarning(12 * gib, 6 * gib, agents = 2, slots = 2))
+        assertEquals(null, DockerAgentSandbox.memoryWarning(null, 6 * gib, agents = 8, slots = 1))
+        val warning = DockerAgentSandbox.memoryWarning(8 * gib, 6 * gib, agents = 8, slots = 1).orEmpty()
+        assertTrue("concurrency.agents=8" in warning && "--agent-jobs" in warning, warning)
     }
 
     @Test

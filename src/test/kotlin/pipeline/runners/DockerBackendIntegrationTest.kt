@@ -17,7 +17,7 @@ import pipeline.util.Processes
 
 /**
  * Runs real build containers. Skipped when Docker or the runtime image
- * (`docker build -f docker/runtime.Dockerfile -t lltas-runtime:0.2 docker`) is
+ * (`docker build -f docker/runtime.Dockerfile -t lltas-runtime:0.3 docker`) is
  * unavailable, so `./gradlew test` passes on a machine without Docker.
  *
  * A build container runs agent-written code during verification, so it must
@@ -45,6 +45,7 @@ class DockerBackendIntegrationTest {
             val secret = root.resolve("secret.env").apply { writeText("TOKEN=1") }
             val script = """
                 echo built > "${worktree.path}/out.txt"
+                mkdir -p "${worktree.path}/build/classes" && echo c > "${worktree.path}/build/classes/A.class"
                 cat "${harness.path}" >/dev/null && echo HARNESS_READABLE
                 ( echo x >> "${harness.path}" ) 2>/dev/null && echo HARNESS_WRITABLE
                 cat "${secret.path}" 2>/dev/null && echo SECRET_VISIBLE
@@ -70,6 +71,9 @@ class DockerBackendIntegrationTest {
             assertFalse("DOCKER_SOCKET" in result.stdout, "no Docker socket: ${result.output}")
             assertTrue("user=lltas java=/opt/java/21" in result.stdout, result.output)
             assertEquals("harness", harness.readText())
+            // What a build leaves behind must be removable from the host (`git clean -fdx` between builds).
+            assertEquals(Files.getOwner(root.toPath()), Files.getOwner(worktree.resolve("build/classes/A.class").toPath()))
+            assertEquals(emptyList(), FileOps.deleteRecursively(worktree.resolve("build")))
         } finally {
             FileOps.deleteRecursively(root)
         }
@@ -85,7 +89,7 @@ class DockerBackendIntegrationTest {
             val left = Processes.run(
                 listOf(
                     "docker", "ps", "-aq",
-                    "--filter", "label=${DockerBackend.LABEL_OWNER_PID}=${ProcessHandle.current().pid()}",
+                    "--filter", "label=${ContainerOwner.LABEL_PID}=${ProcessHandle.current().pid()}",
                     "--filter", "label=${DockerBackend.LABEL_KIND}=build",
                 ),
                 File("."), timeoutSeconds = 30

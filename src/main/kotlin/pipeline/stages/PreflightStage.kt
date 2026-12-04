@@ -597,7 +597,8 @@ class PreflightStage(
             outcomes.filter { it.status == TestStatus.FAILED || it.status == TestStatus.ERROR }
 
         private fun clearTestResults() {
-            worktree.walkTopDown().onEnter { it.name != ".git" }
+            // A repository may contain links to directories elsewhere; never delete through one.
+            worktree.walkTopDown().onEnter { it.name != ".git" && !java.nio.file.Files.isSymbolicLink(it.toPath()) }
                 .filter { it.isDirectory && it.name == "test-results" }
                 .toList()
                 .forEach { FileOps.deleteRecursively(it) }

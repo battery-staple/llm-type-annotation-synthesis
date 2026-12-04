@@ -74,7 +74,13 @@ data class AgentRunResult(
      * Steps that started but never reported usable token usage. Distinguishes a
      * genuinely free run from a run whose usage the provider never delivered.
      */
-    val unmeteredSteps: Int = 0
+    val unmeteredSteps: Int = 0,
+    /**
+     * The runner killed the session because it reached its step cap. The exit
+     * code does not say so: a host process usually exits with 130, a container
+     * removed by `docker rm -f` with 137.
+     */
+    val stepCapped: Boolean = false
 )
 
 interface AgentRunner {
@@ -232,6 +238,8 @@ data class ContainerOptions(
     val memory: String? = null,
     /** Mount the shared Gradle home read-only at this path instead of writable at its own. */
     val gradleHomeReadOnlyAt: String? = null,
+    /** Further Docker volumes, by name, and where they are mounted read-only. */
+    val readOnlyVolumes: Map<String, String> = emptyMap(),
     /** Keep stdin open (`docker run -i`) so the caller can write to it. */
     val interactive: Boolean = false,
 )
@@ -264,6 +272,12 @@ data class AgentLayout(
     val initScript: String,
     /** Shell expression for the directory holding the checker-invocation counter. */
     val counterDir: String,
+    /**
+     * Shell command that filters checker output (`redact-checker-output.py`,
+     * written next to the init script). No default, so a new layout cannot
+     * silently inherit a path or an interpreter it does not have.
+     */
+    val redactCommand: String,
     /** The Checker Framework as the agent sees it; null means the configured host path. */
     val checkerFrameworkHome: String? = null,
     /** JDK feature version to its home, for `JAVA_HOME`; empty leaves `JAVA_HOME` inherited. */
@@ -272,6 +286,8 @@ data class AgentLayout(
     val gradleArgs: List<String> = emptyList(),
     /** Shell lines run before Gradle, after `SCRIPT_DIR` is set. */
     val gradlePrelude: String = "",
+    /** Shell lines run before a checker run is counted: waits for a free checker slot in a container. */
+    val checkerSlotPrelude: String = "",
     /** Where the agent sees its workspace; null means the host path. */
     val workspacePath: String? = null,
 ) {
@@ -287,7 +303,11 @@ data class AgentLayout(
         val HOST = AgentLayout(
             initScript = "\$SCRIPT_DIR/../.pipeline-init/checker.init.gradle",
             counterDir = "\$SCRIPT_DIR/../.checker-invocations",
+            redactCommand = "python3 \"\$SCRIPT_DIR/../.pipeline-init/$REDACTOR_FILE\"",
         )
+
+        /** The checker output filter, written next to the init script. */
+        const val REDACTOR_FILE = "redact-checker-output.py"
 
         /** Host directory holding the init script for the agent in [workspace]. */
         fun initDir(workspace: File): File = workspace.absoluteFile.parentFile.resolve(".pipeline-init")

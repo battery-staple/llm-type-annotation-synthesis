@@ -86,7 +86,11 @@ class OpenCodeDbTest {
                         rs.getInt(1)
                     }
                 }
-                assertEquals(1, accounts, "expected exactly one active account row")
+                // Not every login creates an account_state row, so compare with this host's database.
+                val globalAccounts = DriverManager.getConnection("jdbc:sqlite:${global.absolutePath}").use { source ->
+                    source.createStatement().use { s -> s.executeQuery("SELECT count(*) FROM account_state").use { rs -> rs.next(); rs.getInt(1) } }
+                }
+                assertEquals(globalAccounts, accounts, "every active account row is copied")
             }
         } finally {
             target.delete()

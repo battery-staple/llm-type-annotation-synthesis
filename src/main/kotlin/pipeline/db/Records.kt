@@ -351,5 +351,17 @@ data class TelemetryProjection(
     val checkerDiagnostics: List<CheckerDiagnosticRecord> = emptyList(),
     val testRuns: List<TestRunRecord> = emptyList(),
     val testExecutions: List<TestExecutionRecord> = emptyList(),
-    val llmInvocations: List<LlmInvocationRecord> = emptyList()
+    val llmInvocations: List<LlmInvocationRecord> = emptyList(),
+    val agentCheckerUse: List<AgentCheckerUseRecord> = emptyList()
+)
+
+/** How often one agent session ran the checker, through the helper and by hand. */
+data class AgentCheckerUseRecord(
+    val useId: String,
+    val runId: RunId,
+    val stepId: String,
+    val stage: String,
+    val sessionIndex: Int,
+    val helperRuns: Int,
+    val byHandRuns: Int
 )
