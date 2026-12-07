@@ -242,7 +242,7 @@ enum class ExecutionBackendKind {
 data class ExecutionSection(
     val backend: ExecutionBackendKind = ExecutionBackendKind.LOCAL,
     /** Image reference (tag or ID) for build containers. */
-    val image: String = "lltas-runtime:0.2",
+    val image: String = "lltas-runtime:0.3",
     /**
      * The image's ID. Blank: resolved from [image] at startup and recorded
      * here, so the run's config snapshot names the exact image. Set: startup

@@ -25,6 +25,24 @@ object TelemetryProjector {
         p.testRuns.forEach { insertTestRun(connection, it) }
         p.testExecutions.forEach { insertTestExecution(connection, it) }
         p.llmInvocations.forEach { insertLlmInvocation(connection, it) }
+        p.agentCheckerUse.forEach { insertAgentCheckerUse(connection, it) }
+    }
+
+    private fun insertAgentCheckerUse(c: Connection, r: AgentCheckerUseRecord) {
+        c.prepareStatement(
+            """INSERT OR REPLACE INTO agent_checker_use
+               (use_id, run_id, step_id, stage, session_index, helper_runs, by_hand_runs)
+               VALUES (?,?,?,?,?,?,?)"""
+        ).use { s ->
+            s.setString(1, r.useId)
+            s.setString(2, r.runId.value)
+            s.setString(3, r.stepId)
+            s.setString(4, r.stage)
+            s.setInt(5, r.sessionIndex)
+            s.setInt(6, r.helperRuns)
+            s.setInt(7, r.byHandRuns)
+            s.executeUpdate()
+        }
     }
 
     private fun insertSynthesisRun(c: Connection, r: SynthesisRunRecord?) {

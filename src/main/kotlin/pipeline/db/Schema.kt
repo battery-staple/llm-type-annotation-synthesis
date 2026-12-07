@@ -258,6 +258,19 @@ CREATE TABLE IF NOT EXISTS agent_turns (
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
+-- Checker runs per agent session, counted from its shell commands: through
+-- run-checker.sh (budgeted, redacted) and by hand with Gradle (neither).
+CREATE TABLE IF NOT EXISTS agent_checker_use (
+    use_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES evaluation_runs(run_id),
+    step_id TEXT NOT NULL REFERENCES step_trajectories(step_id),
+    stage TEXT NOT NULL,
+    session_index INTEGER NOT NULL DEFAULT 1,
+    helper_runs INTEGER NOT NULL,
+    by_hand_runs INTEGER NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
 -- Concrete Annotation Placements
 CREATE TABLE IF NOT EXISTS annotation_placements (
     placement_id TEXT PRIMARY KEY,

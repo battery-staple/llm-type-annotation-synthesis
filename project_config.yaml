@@ -150,14 +150,14 @@ preflight:
   suite_check: true
 
 # Where harness Gradle builds and agent sessions run
-# (docs/dockerization_plan.md, Phases 1-2). "local": on the host, as before.
+# (docs/dockerization_plan.md, Phases 1-3). "local": on the host, as before.
 # "docker": one container per Gradle invocation and per agent session from
 # `image` (build it with
-# `docker build -f docker/runtime.Dockerfile -t lltas-runtime:0.2 docker`);
+# `docker build -f docker/runtime.Dockerfile -t lltas-runtime:0.3 docker`);
 # `--backend` overrides this for one command.
 execution:
   backend: "local"
-  image: "lltas-runtime:0.2"
+  image: "lltas-runtime:0.3"
   # Blank: resolved from `image` at startup and recorded in the run's config
   # snapshot. Set it to refuse any other image.
   image_id: ""
@@ -166,6 +166,10 @@ execution:
   build_memory: "6g"
   cpus: 4
   # Per agent container, including the checker runs started by its helpers.
+  # concurrency.agents x agent_memory may exceed the Docker VM's memory (startup
+  # warns): only as many run-checker.sh calls run at once, across all pipeline
+  # processes, as agent_memory fits into the VM. The others wait, which counts
+  # against their agent's session timeout (agent.timeout_ms).
   agent_memory: "6g"
   # The only hosts agent containers can reach (HTTPS, through a proxy on an
   # internal network), unless repair.internet_access is true. opencode-go

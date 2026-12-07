@@ -203,6 +203,8 @@ class CheckerInitScriptTest {
             val checkerScript = workspace.resolve("run-checker.sh").readText()
             val compileScript = workspace.resolve("run-compile.sh").readText()
             assertContains(checkerScript, "COUNT_DIR=\"\$SCRIPT_DIR/../.checker-invocations\"")
+            assertContains(checkerScript, "exec > >(python3 \"\$SCRIPT_DIR/../.pipeline-init/redact-checker-output.py\" --token '[REDACTED]') 2>&1")
+            assertFalse("flock" in checkerScript || "@@" in checkerScript, checkerScript)
             assertTrue(checkerScript.trimEnd().endsWith("--init-script \"\$SCRIPT_DIR/../.pipeline-init/checker.init.gradle\""), checkerScript)
             assertTrue(compileScript.trimEnd().endsWith("--init-script \"\$SCRIPT_DIR/../.pipeline-init/checker.init.gradle\" --console=plain"), compileScript)
             listOf(checkerScript, compileScript).forEach { script ->
@@ -223,6 +225,8 @@ class CheckerInitScriptTest {
             val layout = pipeline.ports.AgentLayout(
                 initScript = "/harness/checker.init.gradle",
                 counterDir = "/state/checker-invocations",
+                redactCommand = "/usr/bin/python3 -I /harness/redact-checker-output.py",
+                checkerSlotPrelude = "echo slot",
                 checkerFrameworkHome = "/opt/checker-framework",
                 jdkHomes = mapOf("17" to "/opt/java/17", "21" to "/opt/java/21"),
                 gradleArgs = listOf("--offline", "-Porg.gradle.java.installations.paths=/opt/java/17,/opt/java/21"),
@@ -240,6 +244,12 @@ class CheckerInitScriptTest {
                     "'-Porg.gradle.java.installations.paths=/opt/java/17,/opt/java/21'"
             )
             assertContains(compileScript, "--init-script \"/harness/checker.init.gradle\" --console=plain '--offline'")
+            assertContains(checkerScript, "exec > >(/usr/bin/python3 -I /harness/redact-checker-output.py --token '[REDACTED]') 2>&1")
+            assertFalse("../" in checkerScript || "../" in compileScript, "a container helper has nothing beside its workspace")
+            // Waiting for a slot comes after the budget check and before the run is counted.
+            assertTrue(checkerScript.indexOf("budget exhausted") < checkerScript.indexOf("\necho slot\n"), checkerScript)
+            assertTrue(checkerScript.indexOf("\necho slot\n") < checkerScript.indexOf("COUNT + 1"), checkerScript)
+            assertFalse("slot" in compileScript, "compiling needs no checker slot")
             listOf(checkerScript, compileScript).forEach { script ->
                 assertTrue(script.startsWith("#!/usr/bin/env bash\n"), script)
                 assertContains(script, "\nexport CHECKERFRAMEWORK_HOME=\"/opt/checker-framework\"\n")

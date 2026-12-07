@@ -108,7 +108,7 @@ class OpenCodeSingleShotLlmClientTest {
                     event(AgentEventType.TOOL_CALL, it, toolName = if (it % 2 == 0) "websearch" else "webfetch")
                 )
             }
-        val client = OpenCodeSingleShotLlmClient(agentRunner = RecordingRunner(result(130, transcript)))
+        val client = OpenCodeSingleShotLlmClient(agentRunner = RecordingRunner(result(137, transcript).copy(stepCapped = true)))
 
         val failure = assertFailsWith<SingleShotLlmException> { client.classifyCommit("prompt", "model", 0.0) }
 

@@ -60,13 +60,16 @@ internal class StageTelemetryRecorder(
     suspend fun record(projection: TelemetryProjection = TelemetryProjection()) {
         if (recorded) return
         val invocations = AgentTelemetry.llmInvocations(ctx, stage, transcript, model)
-        if (invocations.isEmpty() && projection == TelemetryProjection()) return
+        val checkerUse = AgentTelemetry.checkerUse(ctx, stage, transcript)
+        if (invocations.isEmpty() && projection == TelemetryProjection() &&
+            checkerUse.none { it.helperRuns + it.byHandRuns > 0 }
+        ) return
         // record() is invoked from the stage's finally block. On cancellation the
         // first suspension inside recordStageTelemetry would otherwise throw
         // before the write, losing the accumulated invocations. Match the run
         // finalization pattern and make the flush cancellation-immune.
         withContext(NonCancellable) {
-            database.recordStageTelemetry(projection.copy(llmInvocations = invocations))
+            database.recordStageTelemetry(projection.copy(llmInvocations = invocations, agentCheckerUse = checkerUse))
         }
         // Only a successful write counts as recorded, so the caller's finally
         // path can retry if this write fails. The transaction rolls back on

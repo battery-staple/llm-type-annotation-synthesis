@@ -21,6 +21,7 @@ class AgentRunnerIsolationTest {
                 """
                 #!/bin/sh
                 printf '%s' "${'$'}OPENCODE_DB" > "${'$'}CAPTURE"
+                printf '%s' "${'$'}OPENCODE_DISABLE_CLAUDE_CODE" > "${'$'}CAPTURE.claude"
                 exit 0
                 """.trimIndent() + "\n"
             )
@@ -52,6 +53,25 @@ class AgentRunnerIsolationTest {
                 "isolated DB should live in the temp directory, was: $usedDb"
             )
             assertFalse(File(usedDb).exists(), "isolated DB should be deleted after the run")
+            assertEquals("true", File(capture.path + ".claude").readText(), "host agents must not load the user's ~/.claude")
+            assertFalse(result.stepCapped)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `a session killed at its step cap says so, whatever its exit code`() = runBlocking {
+        val dir = Files.createTempDirectory("agent-runner-cap").toFile()
+        try {
+            val script = File(dir, "fake-opencode").apply {
+                writeText("#!/bin/sh\necho '{\"type\":\"step_start\",\"sessionID\":\"s\",\"part\":{\"id\":\"p\",\"messageID\":\"m\"}}'\nexec sleep 30\n")
+                setExecutable(true)
+            }
+            val result = CoroutineOpenCodeRunner(executable = script.absolutePath)
+                .runAgent("p", dir, "test", "fake/model", 1, 20, 0, 0.0)
+            assertTrue(result.stepCapped)
+            assertFalse(result.timedOut)
         } finally {
             dir.deleteRecursively()
         }

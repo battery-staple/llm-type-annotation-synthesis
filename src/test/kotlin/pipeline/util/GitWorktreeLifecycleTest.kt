@@ -15,7 +15,8 @@ import kotlin.test.assertTrue
 
 class GitWorktreeLifecycleTest {
 
-    private fun tempDir(prefix: String): File = Files.createTempDirectory(prefix).toFile()
+    // Canonical: Git records real paths, and macOS temp directories are behind a link (/var -> /private/var).
+    private fun tempDir(prefix: String): File = Files.createTempDirectory(prefix).toFile().canonicalFile
 
     private fun mirrorWithCommit(root: File): Pair<File, String> {
         val source = File(root, "source").apply { mkdirs() }

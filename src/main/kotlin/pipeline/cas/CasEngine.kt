@@ -189,7 +189,7 @@ class CasEngine(
         target.parentFile.mkdirs()
         if (target.exists()) {
             // A concurrent writer or a retry already published this deterministic key.
-            FileOpsLocal.deleteRecursively(stagingDir)
+            pipeline.util.FileOps.deleteRecursively(stagingDir)
             return target
         }
         try {
@@ -242,14 +242,6 @@ class CasEngine(
     private fun writingManifest(stagingDir: File, manifest: ArtifactsManifest) {
         val file = stagingDir.resolve(ArtifactNames.MANIFEST)
         file.writeText(PipelineJson.json.encodeToString(ArtifactsManifest.serializer(), manifest))
-    }
-
-    /** Kept private to avoid exposing filesystem helpers to stages. */
-    private object FileOpsLocal {
-        fun deleteRecursively(file: File) {
-            if (!file.exists()) return
-            file.walkBottomUp().forEach { runCatching { it.delete() } }
-        }
     }
 }
 

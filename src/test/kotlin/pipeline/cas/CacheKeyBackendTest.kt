@@ -17,6 +17,8 @@ import pipeline.stages.EvalVerdict
 import pipeline.stages.RunContext
 import pipeline.stages.RunId
 import pipeline.stages.StageName
+import pipeline.runners.CheckerInitScript
+import pipeline.util.Hashing
 
 /**
  * Docker-mode results must never be served to a local run or the other way
@@ -76,6 +78,44 @@ class CacheKeyBackendTest {
         val plain = key(ctx(ExecutionSection()))
         assertEquals(plain, key(ctx(ExecutionSection(image = "other:1", imageId = "sha256:x", buildMemory = "2g", cpus = 1.0))))
         assertEquals(plain, key(ctx(ExecutionSection(), BuildSection(runtimeJdk = "25"))), "runtime_jdk is Docker-only")
+    }
+
+    /**
+     * The local key written out field by field, as it was before Docker mode
+     * existed. A field added for every backend changes it and orphans every
+     * local bundle; add such a field only in Docker mode, or only when its value
+     * is not the old default. (`stage_code` still changes with any code change.)
+     */
+    @Test
+    fun `a local key has exactly the fields it had before Docker mode`() {
+        val context = ctx(ExecutionSection(), BuildSection(runtimeJdk = "25"))
+        StageName.entries.forEach { stage ->
+            val usesInitScript = stage in setOf(StageName.PREFLIGHT, StageName.APPLICATION, StageName.REPAIR, StageName.VERIFICATION)
+            val runtime = mapOf(
+                "java_version" to System.getProperty("java.version"),
+                "java_vendor" to System.getProperty("java.vendor"),
+                "os_name" to System.getProperty("os.name"),
+                "checker_framework_home" to context.config.environment.checkerFrameworkHome,
+                "source_compatibility" to "17",
+                "target_compatibility" to "17",
+                "gradle_wrapper" to "./gradlew",
+            ) + if (usesInitScript) mapOf("checker_init_script" to Hashing.sha256(CheckerInitScript.template())) else emptyMap()
+            val expected = Hashing.canonicalHash(
+                mapOf(
+                    "stage_name" to stage.identifier,
+                    "stage_input" to Hashing.canonicalHash(mapOf("input" to "same")),
+                    "upstream_artifacts" to emptyList<String>(),
+                    "config_slice" to Hashing.canonicalHash(mapOf("config" to "same")),
+                    "prompt_template" to "",
+                    "stage_code" to StageCodeFingerprint.forStage(stage),
+                    "sample_seed" to 0,
+                    "sample_temperature" to 0.0,
+                    "runtime_environment" to Hashing.canonicalHash(runtime),
+                    "extra" to Hashing.canonicalHash(emptyMap()),
+                )
+            )
+            assertEquals(expected, key(context, stage).toString(), "$stage")
+        }
     }
 
     @Test

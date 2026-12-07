@@ -36,7 +36,7 @@ class DockerBackendTest {
 
     @Test
     fun `run arguments isolate the container and pin the image by ID`() {
-        val backend = DockerBackend(image, memory = "6g", cpus = 2.0, docker = "docker", ownerPid = 42)
+        val backend = DockerBackend(image, memory = "6g", cpus = 2.0, docker = "docker", owner = ContainerOwner(42, "t", "scope"))
         val args = backend.runArgs(
             ExecSpec(
                 command = listOf("./gradlew", ":compileJava"),
@@ -48,7 +48,9 @@ class DockerBackendTest {
         )
         assertEquals(listOf("docker", "run", "--rm", "--init"), args.take(4))
         assertTrue(args.containsAll(listOf("--name", "lltas-build-42-x", "--memory", "6g", "--cpus", "2.0")), "$args")
-        assertTrue("lltas.owner_pid=42" in args, "owner label: $args")
+        assertTrue(args.containsAll(listOf("lltas.owner_pid=42", "lltas.owner_start=t", "lltas.owner_scope=scope")), "owner labels: $args")
+        assertFalse(args.any { it.startsWith("lltas.run_id") }, "no run ID outside a run: $args")
+        assertFalse("--user" in args, "the image's user, unless the host needs its own: $args")
         assertTrue("type=volume,source=lltas-gradle-home,target=/gradle-home" in args, "$args")
         assertTrue("type=bind,source=/work/tree,target=/work/tree" in args, "worktree is writable: $args")
         assertTrue("type=bind,source=/harness/init.gradle,target=/harness/init.gradle,readonly" in args, "$args")
@@ -57,6 +59,106 @@ class DockerBackendTest {
         val envs = args.withIndex().filter { it.value == "--env" }.map { args[it.index + 1] }
         assertEquals(listOf("JAVA_HOME=/opt/java/21", "Z_VAR=z"), envs)
         assertEquals(listOf("sha256:abc", "./gradlew", ":compileJava"), args.takeLast(3))
+    }
+
+    @Test
+    fun `containers of a run carry its ID`() {
+        val backend = DockerBackend(image, "6g", 2.0)
+        val args = backend.runArgs(ExecSpec(listOf("true"), File("/w")), "n", runId = "run-1")
+        assertEquals("--label", args[args.indexOf("lltas.run_id=run-1") - 1])
+    }
+
+    @Test
+    fun `on a native Linux engine containers run as the host user, with a passwd entry and a Gradle home of their own`() {
+        val user = ContainerUser.create(1234, 1235, "/home/lltas")
+        val backend = DockerBackend(image, "6g", 2.0, user = user)
+        val args = backend.runArgs(ExecSpec(listOf("true"), File("/w")), "n")
+        assertEquals("1234:1235", args[args.indexOf("--user") + 1])
+        assertTrue("type=volume,source=lltas-gradle-home-1234,target=/gradle-home" in args, "$args")
+        assertTrue("type=bind,source=${user.passwd.absolutePath},target=/etc/passwd,readonly" in args, "$args")
+        assertTrue("lltas:x:1234:1235::/home/lltas:/bin/bash" in user.passwd.readLines())
+        assertTrue("lltas:x:1235:" in user.group.readLines())
+    }
+
+    @Test
+    fun `the host user is used only on a native Linux engine, and never as root`() {
+        fun ids(os: String, engine: String = "Ubuntu 24.04", security: String = "[\"name=seccomp,profile=builtin\"]", uid: Long = 1000) =
+            ContainerUser.idsFor(os, engine, security, uid, 1000)
+        assertEquals(null, ids("Mac OS X", engine = "Docker Desktop", uid = 501), "Docker Desktop on macOS maps ownership")
+        assertEquals(1000L to 1000L, ids("Linux"))
+        listOf<() -> Unit>(
+            { ids("Linux", engine = "Docker Desktop") },
+            { ids("Linux", security = "[\"name=rootless\"]") },
+            { ids("Linux", security = "[\"name=userns\"]") },
+            { ids("Linux", uid = 0) },
+        ).forEach { assertFailsWith<IllegalStateException> { it() } }
+    }
+
+    @Test
+    fun `only containers of dead owners on this machine are orphans`() {
+        val root = tempDir("docker-orphans")
+        val sleeper = ProcessBuilder("sleep", "60").start()
+        try {
+            val here = ContainerOwner.current()
+            val alive = sleeper.pid()
+            val dead = ProcessBuilder("true").start().also { it.waitFor() }.pid()
+            val fake = FakeDocker(root.resolve("bin"), psOutputs = listOf(listOf(
+                "c1|dead-owner|$dead|1|${here.scope}",
+                "c2|live-owner|$alive|${ContainerOwner.startTokenOf(alive)}|${here.scope}",
+                "c3|reused-pid|$alive|12345|${here.scope}",
+                "c4|other-machine|$dead|1|ffffffffffff",
+                "c5|before-scopes|$dead||",
+                "c6|own|${here.pid}|${here.startToken}|${here.scope}",
+            )))
+            val removed = DockerBackend(image, "6g", 4.0, docker = fake.executable.path).removeOrphans()
+            assertEquals(listOf("dead-owner", "reused-pid"), removed)
+            assertEquals(listOf(listOf("rm", "-f", "c1", "c3")), fake.calls().filter { it.first() == "rm" })
+        } finally {
+            sleeper.destroyForcibly()
+            FileOps.deleteRecursively(root)
+        }
+    }
+
+    /** Ctrl+C kills containers too; their exit must not be recorded as a build result. */
+    @Test
+    fun `after shutdown a killed build never returns and no new container starts`() {
+        val root = tempDir("docker-shutdown")
+        try {
+            val fake = FakeDocker(root.resolve("bin"), runSeconds = 30)
+            val backend = DockerBackend(image, "6g", 4.0, docker = fake.executable.path)
+            val returned = java.util.concurrent.atomic.AtomicInteger()
+            fun build() = Thread {
+                runCatching { backend.run(ExecSpec(listOf("./gradlew"), root), timeoutSeconds = 60) }
+                returned.incrementAndGet()
+            }.apply { isDaemon = true; start() }
+            val running = build()
+            val deadline = System.nanoTime() + 10_000_000_000L
+            while (fake.calls().none { it.first() == "run" } && System.nanoTime() < deadline) Thread.sleep(20)
+
+            backend.shutdown()
+
+            val late = build()
+            running.join(1_500); late.join(500)
+            assertEquals(0, returned.get(), "a thread whose container was killed at shutdown must not continue")
+            assertEquals(1, fake.calls().count { it.first() == "run" }, "no container starts after shutdown: ${fake.calls()}")
+            val filter = fake.calls().first { it.first() == "ps" }
+            assertTrue("label=lltas.owner_scope=${ContainerOwner.current().scope}" in filter, "only this process's containers: $filter")
+        } finally {
+            FileOps.deleteRecursively(root)
+        }
+    }
+
+    /** `docker run` was cut off between asking the daemon to create the container and starting it. */
+    @Test
+    fun `shutdown also removes a container that appears after the first listing`() {
+        val root = tempDir("docker-late")
+        try {
+            val fake = FakeDocker(root.resolve("bin"), psOutputs = listOf(listOf(), listOf("late"), listOf()))
+            DockerBackend(image, "6g", 4.0, docker = fake.executable.path).shutdown()
+            assertEquals(listOf(listOf("rm", "-f", "late")), fake.calls().filter { it.first() == "rm" })
+        } finally {
+            FileOps.deleteRecursively(root)
+        }
     }
 
     @Test
@@ -103,7 +205,7 @@ class DockerBackendTest {
 
     @Test
     fun `container options select network, workdir, memory, a read-only Gradle home, and fixed targets`() {
-        val backend = DockerBackend(image, memory = "6g", cpus = 2.0, docker = "docker", ownerPid = 42)
+        val backend = DockerBackend(image, memory = "6g", cpus = 2.0, docker = "docker", owner = ContainerOwner(42, "t", "scope"))
         val args = backend.runArgs(
             ExecSpec(
                 command = listOf("opencode", "run"),
@@ -151,7 +253,7 @@ class DockerBackendTest {
             }
             val runner = GradleBuildRunner(
                 config, BuildSection(runtimeJdk = "25"), "17", "17",
-                backend = DockerBackend(image, "6g", 4.0, docker = fake.executable.path, ownerPid = 7),
+                backend = DockerBackend(image, "6g", 4.0, docker = fake.executable.path, owner = ContainerOwner(7, "t", "scope")),
             )
             val checker = CheckerConfig(jar, "org.example.Checker", CheckerCategory.CUSTOM_QUALIFIER_HIERARCHY, listOf(Fqcn("q.Top")))
             val result = runner.compile(worktree, checker)
@@ -193,7 +295,7 @@ class DockerBackendTest {
         val root = tempDir("docker-timeout")
         try {
             val fake = FakeDocker(root.resolve("bin"), runSeconds = 30)
-            val backend = DockerBackend(image, "6g", 4.0, docker = fake.executable.path, ownerPid = 9)
+            val backend = DockerBackend(image, "6g", 4.0, docker = fake.executable.path, owner = ContainerOwner(9, "t", "scope"))
             val result = backend.run(ExecSpec(listOf("sleep", "30"), root), timeoutSeconds = 1)
             assertTrue(result.timedOut)
             val calls = fake.calls()
@@ -253,8 +355,20 @@ class DockerBackendTest {
 }
 
 /** Records each invocation's arguments (one call per file); `run` sleeps [runSeconds], prints [runStderr], exits [runExit]. */
-private class FakeDocker(dir: File, runSeconds: Int = 0, runExit: Int = 0, runStderr: String = "") {
+private class FakeDocker(
+    dir: File,
+    runSeconds: Int = 0,
+    runExit: Int = 0,
+    runStderr: String = "",
+    /** Output of each successive `ps`; the last one repeats. */
+    psOutputs: List<List<String>> = listOf(emptyList()),
+) {
     private val log = dir.resolve("calls").apply { mkdirs() }
+
+    init {
+        psOutputs.forEachIndexed { i, lines -> dir.resolve("ps-output-$i").writeText(lines.joinToString("") { it + "\n" }) }
+    }
+
     val executable: File = dir.resolve("docker").apply {
         writeText(
             """
@@ -266,6 +380,11 @@ private class FakeDocker(dir: File, runSeconds: Int = 0, runExit: Int = 0, runSt
               sleep $runSeconds
               [ -n "$runStderr" ] && echo "$runStderr" >&2
               exit $runExit
+            fi
+            if [ "${'$'}1" = "ps" ]; then
+              i=${'$'}(grep -lx ps "${log.absolutePath}"/* | wc -l | tr -d ' ')
+              [ "${'$'}i" -gt ${psOutputs.size} ] && i=${psOutputs.size}
+              cat "${dir.absolutePath}/ps-output-${'$'}((i - 1))"
             fi
             exit 0
             """.trimIndent() + "\n"

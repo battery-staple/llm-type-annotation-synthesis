@@ -107,7 +107,7 @@ Any contributor or autonomous agent working in this repository should adhere to 
 ## 6. Build and Run
 
 ```bash
-./gradlew test                 # unit and guard tests
+./gradlew test                 # unit and guard tests (Docker optional)
 ./gradlew installDist          # builds build/install/pipeline/bin/pipeline
 
 ./build/install/pipeline/bin/pipeline run \
@@ -193,10 +193,10 @@ cache setting.
 `execution.backend: docker` (or `--backend docker` on `run`, `preflight`, and
 `init`) runs every harness Gradle invocation and every agent session in its
 own container from a pinned runtime image, instead of on the host
-(`docs/dockerization_plan.md`, Phases 1 and 2). Build the image once:
+(`docs/dockerization_plan.md`, Phases 1 to 3). Build the image once:
 
 ```bash
-docker build -f docker/runtime.Dockerfile -t lltas-runtime:0.2 docker
+docker build -f docker/runtime.Dockerfile -t lltas-runtime:0.3 docker
 ```
 
 The image holds Temurin JDKs 8, 11, 17, 21, and 25. Gradle runs on the JDK
@@ -209,14 +209,11 @@ host paths), and a shared Gradle home in the Docker volume
 the host's `~/.gradle`. Startup stops before creating a run if the daemon or
 the image is missing, and records the image ID in the run's configuration
 snapshot (`execution.image_id`). Docker-mode results get their own cache keys.
-Each container is limited to `execution.build_memory` (default `6g`) and
-`execution.cpus` (default 4); with a Docker VM of about 8 GB, use
-`--build-jobs 1`.
 
 Agent sessions (synthesis, application, repair, and the triage classifier)
 run OpenCode inside an agent container, so its tools cannot reach the host.
 An agent container sees its workspace at `/workspace` (writable), the checker
-init script at `/harness`, the Checker Framework, and the shared Gradle home
+init script and output filter at `/harness`, the Checker Framework, and the shared Gradle home
 (all read-only), and its private OpenCode database at `/session`; its
 helpers run Gradle `--offline`. Its only network route is a proxy that allows
 HTTPS to `execution.agent_egress_hosts` (default `opencode.ai`, which serves
@@ -224,8 +221,43 @@ the `opencode-go` models); with `repair.internet_access: true` it uses the
 default bridge network instead. Project-level OpenCode config and instruction
 files are ignored, and the image's config denies the web tools. The image's
 OpenCode must be the host's version (2.3.2), because each session's database
-is seeded from the host's; startup refuses a mismatch. Agent containers are
-limited to `execution.agent_memory` (default `6g`).
+is seeded from the host's; startup refuses a mismatch.
+
+**Memory and CPU.** Each build container is limited to `execution.build_memory`
+and each agent container to `execution.agent_memory` (both `6g` by default),
+and every container to `execution.cpus` (default 4). Startup refuses a limit
+larger than the Docker VM and warns when all builds or all agents together
+could exceed it. With a VM of about 8 GB, use `--build-jobs 1`. Agents may
+still run concurrently, because their large consumer is the checker (a 4 GB
+heap): `run-checker.sh` waits for one of as many slots as `agent_memory` fits
+into the VM (one on an 8 GB VM). The slots are shared by every pipeline process
+on the machine. Waiting counts against the agent's session timeout but not its
+checker budget. Use `--agent-jobs` to run fewer agents.
+
+**Stopping and cleanup.** Ctrl+C (or SIGTERM) stops a run's containers, marks
+the run `interrupted`, and records nothing for the build or session it cut off.
+A process killed with SIGKILL, or a crash, leaves its containers running; the
+next Docker-mode start removes the containers of every owner process that no
+longer runs and leaves those of live runs alone. To look for them by hand:
+
+```bash
+docker ps -a --filter label=lltas.owner_pid \
+  --format '{{.Names}} run={{.Label "lltas.run_id"}} pid={{.Label "lltas.owner_pid"}}'
+```
+
+The volumes `lltas-gradle-home` and `lltas-agent-locks` and the network
+`lltas-agents` are shared and stay. Removing `lltas-gradle-home` only means
+that dependencies are downloaded again.
+
+**Linux hosts.** Containers run as your user (`--user`), so you own the files
+they create, and the Gradle volume is per user
+(`lltas-gradle-home-<uid>`). This needs a native Docker engine and a pipeline
+that does not run as root; startup refuses rootless Docker, `userns-remap`, and
+Docker Desktop for Linux, where your user is root inside the containers.
+
+**Without Docker.** Docker is needed only for `execution.backend: docker`.
+`./gradlew test` passes without it: the tests that start real containers are
+skipped when the daemon or the runtime image is missing.
 
 ### Crawler mode
 

@@ -69,7 +69,7 @@ class OpenCodeSingleShotLlmClient(
             environment = mapOf("OPENCODE_CONFIG_CONTENT" to noToolsConfig)
         )
         val latencyMs = System.currentTimeMillis() - started
-        runCatching { scratch.deleteRecursively() }
+        runCatching { pipeline.util.FileOps.deleteRecursively(scratch) }
 
         var usage = TokenUsage()
         for (event in result.transcript) {
@@ -89,7 +89,7 @@ class OpenCodeSingleShotLlmClient(
         val steps = result.transcript.count { it.eventType == AgentEventType.STEP_START }
         val reason = when {
             result.timedOut -> SingleShotFailure.TIMEOUT
-            result.exitCode == 130 && steps >= maxSteps && messageContents.isEmpty() -> SingleShotFailure.STEP_CAP
+            result.stepCapped && messageContents.isEmpty() -> SingleShotFailure.STEP_CAP
             messageContents.isEmpty() -> SingleShotFailure.NO_MESSAGE
             else -> SingleShotFailure.NO_JSON
         }

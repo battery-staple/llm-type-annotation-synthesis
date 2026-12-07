@@ -1,8 +1,9 @@
 # Dockerization Plan: Containerized Builds and Agent Sessions
 
 Status: proposed (2026-11-23), revised the same day after a review against the
-code. Phases 0, 0.5, 1, and 2 are implemented on branch `dockerization` (see
-the status sections in §5); Phases 3 and 4 are not started. The Phase 0 review changed
+code. Phases 0, 0.5, 1, and 2 are implemented on `main`, and Phase 3 on branch
+`docker-hardening`, which starts from `main` (see the status sections in §5);
+Phase 4 is not started. The Phase 0 review changed
 four parts of the design: the `init.d` script turned out to be written by a
 pipeline agent (§1), bug 4 uses an allowlist rather than clearing every
 inherited flag (§7.5), module projects also need `-Xlint:-exports` (§7.6), and
@@ -463,8 +464,8 @@ container with the same 4 GB fork heap, and `concurrency.builds` does not
 govern it. With `concurrency.agents: 8`, agent-side checker runs alone could
 request about 32 GB. Limits are therefore set separately for each container
 kind (`execution.build_memory`, `execution.agent_memory`, §4), and agent-side
-checker runs share a VM-wide limit, either a lower `concurrency.agents` in
-Docker mode or a checker semaphore the helper waits on. Every container gets
+checker runs share a VM-wide limit: checker slots that the helper waits on
+(Phase 3 status). Every container gets
 `--memory` and `--cpus`, so an out-of-memory kill takes down one container, not
 the VM. No single limit may exceed the VM's memory.
 
@@ -596,7 +597,7 @@ automatically, so they also serve as the regression tests for the Phase 0 fixes.
 
 ### Phase 0 status (2026-11-23)
 
-Implemented on branch `dockerization`; the decisions behind each change
+Implemented on `main`; the decisions behind each change
 are recorded in `deviations.md` items 61–67. Verified on the host with JDK 21
 running Gradle, using scripted versions of preflight checks P3–P5 (fixed
 `ProbeTop`/`ProbeBottom` lattice compiled with `--release 8`; a probe-annotated
@@ -626,7 +627,7 @@ pipeline run of JSqlParser and Agrona.
 
 ### Phase 0.5 status (2026-11-23)
 
-Done on branch `dockerization`. Preflight is an opt-in stage
+Done on `main`. Preflight is an opt-in stage
 (`pipeline run --preflight`) plus the standalone `pipeline preflight`
 command; `deviations.md` items 68-79 record the decisions. Predictions
 (`expected_preflight`) were committed before the first run, together with the
@@ -690,7 +691,7 @@ wiremock preflight covers it.
 
 ### Phase 1 status (2026-11-24)
 
-The exit criteria are met on branch `dockerization`; `deviations.md` items
+The exit criteria are met on `main`; `deviations.md` items
 80–94 record the decisions. Image `lltas-runtime:0.1` =
 `sha256:7939b5b2…`. Local runs used Corretto 21.0.13.1 as `JAVA_HOME`; the
 image's JDK 21 is Temurin 21.0.13 (same release, different vendor build;
@@ -800,7 +801,7 @@ the host, 332 s in Docker.
 
 ### Phase 2 status (2026-11-24)
 
-The exit criterion is met on branch `dockerization`: the containment canary
+The exit criterion is met on `main`: the containment canary
 (`ContainmentCanaryTest`, both parts) passes against image
 `lltas-runtime:0.2` = `sha256:b277a6ae…`. `deviations.md` items 95–104
 record the decisions.
@@ -846,7 +847,10 @@ fixed before the canary passed.
 
 #### Known gaps (Phase 2)
 
-- **The application agent can run the checker by hand.** In run `970c75c8`
+Items marked "Phase 3" were closed there; see the Phase 3 status below.
+
+- **The application agent can run the checker by hand.** (Decided in Phase 3:
+  allowed, and recorded.) In run `970c75c8`
   it copied the environment from `run-compile.sh` and ran `./gradlew
   :checkerPass --init-script /harness/checker.init.gradle`. The init script
   registers `checkerPass` in every build, so this was equally possible on
@@ -858,24 +862,75 @@ fixed before the canary passed.
 - **Agent memory is not governed across containers.** Each agent container
   is limited to `execution.agent_memory`, but `concurrency.agents` times that
   limit is not checked against the VM, and agent-side checker runs share no
-  semaphore (§3.10). Phase 3.
-- **A crashed process leaves its proxy and agent containers.** The shutdown
+  semaphore (§3.10). (Phase 3: a startup warning and shared checker slots.)
+- **A crashed process leaves its proxy and agent containers.** (Phase 3: the
+  next Docker-mode start removes them.) The shutdown
   hook removes them on a normal exit or Ctrl+C. Removing containers whose
   owner process is dead is Phase 3, as for build containers.
 - **The allowlist is per host.** An agent can fetch any HTTPS URL on
   `opencode.ai`, not only the API; tinyproxy sees only the `CONNECT` host.
-- **Host-mode agents load the user's Claude Code skills.** On the host,
+- **Host-mode agents load the user's Claude Code skills.** (Phase 3: fixed for
+  `~/.claude/`; `~/.config/opencode/AGENTS.md` is still read.) On the host,
   OpenCode reads `~/.claude/` (Claude Code skills and `CLAUDE.md`) and
   `~/.config/opencode/AGENTS.md` into every local-backend session. Containers
   set `OPENCODE_DISABLE_CLAUDE_CODE=true` and have neither. The local backend
   is unchanged.
-- **Scratch cleanup leaves the repair workspace's test tree.** The export
+- **Scratch cleanup leaves the repair workspace's test tree.** (Phase 3:
+  fixed.) The export
   makes test sources read-only, and `RuntimeCleanup` does not make them
   writable before deleting them. This affects host runs too (`8af2409c`).
-- **Triage's step-cap message.** `OpenCodeSingleShotLlmClient` labels a
+- **Triage's step-cap message.** (Phase 3: fixed.) `OpenCodeSingleShotLlmClient` labels a
   step-cap kill by exit code 130. A container killed by `docker rm -f` is
   not guaranteed to exit with 130 (not yet observed), in which case the
   failure is reported as "no message". The run fails the same way either way.
+
+### Phase 3 status (2026-12-03)
+
+Implemented on branch `docker-hardening`, with image `lltas-runtime:0.3` =
+`sha256:9c9a88e5…`. `deviations.md` items 109–120 record the decisions.
+
+| Exit criterion | Result |
+|---|---|
+| A run killed with Ctrl+C leaves no containers | Met. Real `synthetic-id-swap` runs were interrupted during a preflight build and during a synthesis session, with the signal sent to the process group as a terminal does. Both exited with 130 within about a second, left no containers, were marked `interrupted`, and recorded and cached nothing for the work that was cut off. `ContainerLifecycleIntegrationTest` repeats this with SIGINT, SIGTERM, and a second Ctrl+C. |
+| `./gradlew test` passes on a machine without Docker | Met. 723 tests, 0 failures, 9 skipped in a Linux container with no `docker`; 723, 0 failures, 1 skipped on the development Mac with Docker. |
+| Existing local CAS bundles still hit after the cache-key change | Met for the cache-key change: a unit test writes out the local key field by field, as it was before Docker mode, and compares. But `stage_code` hashes the pipeline's bytecode, so a bundle from another build of the pipeline misses whatever changed in it, as it did before Docker mode. |
+
+**Full run on the new image.** `synthetic-id-swap` with `--backend docker
+--build-jobs 1` and `opencode-go/deepseek-v4.1-flash`: full_success, 0 remaining
+errors, 262 s, with ingestion, preflight, and triage from the cache of the
+interrupted run. The application and repair agents each ran `run-checker.sh`
+once, got its diagnostics, and never ran the checker by hand. cmsx was not
+re-run. Main's configured model, `opencode-go/hy4-flash-free`, could not be used:
+the provider now answers that it "isn't included in OpenCode Go".
+
+**Linux.** The Docker tests, the containment canary included, and one Gradle
+build through `GradleBuildRunner` passed on a native Docker engine (29.1.3,
+Ubuntu 24.04, inside a privileged container) as a user with uid 1500. The host
+user owned the build's output, and `git clean -fdx` removed it. No full pipeline
+run was made on Linux.
+
+**Found on the way, and not in the plan:**
+
+- Host-side cleanup followed symbolic links, so an agent could have made the
+  host delete files outside its workspace (item 109).
+- `run-checker.sh` had not worked in containers since d6016ec, and agents
+  replaced its redaction filter (item 111). Docker runs from 2026-11-29 until
+  this change are affected.
+
+#### Known gaps (Phase 3)
+
+- **By-hand checker runs take no checker slot** (item 113). Several at once can
+  still exceed the VM; each container's own limit is the only bound.
+- **Agents and builds do not share one memory budget.** Agents' checker slots and
+  `concurrency.builds` are separate limits, so a harness build and an agent-side
+  checker run can overlap, as before.
+- **Containers without a scope label are never cleaned up**: those started by a
+  pipeline version from before Phase 3 and orphaned. Remove them by hand.
+- **A Ctrl+C leaves the interrupted session's directory**, with its private
+  OpenCode database, in the temp directory until the next start removes it.
+- **SELinux hosts are not handled.** Bind mounts are not relabelled (`:z`).
+- Still open from Phase 2: the egress allowlist is per host, and host agents
+  still read `~/.config/opencode/AGENTS.md`.
 
 ### Containment canary test
 
@@ -1245,7 +1300,9 @@ its JPMS test build); see "Phase 0 status" in §5. Still not verified:
 2. **Ordering.** Recommended: complete Phase 0 on the host before any Docker
    work, so container failures are unambiguous.
 3. **Default backend.** Recommended: make `docker` the default after Phase 1
-   parity passes, keeping `local` for debugging.
+   parity passes, keeping `local` for debugging. Decided 2026-12-03: keep
+   `local` for now. Agents' `run-checker.sh` was broken in containers from
+   d6016ec until Phase 3, so revisit after more Docker runs on image 0.3.
 4. **Supported envelope.** Confirm §7.2, in particular the Gradle 7.0 floor and
    excluding repositories whose tests need Testcontainers.
 5. **Corpus size.** 50 repositories is enough to rank failure reasons; 100
