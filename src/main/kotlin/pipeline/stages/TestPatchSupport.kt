@@ -116,10 +116,19 @@ internal object TestPatchSupport {
             line.startsWith("similarity index ") || line.startsWith("dissimilarity index ")
     }
 
-    /** The unified-diff blocks in [diff], in their original order. */
+    /**
+     * The unified-diff blocks in [diff], in their original order and byte for
+     * byte. A block starts only at a line that begins with `diff --git `: a
+     * hunk line always begins with ` `, `+`, `-`, or `\`, so the text elsewhere
+     * on a line never starts a block. Blocks are not trimmed. The last line of
+     * a hunk can be an unchanged blank line, which a diff writes as a single
+     * space, and dropping it makes the hunk shorter than its header says
+     * (`git apply`: "corrupt patch").
+     */
     fun diffBlocks(diff: String): List<String> =
-        diff.split(Regex("(?=diff --git )")).map { it.trim('\n', '\r') }
-            .filter { it.startsWith("diff --git ") }
+        diff.split(blockStart).filter { it.startsWith("diff --git ") }
+
+    private val blockStart = Regex("(?<=\n)(?=diff --git )")
 
     /**
      * A linkage/initialization error means the environment could not load the
@@ -140,15 +149,11 @@ internal object TestPatchSupport {
 
     fun hasLinkageFailure(result: TestRunResult): Boolean = hasLinkageFailure(result.outcomes)
 
-    // Trim only line terminators, never other whitespace: a hunk may legitimately
-    // end with a blank context line (" \n"), and stripping it corrupts the hunk
-    // line counts (git apply: "corrupt patch at line N").
-    private fun String.trimPatchEnd(): String = trimEnd('\n', '\r')
-
+    /** Appends [block] unchanged; only a missing final newline is added. */
     private fun StringBuilder.appendBlock(block: String) {
-        if (isNotEmpty()) append('\n')
-        append(block.trimPatchEnd())
+        append(block)
+        if (!block.endsWith('\n')) append('\n')
     }
 
-    private fun StringBuilder.text(): String = if (isEmpty()) "" else toString().trimPatchEnd() + "\n"
+    private fun StringBuilder.text(): String = toString()
 }
