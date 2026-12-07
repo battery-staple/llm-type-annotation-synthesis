@@ -10,6 +10,7 @@ import pipeline.ports.TestOutcome
 import pipeline.ports.TestRunResult
 import pipeline.ports.TestStatus
 import pipeline.runners.parseTestXml
+import pipeline.util.Git
 import pipeline.validators.SourceRoots
 
 /** Focused coverage for the derived support patch and linkage-evidence rules. */
@@ -262,5 +263,51 @@ class SupportPatchAndEvidenceTest {
         """.trimIndent()
         assertTrue(TestPatchSupport.hasChanges(modeOnly))
         assertFalse(TestPatchSupport.hasChanges("diff --git a/build.gradle b/build.gradle\n"))
+    }
+
+    @Test
+    fun `split patches are the commit diff byte for byte and apply to the parent`() {
+        val repo = Files.createTempDirectory("split-roundtrip").toFile()
+        try {
+            fun git(vararg args: String) = Git.run(repo, *args).also {
+                assertEquals(0, it.exitCode, "git ${args.joinToString(" ")}: ${it.output}")
+            }
+            git("init", "-q")
+            git("config", "core.autocrlf", "false")
+            val app = repo.resolve("src/main/java/App.java").apply { parentFile.mkdirs() }
+            val appTest = repo.resolve("src/test/java/AppTest.java").apply { parentFile.mkdirs() }
+            // The change to `b` gets three lines of trailing context, and the
+            // last of them is blank: a hunk line that is a single space.
+            app.writeText("class App {\n    int a;\n    int b;\n    int d;\n    int e;\n\n    void m() {}\n}\n")
+            appTest.writeText("class AppTest {\n    String s = \"old\";\n}\n")
+            fun commit(message: String) {
+                git("add", "-A")
+                git("-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-m", message)
+            }
+            commit("parent")
+            val parent = git("rev-parse", "HEAD").stdout.trim()
+            app.writeText(app.readText().replace("int b;", "int c;"))
+            // A changed line whose text contains a block header.
+            appTest.writeText(appTest.readText().replace("\"old\"", "\"see diff --git a/x b/x\""))
+            commit("fix")
+
+            val full = Git.diffBetween(repo, parent, "HEAD")
+            assertTrue(full.contains("\n \n"), "fixture must end a hunk with a blank context line:\n$full")
+            val split = TestPatchSupport.split(full, SourceRoots.DEFAULT_TEST_ROOTS)
+            assertEquals(2, TestPatchSupport.diffBlocks(full).size)
+            assertEquals(full, split.productionPatch + split.testPatch)
+
+            git("checkout", "-q", parent)
+            listOf("production" to split.productionPatch, "test" to split.testPatch).forEach { (label, text) ->
+                val patch = File.createTempFile("split-$label", ".patch").apply { writeText(text) }
+                try {
+                    git("apply", "--check", patch.absolutePath)
+                } finally {
+                    patch.delete()
+                }
+            }
+        } finally {
+            repo.deleteRecursively()
+        }
     }
 }
