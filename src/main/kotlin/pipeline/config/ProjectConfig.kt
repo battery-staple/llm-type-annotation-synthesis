@@ -165,7 +165,13 @@ data class ApplicationSection(
     /** Number of agent sessions (feedback rounds) inside one stage execution. */
     @SerialName("retry_sessions") val retrySessions: Int = 3,
     /** Whether a placement must reach a method touched by the defect diff. */
-    @SerialName("coverage_gate") val coverageGate: CoverageGateMode = CoverageGateMode.ENFORCE
+    @SerialName("coverage_gate") val coverageGate: CoverageGateMode = CoverageGateMode.ENFORCE,
+    /**
+     * When true, application may only add imports from lattice qualifier
+     * packages and `org.checkerframework.*`. Default false so agents can
+     * import types needed when expanding `var` declarations for annotations.
+     */
+    @SerialName("restrict_imports") val restrictImports: Boolean = false
 ) {
     init {
         require(retrySessions >= 1) { "application.retry_sessions must be at least 1" }

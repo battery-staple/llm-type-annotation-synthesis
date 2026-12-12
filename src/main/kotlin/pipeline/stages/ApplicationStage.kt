@@ -108,6 +108,7 @@ class ApplicationStage(
             // whether a declaration-owned bundle is accepted on the last session.
             "declaration_annotations" to ctx.config.repair.declarationAnnotations.name.lowercase(),
             "max_checker_invocations" to ctx.config.agent.maxCheckerInvocations,
+            "restrict_imports" to ctx.config.application.restrictImports,
         ) + if (coverageMode == CoverageGateMode.OFF) {
             emptyMap()
         } else {
@@ -287,7 +288,10 @@ class ApplicationStage(
                 worktree, changed, StageName.APPLICATION, true, true,
                 ctx.productionRoots, ctx.testRoots
             )
-            val astAudit = AstGuard.validate(worktree, changed, lattice, true, policy)
+            val astAudit = AstGuard.validate(
+                worktree, changed, lattice, true, policy,
+                restrictImports = ctx.config.application.restrictImports
+            )
             if (!pathAudit.valid || !astAudit.valid) {
                 appendViolationEvents(ctx, guardrailEvents, attempt, "filesystem_guard", pathAudit.violations)
                 appendViolationEvents(ctx, guardrailEvents, attempt, "ast_gate", astAudit.violations)

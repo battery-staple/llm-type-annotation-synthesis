@@ -124,7 +124,7 @@ class AstGuardTest {
     }
 
     @Test
-    fun `unauthorized import is rejected`() {
+    fun `unauthorized import is allowed by default and rejected when restrictImports is enabled`() {
         val dir = repoWith(mapOf(fooPath to baselineFoo))
         modify(dir, fooPath, """
             package com.example;
@@ -138,15 +138,92 @@ class AstGuardTest {
             }
         """.trimIndent())
 
-        val result = AstGuard.validate(
+        val defaultResult = AstGuard.validate(
             dir, listOf(ChangedPath("M", fooPath)), lattice()
         )
+        assertTrue(defaultResult.valid, "new import should be allowed by default, got: ${defaultResult.violations}")
 
-        assertTrue(!result.valid, "unauthorized import must be rejected")
-        assertTrue(
-            result.violations.any { it.category == GuardrailViolationCategory.EXECUTABLE_EDIT },
-            "expected EXECUTABLE_EDIT, got: ${result.violations}"
+        val restrictedResult = AstGuard.validate(
+            dir, listOf(ChangedPath("M", fooPath)), lattice(),
+            restrictImports = true
         )
+        assertTrue(!restrictedResult.valid, "unauthorized import must be rejected when restrictImports=true")
+        assertTrue(
+            restrictedResult.violations.any { it.category == GuardrailViolationCategory.EXECUTABLE_EDIT },
+            "expected EXECUTABLE_EDIT, got: ${restrictedResult.violations}"
+        )
+    }
+
+    @Test
+    fun `explicit import shadowing an allowlisted wildcard qualifier is rejected`() {
+        val dir = repoWith(mapOf(fooPath to baselineFoo))
+        modify(dir, fooPath, """
+            package com.example;
+
+            import com.example.qual.*;
+            import com.other.Positive;
+
+            public class Foo {
+                public @Positive int inc(int x) {
+                    return x + 1;
+                }
+            }
+        """.trimIndent())
+
+        val result = AstGuard.validate(dir, listOf(ChangedPath("M", fooPath)), lattice())
+        assertTrue(!result.valid, "shadowed non-allowlisted @Positive must be rejected")
+        assertTrue(
+            result.violations.any { it.message.contains("com.other.Positive") },
+            "expected violation naming com.other.Positive, got: ${result.violations}"
+        )
+    }
+
+    @Test
+    fun `expanding var to an annotated explicit type passes while changing an explicit type fails`() {
+        val varBaseline = """
+            package com.example;
+
+            import java.util.List;
+
+            public class Foo {
+                record Pair(String first, List<String> second) {}
+
+                public String work(Object obj) {
+                    var msg = "hello";
+                    if (obj instanceof Pair(var a, var b)) {
+                        return msg + a + b.size();
+                    }
+                    return msg;
+                }
+            }
+        """.trimIndent()
+        val dir = repoWith(mapOf(fooPath to varBaseline))
+        modify(dir, fooPath, """
+            package com.example;
+
+            import com.example.qual.Positive;
+            import java.util.List;
+
+            public class Foo {
+                record Pair(String first, List<String> second) {}
+
+                public String work(Object obj) {
+                    @Positive String msg = "hello";
+                    if (obj instanceof Pair(var a, List<@Positive String> b)) {
+                        return msg + a + b.size();
+                    }
+                    return msg;
+                }
+            }
+        """.trimIndent())
+
+        val expanded = AstGuard.validate(dir, listOf(ChangedPath("M", fooPath)), lattice())
+        assertTrue(expanded.valid, "expanding var to an explicit annotated type must pass, got: ${expanded.violations}")
+
+        // Changing an already-explicit type (String -> Object) must still be rejected.
+        modify(dir, fooPath, varBaseline.replace("public String work(Object obj)", "public Object work(Object obj)"))
+        val explicitChange = AstGuard.validate(dir, listOf(ChangedPath("M", fooPath)), lattice())
+        assertTrue(!explicitChange.valid, "changing an explicit type must still be rejected")
     }
 
     @Test

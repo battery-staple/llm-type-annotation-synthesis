@@ -113,6 +113,10 @@ application:
   # hides the targets, writes no audit, and imposes no constraint — the
   # application prompt and cache key match the pre-coverage pipeline.
   coverage_gate: "enforce"
+  # When true, application may only add imports from lattice qualifier packages
+  # and org.checkerframework.*. Default false so agents can import types needed
+  # when expanding `var` declarations to attach type annotations.
+  restrict_imports: false
 
 checker:
   processor: "org.checkerframework.common.subtyping.SubtypingChecker"

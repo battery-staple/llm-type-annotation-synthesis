@@ -426,6 +426,18 @@ class CacheKeySampleIdentityTest {
     }
 
     @Test
+    fun `restrictImports forks application cache key`() {
+        val base = ProjectConfig()
+        val restricted = base.copy(application = base.application.copy(restrictImports = true))
+        val application = ApplicationStage(noopAgent, noopRunner)
+        val appInput = ApplicationInput(ApplicationTarget(parent, File("/nonexistent/application")), lattice())
+        assertNotEquals(
+            application.computeCacheKey(context(0, config = base), appInput),
+            application.computeCacheKey(context(0, config = restricted), appInput),
+        )
+    }
+
+    @Test
     fun `key primitive honours includeSampleIdentity`() {
         val fields = mapOf("example" to 1)
         val withSeed0 = CacheKeys.compute(context(sampleIndex = 0), StageName.SYNTHESIS, fields, emptyList(), emptyMap(), null)

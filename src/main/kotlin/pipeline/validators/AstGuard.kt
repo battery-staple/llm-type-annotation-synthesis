@@ -28,6 +28,7 @@ import com.github.javaparser.ast.expr.UnaryExpr
 import com.github.javaparser.ast.stmt.BlockStmt
 import com.github.javaparser.ast.stmt.ExpressionStmt
 import com.github.javaparser.ast.type.Type
+import com.github.javaparser.ast.type.VarType
 import java.io.File
 import pipeline.cas.ChangedPath
 import pipeline.config.EffectiveFreedomPolicy
@@ -160,6 +161,7 @@ object AstGuard {
         lattice: SynthesizedLattice,
         allowPackageInfoAddition: Boolean = true,
         policy: EffectiveFreedomPolicy = restrictivePolicy,
+        restrictImports: Boolean = false,
     ): AstAuditResult {
         ensureLanguageLevel()
         val effectivePolicy = policy
@@ -268,7 +270,9 @@ object AstGuard {
                 continue
             }
 
-            checkAddedImports(original, modified, qualifierPackages, relPath, violations, guardsEnabled)
+            if (restrictImports) {
+                checkAddedImports(original, modified, qualifierPackages, relPath, violations, guardsEnabled)
+            }
             checkAddedAnnotations(original, modified, allowedNames, relPath, violations)
             checkContractPositions(modified, allowedNames, relPath, violations)
             checkContractSemantics(modified, allowedNames, contractLattice, relPath, violations)
@@ -278,6 +282,7 @@ object AstGuard {
 
             val strippedOriginal = stripForComparison(original, allowedNames, guardsEnabled)
             val strippedModified = stripForComparison(modified, allowedNames, guardsEnabled)
+            alignVarExpansions(strippedOriginal, strippedModified)
             if (normalize(strippedOriginal.toString()) != normalize(strippedModified.toString())) {
                 violations += AstViolation(
                     GuardrailViolationCategory.EXECUTABLE_EDIT, relPath, null,
@@ -456,13 +461,12 @@ object AstGuard {
         val written = annotation.nameAsString.replace(Regex("\\s+"), "")
         if ('.' in written) return written
 
-        val imports = cu.imports.map { it.nameAsString }
-        imports.firstOrNull { imported ->
-            imported.substringAfterLast('.') == written && imported in allowedNames
-        }?.let { return it }
+        cu.imports.firstOrNull { imp ->
+            !imp.isAsterisk && !imp.isStatic && imp.nameAsString.substringAfterLast('.') == written
+        }?.let { return it.nameAsString }
 
-        imports.filter { it.endsWith(".*") }
-            .map { it.removeSuffix(".*") }
+        cu.imports.filter { it.isAsterisk && !it.isStatic }
+            .map { it.nameAsString }
             .firstOrNull { pkg -> "$pkg.$written" in allowedNames }
             ?.let { pkg -> return "$pkg.$written" }
 
@@ -800,6 +804,26 @@ object AstGuard {
                 }
         }
         return copy
+    }
+
+    /**
+     * Allows expanding `var` (e.g., on local variables, record patterns, or
+     * lambda parameters) into an explicit type so the agent can attach type
+     * annotations that Java syntax forbids on `var`. Any other structural
+     * difference is preserved and caught by the comparison.
+     */
+    private fun alignVarExpansions(original: Node, modified: Node) {
+        if (original is VarType && modified is Type) {
+            modified.replace(VarType())
+            return
+        }
+        if (original::class != modified::class) return
+        val origChildren = original.childNodes
+        val modChildren = modified.childNodes
+        if (origChildren.size != modChildren.size) return
+        for (i in origChildren.indices) {
+            alignVarExpansions(origChildren[i], modChildren[i])
+        }
     }
 
     private fun isStrippable(
