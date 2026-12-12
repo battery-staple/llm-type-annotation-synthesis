@@ -103,9 +103,9 @@ internal class Runners(
     section: pipeline.config.BuildSection,
     source: String,
     target: String,
-    backend: ExecutionBackend = LocalBackend()
+    backend: ExecutionBackend = LocalBackend(),
+    builds: Semaphore = Semaphore(config.concurrency.builds)
 ) {
-    private val builds = Semaphore(config.concurrency.builds)
     val build = GradleBuildRunner(config, section, source, target, builds, backend = backend)
     val preflight = GradleBuildRunner(config, section, source, target, builds, PREFLIGHT_GRADLE_ARGS, backend)
 }
@@ -131,27 +131,30 @@ private fun buildOrchestrator(
     db: SQLiteDatabaseManager,
     cas: CasEngine,
     stopAfter: StageName? = null,
-    agentSandbox: DockerAgentSandbox? = null
+    agentSandbox: DockerAgentSandbox? = null,
+    agentRunner: CoroutineOpenCodeRunner? = null,
+    javac: JavacRunner = JavacRunner()
 ): PipelineOrchestrator {
     val buildRunner = runners.build
-    val openCodeDb = OpenCodeDb.prepare()
-    val agentRunner = CoroutineOpenCodeRunner(
-        databasePath = openCodeDb?.absolutePath,
-        concurrency = Semaphore(config.concurrency.agents),
-        sandbox = agentSandbox
-    )
-    val javac = JavacRunner()
+    val resolvedAgentRunner = agentRunner ?: run {
+        val openCodeDb = OpenCodeDb.prepare()
+        CoroutineOpenCodeRunner(
+            databasePath = openCodeDb?.absolutePath,
+            concurrency = Semaphore(config.concurrency.agents),
+            sandbox = agentSandbox
+        )
+    }
     return PipelineOrchestrator(
         ingestion = IngestionStage(buildRunner),
         triage = ManifestTriageStage(buildRunner),
-        synthesis = SynthesisStage(agentRunner, javac),
-        application = ApplicationStage(agentRunner, buildRunner),
-        repair = RepairStage(agentRunner, buildRunner),
+        synthesis = SynthesisStage(resolvedAgentRunner, javac),
+        application = ApplicationStage(resolvedAgentRunner, buildRunner),
+        repair = RepairStage(resolvedAgentRunner, buildRunner),
         verification = VerificationStage(buildRunner),
         cas = cas,
         database = db,
         config = config,
-        automatedTriage = AutomatedTriageStage(OpenCodeSingleShotLlmClient(agentRunner = agentRunner), buildRunner),
+        automatedTriage = AutomatedTriageStage(OpenCodeSingleShotLlmClient(agentRunner = resolvedAgentRunner), buildRunner),
         stopAfter = stopAfter,
         preflight = PreflightStage(runners.preflight, javac)
     )
@@ -196,15 +199,36 @@ class InitCommand : CliktCommand(name = "init", help = "Initialize the SQLite da
     }
 }
 
-class RunCommand : CliktCommand(name = "run", help = "Run the end-to-end pipeline for one curated benchmark or crawl a repository") {
+internal fun validateRunSelection(
+    benchmark: String?,
+    allBenchmarks: Boolean,
+    jobs: Int?,
+    mode: pipeline.stages.TriageMode
+) {
+    if (benchmark != null && allBenchmarks) {
+        throw UsageError("Specify either --benchmark or --all, not both")
+    }
+    if (benchmark == null && !allBenchmarks) {
+        throw UsageError("Must specify either --benchmark or --all")
+    }
+    if (allBenchmarks && mode != pipeline.stages.TriageMode.MANIFEST) {
+        throw UsageError("--all is only available in manifest mode")
+    }
+    if (jobs != null && mode != pipeline.stages.TriageMode.CRAWLER && !allBenchmarks) {
+        throw UsageError("--jobs is only available in crawler mode or with --all")
+    }
+}
+
+class RunCommand : CliktCommand(name = "run", help = "Run the end-to-end pipeline for curated benchmark(s) or crawl a repository") {
     private val configPath by option("--config", help = "Path to project_config.yaml").required()
-    private val benchmark by option("--benchmark", help = "Benchmark id from benchmarks.yaml").required()
+    private val benchmark by option("--benchmark", help = "Benchmark id from benchmarks.yaml (or repo id in crawler mode)")
+    private val allBenchmarks by option("--all", help = "Run all benchmarks in the manifest in parallel (manifest mode only)").flag()
     private val seed by option("--seed", help = "Deterministic sample seed / sample index").int().default(0)
     private val model by option("--model", help = "Override the configured model for every stage")
     private val triageMode by option("--triage-mode", help = "Override triage.mode (manifest | crawler)")
     private val depth by option("--depth", help = "Override triage.depth (number of commits to crawl in crawler mode)").int()
     private val limit by option("--limit", help = "Override triage.limit (maximum verified samples sent to downstream stages)").int()
-    private val jobs by option("--jobs", help = "Override triage.jobs (concurrent crawler commits; must be >= 1)").int()
+    private val jobs by option("--jobs", help = "Override triage.jobs (concurrent crawler commits or --all manifest benchmarks; must be >= 1)").int()
     private val agentJobs by option("--agent-jobs", help = "Maximum concurrent agent/LLM calls (must be >= 1)").int()
     private val buildJobs by option("--build-jobs", help = "Maximum concurrent Gradle invocations (must be >= 1)").int()
     private val backendOption by option("--backend", help = "Override execution.backend (local | docker)")
@@ -244,14 +268,15 @@ class RunCommand : CliktCommand(name = "run", help = "Run the end-to-end pipelin
             if (jobs != null && jobs!! < 1) throw UsageError("--jobs must be at least 1")
             if (agentJobs != null && agentJobs!! < 1) throw UsageError("--agent-jobs must be at least 1")
             if (buildJobs != null && buildJobs!! < 1) throw UsageError("--build-jobs must be at least 1")
+            val resolvedMode = triageMode?.let { raw ->
+                when (raw.lowercase()) {
+                    "manifest" -> pipeline.stages.TriageMode.MANIFEST
+                    "crawler" -> pipeline.stages.TriageMode.CRAWLER
+                    else -> throw UsageError("Invalid --triage-mode '$raw'; expected 'manifest' or 'crawler'")
+                }
+            } ?: updated.triage.mode
+            validateRunSelection(benchmark, allBenchmarks, jobs, resolvedMode)
             if (triageMode != null || depth != null || limit != null || jobs != null) {
-                val resolvedMode = triageMode?.let { raw ->
-                    when (raw.lowercase()) {
-                        "manifest" -> pipeline.stages.TriageMode.MANIFEST
-                        "crawler" -> pipeline.stages.TriageMode.CRAWLER
-                        else -> throw UsageError("Invalid --triage-mode '$raw'; expected 'manifest' or 'crawler'")
-                    }
-                } ?: updated.triage.mode
                 updated = updated.copy(
                     triage = updated.triage.copy(
                         mode = resolvedMode,
@@ -260,9 +285,6 @@ class RunCommand : CliktCommand(name = "run", help = "Run the end-to-end pipelin
                         jobs = jobs ?: updated.triage.jobs
                     )
                 )
-                if (jobs != null && resolvedMode != pipeline.stages.TriageMode.CRAWLER) {
-                    throw UsageError("--jobs is only available in crawler mode")
-                }
             }
             if (agentJobs != null || buildJobs != null) updated = updated.copy(concurrency = updated.concurrency.copy(
                 agents = agentJobs ?: updated.concurrency.agents, builds = buildJobs ?: updated.concurrency.builds
@@ -286,10 +308,11 @@ class RunCommand : CliktCommand(name = "run", help = "Run the end-to-end pipelin
                     .onFailure { System.err.println("Could not mark interrupted runs: $it") }
             }, "mark-runs-interrupted"))
             if (config.triage.mode == pipeline.stages.TriageMode.CRAWLER) {
+                val selectedBenchmark = requireNotNull(benchmark)
                 val crawlerFile = File(config.triage.reposFile)
                 val targets = pipeline.config.CrawlerManifestLoader.load(crawlerFile, config)
-                val target = pipeline.config.CrawlerManifestLoader.resolve(targets, benchmark)
-                    ?: error("Repo '$benchmark' not found in ${crawlerFile.path}; known ids: ${targets.joinToString { it.benchmarkId.canonical }}")
+                val target = pipeline.config.CrawlerManifestLoader.resolve(targets, selectedBenchmark)
+                    ?: error("Repo '$selectedBenchmark' not found in ${crawlerFile.path}; known ids: ${targets.joinToString { it.benchmarkId.canonical }}")
                 checkRepoClean(File(target.repoUrl))
                 val runners = Runners(config, target.build, target.sourceCompatibility, target.targetCompatibility, backend)
                 val orchestrator = buildOrchestrator(config, runners, db, cas, stopAfterStage, agentSandbox)
@@ -298,13 +321,46 @@ class RunCommand : CliktCommand(name = "run", help = "Run the end-to-end pipelin
             } else {
                 val manifestFile = File(config.triage.manifestFile)
                 val entries = BenchmarkManifestLoader.load(manifestFile, config)
-                val entry = BenchmarkManifestLoader.resolve(entries, benchmark)
-                    ?: error("Benchmark '$benchmark' not found in ${manifestFile.path}; known ids: ${entries.joinToString { it.benchmarkId.canonical }}")
-                checkRepoClean(File(entry.repoUrl))
-                val runners = Runners(config, entry.build, entry.sourceCompatibility, entry.targetCompatibility, backend)
-                val orchestrator = buildOrchestrator(config, runners, db, cas, stopAfterStage, agentSandbox)
-                val outcome = orchestrator.runSingleSample(entry, seed)
-                printOutcome(outcome)
+                if (allBenchmarks) {
+                    require(entries.isNotEmpty()) { "No benchmarks found in ${manifestFile.path}" }
+                    entries.map { File(it.repoUrl) }
+                        .distinctBy { runCatching { it.canonicalPath }.getOrDefault(it.absolutePath) }
+                        .forEach { checkRepoClean(it) }
+                    val sharedBuilds = Semaphore(config.concurrency.builds)
+                    val openCodeDb = OpenCodeDb.prepare()
+                    val sharedAgentRunner = CoroutineOpenCodeRunner(
+                        databasePath = openCodeDb?.absolutePath,
+                        concurrency = Semaphore(config.concurrency.agents),
+                        sandbox = agentSandbox
+                    )
+                    val sharedJavac = JavacRunner()
+                    val outcomes = runManifestBatch(
+                        entries = entries,
+                        sampleSeed = seed,
+                        jobs = config.triage.jobs,
+                        evalReposDir = config.paths.evalRepos(),
+                        orchestratorFor = { entry ->
+                            val runners = Runners(
+                                config, entry.build, entry.sourceCompatibility, entry.targetCompatibility,
+                                backend, sharedBuilds
+                            )
+                            buildOrchestrator(
+                                config, runners, db, cas, stopAfterStage, agentSandbox,
+                                agentRunner = sharedAgentRunner, javac = sharedJavac
+                            )
+                        }
+                    )
+                    outcomes.forEach { printOutcome(it) }
+                } else {
+                    val selectedBenchmark = requireNotNull(benchmark)
+                    val entry = BenchmarkManifestLoader.resolve(entries, selectedBenchmark)
+                        ?: error("Benchmark '$selectedBenchmark' not found in ${manifestFile.path}; known ids: ${entries.joinToString { it.benchmarkId.canonical }}")
+                    checkRepoClean(File(entry.repoUrl))
+                    val runners = Runners(config, entry.build, entry.sourceCompatibility, entry.targetCompatibility, backend)
+                    val orchestrator = buildOrchestrator(config, runners, db, cas, stopAfterStage, agentSandbox)
+                    val outcome = orchestrator.runSingleSample(entry, seed)
+                    printOutcome(outcome)
+                }
             }
         }
     }

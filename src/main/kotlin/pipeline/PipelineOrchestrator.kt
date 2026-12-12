@@ -138,14 +138,21 @@ class PipelineOrchestrator(
         } }
     }
 
-    suspend fun runSingleSample(entry: BenchmarkEntry, sampleSeed: Int): PipelineRunOutcome {
-        val (runId, worktreeBase, baseCtx) = initRunContext(entry, sampleSeed)
+    suspend fun runSingleSample(
+        entry: BenchmarkEntry,
+        sampleSeed: Int,
+        batchId: String? = null,
+        resolvedMirror: File? = null
+    ): PipelineRunOutcome {
+        val (runId, worktreeBase, baseCtx) = initRunContext(entry, sampleSeed, batchId)
         try {
             val outcome = withRunHandling(runId) {
-                val worktree = stageOrDiscard(baseCtx, 1, ingestion, IngestionInput(entry.benchmarkId, entry.repoUrl, entry.commitHash, entry.parentHash))
-                    ?: return@withRunHandling finishDiscarded(runId, "triage preconditions failed during ingestion")
+                val worktree = stageOrDiscard(
+                    baseCtx, 1, ingestion,
+                    IngestionInput(entry.benchmarkId, entry.repoUrl, entry.commitHash, entry.parentHash, resolvedMirror)
+                ) ?: return@withRunHandling finishDiscarded(runId, "triage preconditions failed during ingestion")
                 stopIfDue(runId, StageName.INGESTION)?.let { return@withRunHandling it }
-                runPreflight(runId, baseCtx, entry, worktree, worktreeBase, listOf(entry.regressionTest.testClass))
+                runPreflight(runId, baseCtx, entry, worktree, worktreeBase, listOf(entry.regressionTest.testClass), resolvedMirror)
                     ?.let { return@withRunHandling it }
                 if (preflightEnabled) stopIfDue(runId, StageName.PREFLIGHT)?.let { return@withRunHandling it }
                 val sample = stageOrDiscard(
@@ -153,14 +160,14 @@ class PipelineOrchestrator(
                     ManifestTriageInput(entry.benchmarkId, worktree, entry.regressionTest, entry.testPatchFile)
                 ) ?: return@withRunHandling finishDiscarded(runId, "triage discarded the sample")
 
-                runDownstreamStages(runId, entry, sample, baseCtx, worktreeBase)
+                runDownstreamStages(runId, entry, sample, baseCtx, worktreeBase, resolvedMirror)
             }
-            cleanupCompletedRun(outcome, entry, worktreeBase)
+            cleanupCompletedRun(outcome, entry, worktreeBase, resolvedMirror)
             return outcome
         } finally {
             // Also covers the rethrow after transient-retry exhaustion, where
             // cleanupCompletedRun is never reached. Files stay for forensics.
-            unregisterRetainedRunWorktrees(runId, worktreeBase, resolveRunMirror(entry))
+            unregisterRetainedRunWorktrees(runId, worktreeBase, resolveRunMirror(entry, resolvedMirror))
         }
     }
 
@@ -934,3 +941,69 @@ class PipelineOrchestrator(
                 .joinToString("\n")
     }
 }
+
+/**
+ * Runs all manifest [entries] in parallel via [BatchScheduler] bounded by [jobs].
+ *
+ * Pre-resets [BenchmarkCheckoutGuard] and pre-ensures one Git mirror per distinct
+ * repository before scheduling any concurrent work, and constructs per-entry
+ * orchestrators upfront so one-time initialization (such as transcript sweeping)
+ * finishes before any live run begins.
+ */
+internal suspend fun runManifestBatch(
+    entries: List<BenchmarkEntry>,
+    sampleSeed: Int,
+    jobs: Int,
+    evalReposDir: File,
+    orchestratorFor: (BenchmarkEntry) -> PipelineOrchestrator,
+    ensureMirror: (repoUrl: String, evalReposDir: File, repoName: String) -> File = Git::ensureMirror
+): List<PipelineRunOutcome> {
+    if (entries.isEmpty()) return emptyList()
+    val batchId = UUID.randomUUID().toString()
+
+    entries.map { File(it.repoUrl) }
+        .distinctBy { runCatching { it.canonicalPath }.getOrDefault(it.absolutePath) }
+        .forEach { checkoutDir ->
+            BenchmarkCheckoutGuard.reset(checkoutDir, contaminationScopeFor(checkoutDir))
+        }
+
+    val mirrorsByRepo = entries.map { it.repoUrl }.distinct().associateWith { repoUrl ->
+        val repoName = File(repoUrl).name.removeSuffix(".git")
+        ensureMirror(repoUrl, evalReposDir, repoName)
+    }
+
+    val prepared = entries.map { entry -> entry to orchestratorFor(entry) }
+
+    val results = BatchScheduler(jobs).run(prepared) { (entry, orchestrator) ->
+        orchestrator.runSingleSample(
+            entry = entry,
+            sampleSeed = sampleSeed,
+            batchId = batchId,
+            resolvedMirror = mirrorsByRepo.getValue(entry.repoUrl)
+        )
+    }
+    return results.mapIndexed { index, item ->
+        when (item) {
+            is BatchItem.Completed -> item.value
+            is BatchItem.Failed -> {
+                val entry = entries[index]
+                logger.error(item.error) { "Manifest benchmark '${entry.benchmarkId.canonical}' failed" }
+                val id = RunId(UUID.randomUUID().toString())
+                PipelineRunOutcome(
+                    runId = id,
+                    result = VerificationResult(
+                        verdict = EvalVerdict.VERIFICATION_MISSING,
+                        regressionTestPassed = null,
+                        originalTestsPassed = null,
+                        remainingCheckerErrors = null,
+                        testResultsXml = null,
+                        suiteResultsXml = null,
+                        verificationSummaryFile = File("verification-missing-$id.md")
+                    ),
+                    haltMessage = item.error.message
+                )
+            }
+        }
+    }
+}
+
