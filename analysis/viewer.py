@@ -11,6 +11,7 @@ import os
 import re
 import sqlite3
 import subprocess
+import sys
 from functools import lru_cache
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1645,38 +1646,41 @@ class ViewerHandler(BaseHTTPRequestHandler):
         # Keep stdout clean unless debugging
         pass
 
+    def _send_body(self, body: bytes, content_type: str, status: int) -> None:
+        # A browser may close the connection mid-response (reload, navigate
+        # away, aborted poll); writes/flushes then raise BrokenPipeError /
+        # ConnectionResetError. That is not a server error: swallow it and
+        # close so no traceback (or failed error-response) follows.
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
+
     def send_json(self, payload: Any, status: int = HTTPStatus.OK) -> None:
         body = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(body)
+        self._send_body(body, "application/json; charset=utf-8", status)
 
     def send_text(self, text: str, content_type: str = "text/plain; charset=utf-8", status: int = HTTPStatus.OK) -> None:
         body = text.encode("utf-8", errors="replace")
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(body)
+        self._send_body(body, content_type, status)
 
     def send_static_file(self, rel_path: str) -> None:
         clean = rel_path.lstrip("/") or "index.html"
         target = (STATIC_DIR / clean).resolve()
         if not target.is_relative_to(STATIC_DIR.resolve()) or not target.is_file():
-            self.send_error(HTTPStatus.NOT_FOUND, "Not found")
+            try:
+                self.send_error(HTTPStatus.NOT_FOUND, "Not found")
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                self.close_connection = True
             return
         mime, _ = mimetypes.guess_type(str(target))
         content = target.read_bytes()
-        self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", f"{mime or 'application/octet-stream'}; charset=utf-8")
-        self.send_header("Content-Length", str(len(content)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(content)
+        self._send_body(content, f"{mime or 'application/octet-stream'}; charset=utf-8", HTTPStatus.OK)
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
@@ -1822,10 +1826,29 @@ class ViewerHandler(BaseHTTPRequestHandler):
                 return
 
             self.send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
         except FileNotFoundError as exc:
             self.send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
         except Exception as exc:
-            self.send_json({"error": f"{type(exc).__name__}: {exc}"}, HTTPStatus.INTERNAL_SERVER_ERROR)
+            # _send_body swallows disconnects, but guard anyway: never let a
+            # failed error-response raise a second traceback.
+            try:
+                self.send_json({"error": f"{type(exc).__name__}: {exc}"}, HTTPStatus.INTERNAL_SERVER_ERROR)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                self.close_connection = True
+
+
+class ViewerServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        # Last line of defence: socketserver would otherwise print a full
+        # traceback for a client that simply went away mid-response.
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+            return
+        super().handle_error(request, client_address)
 
 
 def main() -> None:
@@ -1853,7 +1876,7 @@ def main() -> None:
         },
     )
 
-    server = ThreadingHTTPServer((args.bind, args.port), handler_cls)
+    server = ViewerServer((args.bind, args.port), handler_cls)
     print(f"Pipeline Run Viewer listening on http://{args.bind}:{args.port}")
     print(f"  DB:        {args.db}")
     print(f"  CAS cache: {args.cache_dir}")
