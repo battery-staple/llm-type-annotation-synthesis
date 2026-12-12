@@ -86,8 +86,10 @@ Any contributor or autonomous agent working in this repository should adhere to 
     `3ac20f9c`) and supplies its missing regression test through `test_patch`,
     `cmsx-cli-token-authenticated-user`, which pins `3098c5d3` (parent
     `909f9dc3`) and keeps the commit's own `GenerateTokenForCLITest` update,
-    and `cmsx-3e06102a`, which pins the iCal date/description fix `3e06102a`
-    (parent `5420ef09`) and keeps the commit's own `ICSFactoryTest` update.
+    `cmsx-3e06102a`, which pins the iCal date/description fix `3e06102a`
+    (parent `5420ef09`) and keeps the commit's own `ICSFactoryTest` update,
+    and `cmsx-31291407`, which pins the scientific-notation fix `31291407f`
+    (parent `fe833c9d`) and keeps the commit's own `StringUtilTest` update.
     CMSX uses a flat layout, so all CMSX entries declare
     `production_roots: ["src"]` and `test_roots: ["test", "regression/src"]`
     (see "CMSX benchmark" below).
@@ -470,6 +472,13 @@ Run it (from the repository root, after `./gradlew installDist`):
   `ICSFactoryTest#buildAssignmentsICS_createsCorrectAllDayEvent` fails on
   parent `5420ef09` (expected `20230715` but was `20230714`) and passes on
   `3e06102a`.
+- `cmsx-31291407` turns `31291407f` ("Numerical fields and scientific notation
+  (#3098)") into a curated benchmark. `StringUtil.parseFloat` rejected valid
+  scientific notation such as `1e2` through a blanket letter check; it now
+  delegates to `Float.parseFloat` while rejecting non-finite results. The
+  commit already adds `StringUtilTest#parseFloatTest`, so triage derives the
+  test patch from the commit. The test was verified manually: it fails on
+  parent `fe833c9d` (NumberFormatException on `1e2`) and passes on `31291407f`.
 - Crawler mode has a parallel per-commit scheduler, a hard downstream gate,
   finite child-process timeouts, and lifecycle-aware cleanup. `--depth` must
   be raised explicitly for large crawls; `--limit` gates downstream work, not
