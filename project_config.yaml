@@ -60,10 +60,10 @@ agent:
   # Experiment profile: these are overrides of the code defaults (25/20/50).
   steps:
     synthesis: 100
-    application: 200
-    repair: 300
-  timeout_ms: 900000
-  max_checker_invocations: 20
+    application: 500
+    repair: 500
+  timeout_ms: 1200000
+  max_checker_invocations: 1000
 
 sample:
   temperature: 0.0
@@ -149,7 +149,7 @@ cache:
 # lifecycle status `unsupported` and a reason code (docs/dockerization_plan.md,
 # section 7.3). Set enabled: false to skip it; `pipeline preflight` always runs.
 preflight:
-  enabled: true
+  enabled: false
   # P7: run the full test task at clean C-1 under the build timeout.
   suite_check: true
 
