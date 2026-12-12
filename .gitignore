@@ -24,3 +24,5 @@ eval-repos/*.git/
 # Ad-hoc synthesis artifacts from manual runs
 placement_guide.md
 custom_quals_src/
+
+report/out/
