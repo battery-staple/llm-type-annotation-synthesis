@@ -208,22 +208,7 @@ Your, Paper}
 \maketitle
 
 \section{Introduction}
-ACM's consolidated article template, introduced in 2017, provides a
-consistent \LaTeX\ style for use across ACM publications, and
-incorporates accessibility and metadata-extraction functionality
-necessary for future Digital Library endeavors. Numerous ACM and
-SIG-specific \LaTeX\ templates have been examined, and their unique
-features incorporated into this single new template.
-
-If you are new to publishing with ACM, this document is a valuable
-guide to the process of preparing your work for publication. If you
-have published with ACM before, this document provides insight and
-instruction into more recent changes to the article template.
-
-The ``\verb|acmart|'' document class can be used to prepare articles
-for any ACM publication --- conference or journal, and for any stage
-of publication, from review to final ``camera-ready'' copy, to the
-author's own version, with {\itshape very} few changes to the source.
+Programming languages with strong type systems offer safety guarantees that others cannot, preventing a wide class of errors from ever being raised at runtime. A well-known example is Kotlin's null-safety, a simple type system feature that statically prevents null pointer exceptions, often dubbed "The Billion-Dollar Mistake" for its pervasiveness and destructiveness in Java codebases \cite{Kotlin_Help}. Another example is Rust,
 
 \section{Template Overview}
 As noted in the introduction, the ``\verb|acmart|'' document class can
@@ -509,19 +494,6 @@ inline, numbered or non-numbered display.  Each of the three are
 discussed in the next sections.
 
 \subsection{Inline (In-text) Equations}
-A formula that appears in the running text is called an inline or
-in-text formula.  It is produced by the \textbf{math} environment,
-which can be invoked with the usual
-\texttt{{\char'134}begin\,\ldots{\char'134}end} construction or with
-the short form \texttt{\$\,\ldots\$}. You can use any of the symbols
-and structures, from $\alpha$ to $\omega$, available in
-\LaTeX~\cite{Lamport:LaTeX}; this section will simply show a few
-examples of in-text equations in context. Notice how this equation:
-\begin{math}
-  \lim_{n\rightarrow \infty}x=0
-\end{math},
-set here in in-line math style, looks slightly different when
-set in display style.  (See next section).
 
 \subsection{Display Equations}
 A numbered display equation---one set off by vertical space from the
@@ -629,39 +601,6 @@ command in the {\bfseries preamble} (before the command
   \citestyle{acmauthoryear}
 \end{verbatim}
 
-Some examples.  A paginated journal article \cite{Abril07}, an
-enumerated journal article \cite{Cohen07}, a reference to an entire
-issue \cite{JCohen96}, a monograph (whole book) \cite{Kosiur01}, a
-monograph/whole book in a series (see 2a in spec. document)
-\cite{Harel79}, a divisible-book such as an anthology or compilation
-\cite{Editor00} followed by the same example, however we only output
-the series if the volume number is given \cite{Editor00a} (so
-Editor00a's series should NOT be present since it has no vol. no.),
-a chapter in a divisible book \cite{Spector90}, a chapter in a
-divisible book in a series \cite{Douglass98}, a multi-volume work as
-book \cite{Knuth97}, a couple of articles in a proceedings (of a
-conference, symposium, workshop for example) (paginated proceedings
-article) \cite{Andler79, Hagerup1993}, a proceedings article with
-all possible elements \cite{Smith10}, an example of an enumerated
-proceedings article \cite{VanGundy07}, an informally published work
-\cite{Harel78}, a couple of preprints \cite{Bornmann2019,
-AnzarootPBM14}, a doctoral dissertation \cite{Clarkson85}, a
-master's thesis: \cite{anisi03}, an online document / world wide web
-resource \cite{Thornburg01, Ablamowicz07, Poker06}, a video game
-(Case 1) \cite{Obama08} and (Case 2) \cite{Novak03} and \cite{Lee05}
-and (Case 3) a patent \cite{JoeScientist001}, work accepted for
-publication \cite{rous08}, 'YYYYb'-test for prolific author
-\cite{SaeediMEJ10} and \cite{SaeediJETC10}. Other cites might
-contain 'duplicate' DOI and URLs (some SIAM articles)
-\cite{Kirschmer:2010:AEI:1958016.1958018}. Boris / Barbara Beeton:
-multi-volume works as books \cite{MR781536} and \cite{MR781537}. A
-presentation~\cite{Reiser2014}. An article under
-review~\cite{Baggett2025}. A
-couple of citations with DOIs:
-\cite{2004:ITE:1009386.1010128,Kirschmer:2010:AEI:1958016.1958018}. Online
-citations: \cite{TUGInstmem, Thornburg01, CTANacmart}.
-Artifacts: \cite{R} and \cite{UMassCitations}.
-
 \section{Acknowledgments}
 
 Identification of funding sources and other support, and thanks to
@@ -747,6 +686,7 @@ in this statement.
 %%
 %% The next two lines define the bibliography style to be used, and
 %% the bibliography file.
+\nocite{Kavukcuoglu_2026}
 \bibliographystyle{ACM-Reference-Format}
 \bibliography{sample-base}
 

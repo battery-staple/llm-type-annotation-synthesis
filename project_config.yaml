@@ -27,7 +27,7 @@ concurrency:
 # `backoff_ms` is the exponential base: base << attempt gives 2s, 4s, 8s...
 # `attempts: 1` disables retries (one execution per stage).
 stage:
-  attempts: 3
+  attempts: 1
   backoff_ms: 1000
 
 paths:
@@ -50,11 +50,11 @@ guardrails:
 model:
   # The pipeline seeds its isolated OpenCode DB with the global account and
   # credential rows, so opencode-go/* routes resolve normally.
-  default: "opencode-go/hy4-flash-free"
-  triage: "opencode-go/hy4-flash-free"
-  synthesis: "opencode-go/hy4-flash-free"
-  application: "opencode-go/hy4-flash-free"
-  repair: "opencode-go/hy4-flash-free"
+  default: "opencode-go/deepseek-v4.1-flash"
+  triage: "opencode-go/deepseek-v4.1-flash"
+  synthesis: "opencode-go/deepseek-v4.1-flash"
+  application: "opencode-go/deepseek-v4.1-flash"
+  repair: "opencode-go/deepseek-v4.1-flash"
 
 agent:
   # Experiment profile: these are overrides of the code defaults (25/20/50).
@@ -100,12 +100,12 @@ synthesis:
   builtin_checker: "org.checkerframework.checker.nullness.NullnessChecker"
   # Agent sessions (feedback rounds) per stage execution. Each failed session
   # gets the validation problems appended to the next session's prompt.
-  retry_sessions: 3
+  retry_sessions: 2
 
 # Agent sessions (feedback rounds) per application stage execution. Rejected
 # edits are reset and the next session re-applies annotations from clean C-1.
 application:
-  retry_sessions: 3
+  retry_sessions: 2
   # Coverage gate over the members the defect-fix production diff modified.
   # "enforce" reveals the targets and rejects a placement that reaches none of
   # them (the failure mode behind cmsx-00b0d381); "warn" reveals the targets
@@ -130,7 +130,7 @@ repair:
   internet_access: false
   # Feedback turns per repair execution. The effective bound is
   # min(retry_turns, agent.max_checker_invocations).
-  retry_turns: 4
+  retry_turns: 2
 
 prompt:
   tell_non_triviality_error: false
