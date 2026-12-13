@@ -22,6 +22,11 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
+try:
+    from analysis.benchmark_tags import load_expected_results, sort_expected_result_keys
+except ImportError:
+    from benchmark_tags import load_expected_results, sort_expected_result_keys  # type: ignore[no-redef]
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 STATIC_DIR = Path(__file__).resolve().parent / "viewer"
 
@@ -1295,7 +1300,12 @@ def extract_key_config(config: dict[str, Any], run_row: dict[str, Any]) -> dict[
     }
 
 
-def fetch_runs_list(db_path: Path, transcripts_dir: Path | None = None) -> list[dict[str, Any]]:
+def fetch_runs_list(
+    db_path: Path,
+    transcripts_dir: Path | None = None,
+    manifest_path: Path | None = None,
+) -> list[dict[str, Any]]:
+    expected_results = load_expected_results(manifest_path or (REPO_ROOT / "benchmarks.yaml"))
     with connect_db(db_path) as conn:
         cols = {row["name"] for row in conn.execute("PRAGMA table_info(evaluation_runs)").fetchall()}
         preflight_cols = preflight_columns(conn)
@@ -1474,6 +1484,7 @@ def fetch_runs_list(db_path: Path, transcripts_dir: Path | None = None) -> list[
             retries = retry_by_run.get(run_id, {})
             r["stage_retries"] = retries.get("stage_retries", 0)
             r["final_stage_failures"] = retries.get("final_stage_failures", 0)
+            r["expected_result"] = expected_results.get(r.get("benchmark_id"))
             result.append(r)
         return result
 
@@ -1494,8 +1505,14 @@ def preflight_columns(conn: sqlite3.Connection) -> str:
 
 
 def fetch_run_detail(
-    db_path: Path, cache_dir: Path, logs_dir: Path, run_id: str, transcripts_dir: Path | None = None
+    db_path: Path,
+    cache_dir: Path,
+    logs_dir: Path,
+    run_id: str,
+    transcripts_dir: Path | None = None,
+    manifest_path: Path | None = None,
 ) -> dict[str, Any] | None:
+    expected_results = load_expected_results(manifest_path or (REPO_ROOT / "benchmarks.yaml"))
     with connect_db(db_path) as conn:
         preflight_cols = preflight_columns(conn)
         run_row = conn.execute(
@@ -1545,6 +1562,7 @@ def fetch_run_detail(
         config_snapshot = safe_json_loads(run.get("config_snapshot"), {}) or {}
         run["config_snapshot"] = config_snapshot
         run["key_config"] = extract_key_config(config_snapshot, run)
+        run["expected_result"] = expected_results.get(run.get("benchmark_id"))
         _reconcile_run_with_activity(run, conn, transcripts_dir)
 
         view_cols = table_columns(conn, "v_step_summaries")
@@ -1801,6 +1819,7 @@ def _fetch_run_detail_cached(
     cache_dir: str,
     logs_dir: str,
     transcripts_dir: str,
+    manifest_path: str,
     run_id: str,
     fingerprint: tuple[int, int, int],
 ) -> dict[str, Any]:
@@ -1812,6 +1831,7 @@ def _fetch_run_detail_cached(
         Path(logs_dir),
         run_id,
         Path(transcripts_dir) if transcripts_dir else None,
+        Path(manifest_path) if manifest_path else None,
     )
     if detail is None:
         raise _RunDetailNotFound()
@@ -1824,6 +1844,7 @@ def run_detail_for_request(
     logs_dir: Path,
     run_id: str,
     transcripts_dir: Path | None = None,
+    manifest_path: Path | None = None,
 ) -> dict[str, Any] | None:
     """Cached entry point used by ``/api/runs/<id>``.
 
@@ -1837,6 +1858,7 @@ def run_detail_for_request(
             str(cache_dir),
             str(logs_dir),
             str(transcripts_dir) if transcripts_dir is not None else "",
+            str(manifest_path) if manifest_path is not None else "",
             run_id,
             _run_detail_fingerprint(db_path),
         )
@@ -2074,6 +2096,7 @@ class ViewerHandler(BaseHTTPRequestHandler):
     cache_dir: Path
     logs_dir: Path
     transcripts_dir: Path
+    manifest_path: Path
 
     def log_message(self, format: str, *args: Any) -> None:
         # Keep stdout clean unless debugging
@@ -2146,7 +2169,11 @@ class ViewerHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/runs":
-                self.send_json({"runs": fetch_runs_list(self.db_path, self.transcripts_dir)})
+                tags = load_expected_results(self.manifest_path)
+                self.send_json({
+                    "runs": fetch_runs_list(self.db_path, self.transcripts_dir, self.manifest_path),
+                    "expected_result_values": sort_expected_result_keys(tags.values()),
+                })
                 return
 
             if path == "/api/telemetry":
@@ -2176,11 +2203,19 @@ class ViewerHandler(BaseHTTPRequestHandler):
                 if len(parts) == 1:
                     run_id = parts[0]
                     detail = run_detail_for_request(
-                        self.db_path, self.cache_dir, self.logs_dir, run_id, self.transcripts_dir
+                        self.db_path,
+                        self.cache_dir,
+                        self.logs_dir,
+                        run_id,
+                        self.transcripts_dir,
+                        self.manifest_path,
                     )
                     if detail is None:
                         self.send_json({"error": f"Run not found: {run_id}"}, HTTPStatus.NOT_FOUND)
                     else:
+                        if isinstance(detail.get("run"), dict):
+                            tags = load_expected_results(self.manifest_path)
+                            detail["run"]["expected_result"] = tags.get(detail["run"].get("benchmark_id"))
                         self.send_json(detail)
                     return
 
@@ -2303,6 +2338,11 @@ def main() -> None:
         default=str(REPO_ROOT / "logs" / "transcripts"),
         help="Path to live (in-progress) agent transcript streams",
     )
+    parser.add_argument(
+        "--manifest",
+        default=str(REPO_ROOT / "benchmarks.yaml"),
+        help="Path to benchmarks.yaml for expected_result tags",
+    )
     parser.add_argument("--bind", default=os.environ.get("VIEWER_BIND", "127.0.0.1"), help="Bind address")
     parser.add_argument("--port", type=int, default=int(os.environ.get("VIEWER_PORT", "8002")), help="Port number")
     args = parser.parse_args()
@@ -2315,12 +2355,14 @@ def main() -> None:
             "cache_dir": Path(args.cache_dir),
             "logs_dir": Path(args.logs_dir),
             "transcripts_dir": Path(args.transcripts_dir),
+            "manifest_path": Path(args.manifest),
         },
     )
 
     server = ViewerServer((args.bind, args.port), handler_cls)
     print(f"Pipeline Run Viewer listening on http://{args.bind}:{args.port}")
     print(f"  DB:        {args.db}")
+    print(f"  Manifest:  {args.manifest}")
     print(f"  CAS cache: {args.cache_dir}")
     print(f"  Logs:      {args.logs_dir}")
     print(f"  Live:      {args.transcripts_dir}")

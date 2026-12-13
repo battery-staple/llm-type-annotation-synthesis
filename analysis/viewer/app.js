@@ -793,6 +793,66 @@
     return run.key_config?.verification_scope || run.verification_scope || "unknown";
   }
 
+  const UNTAGGED_EXPECTED_RESULT = "(untagged)";
+
+  const EXPECTED_RESULT_RANK = {
+    very_high: 10,
+    "very high": 10,
+    high: 20,
+    likely: 21,
+    expected_pass: 22,
+    pass: 23,
+    good: 24,
+    yes: 25,
+    true: 26,
+    medium: 40,
+    moderate: 41,
+    uncertain: 42,
+    maybe: 43,
+    builtin_only: 44,
+    low: 60,
+    unlikely: 61,
+    expected_fail: 62,
+    fail: 63,
+    poor: 64,
+    no: 65,
+    false: 66,
+    very_low: 70,
+    "very low": 70,
+  };
+
+  function expectedResultValue(r) {
+    const raw = r?.expected_result;
+    return raw && String(raw).trim() ? String(raw).trim() : UNTAGGED_EXPECTED_RESULT;
+  }
+
+  function expectedResultBadgeClass(value) {
+    if (!value || value === UNTAGGED_EXPECTED_RESULT) return "badge-muted";
+    const norm = String(value).trim().toLowerCase();
+    if (/(very[_ ]?high|^high$|^likely$|^expected_pass$|^pass$|^good$|^yes$|^true$)/.test(norm)) {
+      return "badge-green";
+    }
+    if (/(^medium$|^moderate$|^uncertain$|^maybe$|^builtin_only$)/.test(norm)) {
+      return "badge-yellow";
+    }
+    if (/(very[_ ]?low|^low$|^unlikely$|^expected_fail$|^fail$|^poor$|^no$|^false$)/.test(norm)) {
+      return "badge-red";
+    }
+    return "badge-blue";
+  }
+
+  function compareExpectedResultValues(a, b) {
+    if (a === b) return 0;
+    if (a === UNTAGGED_EXPECTED_RESULT) return 1;
+    if (b === UNTAGGED_EXPECTED_RESULT) return -1;
+    const ra = EXPECTED_RESULT_RANK[String(a).trim().toLowerCase()];
+    const rb = EXPECTED_RESULT_RANK[String(b).trim().toLowerCase()];
+    if (ra !== undefined && rb !== undefined && ra !== rb) return ra - rb;
+    if (ra !== undefined && rb === undefined) return -1;
+    if (ra === undefined && rb !== undefined) return 1;
+    return String(a).localeCompare(String(b), undefined, { sensitivity: "base" });
+  }
+
   const FACET_DEFS = [
     {
       // Toggled by the "N commits" pill on each batch card rather than by a
@@ -803,6 +863,14 @@
       values: (r) => (r.batch_id ? [r.batch_id] : []),
       display: (r, value) => String(value).slice(0, 8),
       noSelect: true,
+    },
+    {
+      key: "expectedResult",
+      label: "Expected result",
+      shortLabel: "expected",
+      placeholder: "+ expected result",
+      values: (r) => [expectedResultValue(r)],
+      display: (r, value) => String(value),
     },
     {
       key: "family",
@@ -1472,11 +1540,11 @@
     for (const def of FACET_DEFS) {
       const sel = document.querySelector(`#filterFacets select[data-facet="${def.key}"]`);
       if (!sel) continue;
-      const selected = state.filters.facets[def.key];
-      sel.classList.toggle("has-filter", selected.size > 0);
+      const count = state.filters.facets[def.key]?.size ?? 0;
+      sel.classList.toggle("has-filter", count > 0);
       sel.setAttribute(
         "aria-label",
-        selected.size > 0 ? `${def.label}: ${selected.size} selected` : `Add ${def.label.toLowerCase()} filter`
+        count > 0 ? `${def.label}: ${count} selected` : `Add ${def.label.toLowerCase()} filter`
       );
       const options = facetOptions(def);
       const placeholder = options.length > 0 ? def.placeholder : `No ${def.label.toLowerCase()} values`;
@@ -1600,6 +1668,16 @@
     const familyBadge = r.family_id
       ? facetBadge("family", r.family_id, "badge-blue", r.family_id, `Lattice family: ${r.family_id}`, false)
       : "";
+    const expectedBadge = r.expected_result
+      ? facetBadge(
+          "expectedResult",
+          r.expected_result,
+          expectedResultBadgeClass(r.expected_result),
+          `exp: ${r.expected_result}`,
+          `Expected result: ${r.expected_result}`,
+          false,
+        )
+      : "";
     const transferBadge = r.lattice_source_benchmark_id
       ? `<span class="badge badge-yellow" title="Evaluated using lattice transferred from ${esc(r.lattice_source_benchmark_id)}">lattice &larr; ${esc(r.lattice_source_benchmark_id)}</span>`
       : r.family_id
@@ -1614,6 +1692,7 @@
         ${outcome.reasonLabel ? `<div class="run-card-outcome-reason">${outcomeReasonControl(r, outcome, "badge-muted", false)}</div>` : ""}
         <div class="run-card-id" title="Started: ${esc(fmtTs(r.started_at))}">${esc(r.run_id.slice(0, 8))} &middot; ${esc(fmtTs(r.started_at))}</div>
         <div class="run-card-meta">
+          ${expectedBadge}
           ${familyBadge}
           ${transferBadge}
           ${triageStatusBadge}
@@ -1942,6 +2021,23 @@
     const lifecycleHost = $("hdrStatusBadge");
     lifecycleHost.className = "badge-host";
     lifecycleHost.innerHTML = facetBadge("lifecycle", lifecycle.label, lifecycle.cls, `run: ${lifecycle.label}`, lifecycle.tooltip);
+
+    const expectedHost = $("hdrExpectedResultBadge");
+    if (expectedHost) {
+      if (r.expected_result) {
+        expectedHost.className = "badge-host";
+        expectedHost.innerHTML = facetBadge(
+          "expectedResult",
+          r.expected_result,
+          expectedResultBadgeClass(r.expected_result),
+          `expected: ${r.expected_result}`,
+          `Expected result from benchmarks.yaml: ${r.expected_result}`,
+        );
+      } else {
+        expectedHost.className = "badge hidden";
+        expectedHost.innerHTML = "";
+      }
+    }
 
     $("hdrBenchmark").textContent = r.benchmark_id;
     $("hdrRunId").textContent = r.run_id;
@@ -4443,9 +4539,18 @@
       },
     });
 
+    const expectedResultColumn = {
+      key: "expectedResult",
+      label: "Expected",
+      kind: "text",
+      defaultDir: "asc",
+      value: (r) => expectedResultValue(r),
+    };
+
     if (stage === null) {
       return [
         commitColumn,
+        expectedResultColumn,
         triageModeColumn("Triage"),
         ...STAGE_ORDER.map((s) => ({
           key: `stage:${s}`,
@@ -4684,6 +4789,10 @@
                       <span class="muted" style="font-size:11px;">${esc((r.commit_hash || "").slice(0, 8))}</span>
                     </button>
                   </td>
+                  <td>${(() => {
+                    const expVal = expectedResultValue(r);
+                    return facetBadge("expectedResult", expVal, expectedResultBadgeClass(expVal), expVal, `Expected result: ${expVal}`);
+                  })()}</td>
                   <td>${facetBadge("triageMode", mode, "badge-muted", mode, `Triage mode: ${mode}`)}</td>
                   ${STAGE_ORDER.map((s) => renderMatrixCell(r, s)).join("")}
                   <td>
@@ -4766,6 +4875,63 @@
       `;
     }
 
+    const expectedBuckets = new Map();
+    for (const r of runs) {
+      const key = expectedResultValue(r);
+      let acc = expectedBuckets.get(key);
+      if (!acc) {
+        acc = { runs: 0, evaluated: 0, full_success: 0, reg_passed: 0, type_ok_rt_fail: 0 };
+        expectedBuckets.set(key, acc);
+      }
+      acc.runs += 1;
+      const isEvaluated = r.outcome_kind === "evaluated" || (r.status === "success" && Boolean(r.completed_at));
+      if (isEvaluated) acc.evaluated += 1;
+      if (r.verdict === "full_success") acc.full_success += 1;
+      if (r.reg_test_passed === 1) acc.reg_passed += 1;
+      if (r.verdict === "type_success_runtime_fail") acc.type_ok_rt_fail += 1;
+    }
+    const orderedExpectedKeys = [...expectedBuckets.keys()].sort(compareExpectedResultValues);
+    const fmtRate = (num, den) => (den > 0 ? `${((num / den) * 100).toFixed(1)}%` : "n/a");
+    const expectedBreakdownHtml = runs.length
+      ? `
+        <div class="card" style="margin-bottom:16px;">
+          <h3>Expected Result Breakdown</h3>
+          <p class="muted" style="font-size:11px;">Grouped by <code>expected_result</code> from <code>benchmarks.yaml</code> across the ${runs.length} filtered run${runs.length === 1 ? "" : "s"}. Rates are computed over evaluated runs; compare expected-success vs. expected-fail buckets.</p>
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Expected result</th>
+                <th>Runs</th>
+                <th>Evaluated</th>
+                <th>Full success</th>
+                <th>Success rate</th>
+                <th>Reg passed</th>
+                <th>Reg pass rate</th>
+                <th>Type OK / RT fail</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${orderedExpectedKeys.map((key) => {
+                const acc = expectedBuckets.get(key);
+                return `
+                  <tr>
+                    <td>${facetBadge("expectedResult", key, expectedResultBadgeClass(key), key, `Filter by expected_result: ${key}`)}</td>
+                    <td>${esc(fmtNum(acc.runs))}</td>
+                    <td>${esc(fmtNum(acc.evaluated))}</td>
+                    <td>${esc(fmtNum(acc.full_success))}</td>
+                    <td><strong>${esc(fmtRate(acc.full_success, acc.evaluated))}</strong></td>
+                    <td>${esc(fmtNum(acc.reg_passed))}</td>
+                    <td>${esc(fmtRate(acc.reg_passed, acc.evaluated))}</td>
+                    <td>${esc(fmtNum(acc.type_ok_rt_fail))}</td>
+                  </tr>
+                `;
+              }).join("")}
+            </tbody>
+          </table>
+        </div>
+      `
+      : "";
+
     const telemetry = state.telemetry || { db_operations: [], retries: [], subprocesses: [], recent_retries: [], notes: [] };
     const telemetryHtml = `<div class="grid-2 telemetry-grid">
       <div class="card"><h3>Database operation performance</h3>${telemetry.db_operations.length ? `<table class="data-table"><thead><tr><th>Operation</th><th>Calls</th><th>Failures</th><th>Avg ms</th><th>Max ms</th></tr></thead><tbody>${telemetry.db_operations.map((x) => `<tr><td>${esc(x.operation)}</td><td>${esc(fmtNum(x.calls))}</td><td>${esc(fmtNum(x.failures))}</td><td>${esc(Number(x.avg_duration_ms || 0).toFixed(2))}</td><td>${esc(Number(x.max_duration_ms || 0).toFixed(2))}</td></tr>`).join("")}</tbody></table>` : `<p class="muted">No DB operation telemetry${telemetry.notes.length ? ` · ${esc(telemetry.notes.join(" "))}` : ""}</p>`}</div>
@@ -4792,6 +4958,7 @@
         </div>
       </div>
       <div class="card matrix-table-card">${tableHtml}</div>
+      ${expectedBreakdownHtml}
       ${telemetryHtml}
     `;
 

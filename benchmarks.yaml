@@ -21,6 +21,14 @@
 # `cmsx-cli-token-authenticated-user`, `cmsx-3e06102a` and `cmsx-31291407`
 # entries were added later and use "blind": they reuse the passing CMSX probes,
 # but their parents, suite checks, and P8 regression screens were not pre-run.
+#
+# `expected_result` is an optional qualitative likelihood-of-success tag for
+# comparing success rates and false positives across benchmark subsets (e.g.
+# "high", "medium", "low", or any custom scale). The valid set of values is
+# determined dynamically by whatever values appear in this file. Like
+# `expected_fit`, the pipeline loader ignores it (strictMode = false), it is
+# never shown to any agent, and it is not part of any cache key; it is joined
+# at analysis time by `analysis/evaluate_metrics.py` and `analysis/viewer.py`.
 benchmarks:
   - id: "synthetic-id-swap"
     expected_preflight: "pass"

@@ -11,7 +11,22 @@ import argparse
 import sqlite3
 import sys
 from pathlib import Path
-from typing import Iterable, Sequence
+from typing import Iterable, Mapping, Sequence
+
+try:
+    from analysis.benchmark_tags import (
+        UNTAGGED_LABEL,
+        load_expected_results,
+        summarize_by_expected_result,
+    )
+except ImportError:
+    from benchmark_tags import (  # type: ignore[no-redef]
+        UNTAGGED_LABEL,
+        load_expected_results,
+        summarize_by_expected_result,
+    )
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def connect(path: Path) -> sqlite3.Connection:
@@ -30,7 +45,7 @@ def query(connection: sqlite3.Connection, sql: str, params: Sequence = ()) -> li
         return []
 
 
-def print_table(rows: Iterable[sqlite3.Row], columns: Sequence[str] | None = None) -> None:
+def print_table(rows: Iterable[Mapping[str, object]], columns: Sequence[str] | None = None) -> None:
     rows = list(rows)
     if not rows:
         print("  (no rows)")
@@ -71,12 +86,28 @@ def columns(connection: sqlite3.Connection, table: str) -> set[str]:
     return {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
 
 
+def resolve_manifest_path(raw: str) -> Path:
+    path = Path(raw)
+    if path.is_file():
+        return path
+    repo_candidate = REPO_ROOT / raw
+    if repo_candidate.is_file():
+        return repo_candidate
+    return path
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", default="data/pipeline.db", help="path to the SQLite database")
+    parser.add_argument(
+        "--manifest",
+        default="benchmarks.yaml",
+        help="path to benchmarks.yaml for expected_result tags",
+    )
     args = parser.parse_args()
 
     connection = connect(Path(args.db))
+    expected_results = load_expected_results(resolve_manifest_path(args.manifest))
 
     invocation_cols = columns(connection, "llm_invocations")
     step_cols = columns(connection, "step_trajectories")
@@ -109,8 +140,8 @@ def main() -> int:
         print("  Lifecycle summary unavailable (v_evaluation_verdicts view missing).")
 
     section("Evaluation verdicts (v_evaluation_verdicts)")
-    print_table(query(connection, """
-        SELECT run_id, benchmark_id, status,
+    verdict_rows = query(connection, """
+        SELECT run_id, benchmark_id, status, completed_at,
                CASE WHEN status = 'triage_only' THEN 'triage_only'
                     WHEN status = 'success' AND completed_at IS NOT NULL THEN 'evaluated'
                     ELSE 'not_evaluated' END AS outcome_kind,
@@ -118,7 +149,27 @@ def main() -> int:
                remaining_type_errors, reg_test_passed, unit_tests_passed, skipped_tests
         FROM v_evaluation_verdicts
         ORDER BY benchmark_id, run_id
-    """))
+    """)
+    enriched_verdicts = [
+        {
+            "run_id": row["run_id"],
+            "benchmark_id": row["benchmark_id"],
+            "expected_result": expected_results.get(row["benchmark_id"], UNTAGGED_LABEL),
+            "status": row["status"],
+            "outcome_kind": row["outcome_kind"],
+            "verdict": row["verdict"],
+            "remaining_type_errors": row["remaining_type_errors"],
+            "reg_test_passed": row["reg_test_passed"],
+            "unit_tests_passed": row["unit_tests_passed"],
+            "skipped_tests": row["skipped_tests"],
+        }
+        for row in verdict_rows
+    ]
+    print_table(enriched_verdicts)
+
+    section("Success rate by expected_result")
+    print_table(summarize_by_expected_result(verdict_rows, expected_results))
+    print("  Rates are computed over evaluated runs; compare expected-success vs. expected-fail buckets.")
 
     section("Database operation performance")
     if has_view(connection, "v_db_operation_summary"):
