@@ -212,6 +212,15 @@ Programming languages with strong type systems offer safety guarantees that othe
 
 However, some developers may find languages with strong type systems difficult or tedious to use \cite{10.1145/3428200,10.1145/3238147.3238173} due to the (perceived) boilerplate that type annotations introduce. Annotating even a single variable by hand can take a long time, and human developers often make mistakes in applying annotations, which is detrimental to code accuracy \cite{10.1145/3238147.3238173}. Given that the gap between the benefits of well-designed type systems and annotation burden places on human developers, automating type annotations is an open line of research \cite{10.1145/3238147.3238173}.
 
+\section{Approach}
+We built a 6-7 stage pipeline (one stage is optional) that uses Checker Framework \cite{10.1145/1390630.1390656} to design and apply custom type lattices to Java codebases with a Gradle wrapper.
+
+\begin{enumerate}
+  \item \textbf{Ingestion.} This stage receives the target repository, along with the target commit $C$ and parent commit $C - 1$. It creates a Git worktree at $C - 1$ and warms the Gradle cache for future stages.
+  \item \textbf{Preflight (optional).} This stage checks that the commit $C - 1$ is supported by the pipeline. Specifically, it ensures that there is a Gradle wrapper, the code compiles both normally and with the pipeline's Checker Framework integration, and that the tests and regression tests are able to run. Importantly, this stage runs before any LLM calls and stops the pipeline prematurely if it finds that the $C - 1$ is incompatible.
+  \item \textbf{Triage.} There are two possible modes: manifest and crawler. In manifest mode, the stage receives the worktree at $C - 1$ from Ingestion and the regression test $T_{reg}$ at $C$. The stage then verifies that $T_{reg}$ fails on $C - 1$ and passes on $C$ in order to verify that $C$ is a bug-fix commit. $T_{reg}$ and its test changes are then hidden from the LLM stages and used only during final verification. In crawler mode, the stage also receives the Ingestion worktree, but this time receives a depth $d$. It then analyzes the $d$ most recent commits on the codebase and uses an LLM to determine whether or not each commit is a bugfix with a regression test (with at least 75\% confidence).
+\end{enumerate}
+
 \section{Template Overview}
 As noted in the introduction, the ``\verb|acmart|'' document class can
 be used to prepare many different kinds of documentation --- a
