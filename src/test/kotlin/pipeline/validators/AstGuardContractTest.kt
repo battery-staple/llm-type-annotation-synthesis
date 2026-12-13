@@ -15,8 +15,8 @@ import pipeline.stages.GuardrailViolationCategory
 import pipeline.stages.SynthesizedLattice
 
 /**
- * Covers the two semantic contract checks in [AstGuard]: bottom-qualifier use
- * and contradictory contracts for one target. Grammar, parameter-index,
+ * Covers the semantic contract check in [AstGuard]: contradictory contracts
+ * for one target. Contracts naming the lattice bottom are accepted. Grammar, parameter-index,
  * result-type and field-resolution problems remain the Checker Framework's job
  * and must not produce AST-guard violations.
  */
@@ -34,36 +34,42 @@ class AstGuardContractTest {
         }
     """.trimIndent()
 
+    /**
+     * A contract may name the lattice bottom. In a single-child lattice the
+     * child is the bottom and the only refined qualifier; rejecting it made the
+     * contracts a synthesized design called for impossible to apply.
+     */
     @Test
-    fun `bottom qualifier in an ensures contract is rejected`() {
-        withRepo { dir, artifacts ->
-            write(dir, """
-                package com.example;
+    fun `bottom qualifier contracts of every kind are accepted`() {
+        listOf(
+            """@RequiresQualifier(expression = "name", qualifier = IdentityBottom.class)""",
+            """@EnsuresQualifier(expression = "name", qualifier = IdentityBottom.class)""",
+            """@EnsuresQualifierIf(result = true, expression = "name", qualifier = IdentityBottom.class)""",
+        ).forEach { contract ->
+            withRepo { dir, artifacts ->
+                write(dir, """
+                    package com.example;
 
-                import com.example.qual.IdentityBottom;
-                import org.checkerframework.framework.qual.EnsuresQualifier;
+                    import com.example.qual.IdentityBottom;
+                    import org.checkerframework.framework.qual.EnsuresQualifier;
+                    import org.checkerframework.framework.qual.EnsuresQualifierIf;
+                    import org.checkerframework.framework.qual.RequiresQualifier;
 
-                public class Foo {
-                    @EnsuresQualifier(expression = "result", qualifier = IdentityBottom.class)
-                    public String greet(String name) {
-                        return "hello " + name;
+                    public class Foo {
+                        $contract
+                        public String greet(String name) {
+                            return "hello " + name;
+                        }
                     }
-                }
-            """.trimIndent())
+                """.trimIndent())
 
-            val result = AstGuard.validate(
-                dir, listOf(ChangedPath("M", fooPath)), lattice(artifacts),
-                policy = EffectiveFreedomPolicy(FreedomLevel.LEVEL_1, emptyMap())
-            )
+                val result = AstGuard.validate(
+                    dir, listOf(ChangedPath("M", fooPath)), lattice(artifacts),
+                    policy = EffectiveFreedomPolicy(FreedomLevel.LEVEL_1, emptyMap())
+                )
 
-            assertTrue(!result.valid, "bottom qualifier contract must be rejected: ${result.violations}")
-            assertTrue(
-                result.violations.any {
-                    it.category == GuardrailViolationCategory.SIGNATURE_TAMPERING &&
-                        it.message.contains("bottom qualifier @IdentityBottom")
-                },
-                "expected a bottom-qualifier violation, got: ${result.violations}"
-            )
+                assertTrue(result.valid, "$contract must be accepted, got: ${result.violations}")
+            }
         }
     }
 
@@ -137,7 +143,7 @@ class AstGuardContractTest {
     }
 
     @Test
-    fun `a single non-bottom contract is accepted`() {
+    fun `a single contract on an inner qualifier is accepted`() {
         withRepo { dir, artifacts ->
             write(dir, """
                 package com.example;

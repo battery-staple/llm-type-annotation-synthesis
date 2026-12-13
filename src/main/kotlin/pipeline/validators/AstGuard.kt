@@ -510,14 +510,17 @@ object AstGuard {
     /**
      * Minimal semantic lint for contract annotations. The Checker Framework
      * already validates flow-expression grammar, parameter indices and names,
-     * result types and field resolution, so only two properties are checked
-     * here: a contract may not use the lattice bottom qualifier, and a single
-     * declaration may not carry contradictory contracts for one target.
+     * result types and field resolution, so only one property is checked here:
+     * a single declaration may not carry contradictory contracts for one target.
      *
      * Contradiction is judged against the discovered hierarchy: requiring both
      * a qualifier and one of its ancestors is redundant but consistent, so only
      * an incomparable pair is a conflict. With no custom hierarchy (for example
-     * a built-in checker), neither check runs because the lattice is unknown.
+     * a built-in checker), the check does not run because the lattice is unknown.
+     *
+     * A contract may name the lattice bottom. In a lattice with a single child,
+     * that child is the bottom and the only refined qualifier, so rejecting it
+     * made every contract the synthesized design called for inadmissible.
      */
     private fun checkContractSemantics(
         modified: CompilationUnit,
@@ -535,13 +538,6 @@ object AstGuard {
             val expression = stringMember(members["expression"])
             val qualifier = qualifierSimpleName(members["qualifier"])
             val line = annotation.range.map { it.begin.line }.orElse(null)
-
-            if (qualifier != null && qualifier in contractLattice.bottomQualifiers) {
-                violations += AstViolation(
-                    GuardrailViolationCategory.SIGNATURE_TAMPERING, relPath, line,
-                    "Contract @$kind cannot use the lattice bottom qualifier @$qualifier"
-                )
-            }
 
             val owner = enclosingCallable(annotation)
             if (owner != null && expression != null && qualifier != null) {
@@ -593,9 +589,8 @@ object AstGuard {
         val line: Int?
     )
 
-    /** Discovered contract-relevant lattice facts; both empty for built-ins. */
+    /** Discovered contract-relevant lattice facts; empty for built-ins. */
     private data class ContractLatticeInfo(
-        val bottomQualifiers: Set<String>,
         /** Simple name to every transitive ancestor simple name. */
         val ancestors: Map<String, Set<String>>
     )
@@ -604,9 +599,8 @@ object AstGuard {
         val discovered = runCatching {
             QualifierDiscovery.discover(lattice.customQualsSrcDir)
         }.getOrDefault(emptyList())
-        if (discovered.isEmpty()) return ContractLatticeInfo(emptySet(), emptyMap())
+        if (discovered.isEmpty()) return ContractLatticeInfo(emptyMap())
         return ContractLatticeInfo(
-            bottomQualifiers = discovered.filter { it.isBottom }.map { it.simpleName }.toSet(),
             ancestors = qualifierAncestors(
                 discovered.associate {
                     it.simpleName to it.subtypesOf.map { parent -> parent.substringAfterLast('.') }.toSet()

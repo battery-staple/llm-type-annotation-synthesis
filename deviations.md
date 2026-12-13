@@ -970,3 +970,14 @@ features; they describe an earlier draft and remain historical context.
     and the template says the policy is not a workspace file. The synthesis
     prompt is unchanged. The application template changes, so do application
     cache keys.
+130. **A contract may name the lattice bottom qualifier.** The AST contract
+    lint of item 105 rejected any contract on the bottom, on the view that only
+    a dedicated bottom marker can be the bottom and no real value has that
+    type. But synthesis is told that in a lattice with a single child, the child
+    is the bottom, and there it is the only refined qualifier. In 60 cached
+    synthesis bundles, 4 of the 5 single-child lattices had guides recording
+    contracts on that child: application rejected them (the 2026-12-07
+    `agrona-bounds-check` rerun failed this way) or the agent dropped the
+    contracts.
+    The lint now checks only for incomparable contracts on one target.
+    Application stages that run `AstGuard` accept placements they used to reject.

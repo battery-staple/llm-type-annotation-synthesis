@@ -92,9 +92,9 @@ pre-extension form.
   code proves. The self-check therefore scopes "fix every diagnostic" to
   annotation-caused failures; the agent must not weaken a field's semantic type
   to clear a flow diagnostic.
-- A small AST contract lint rejects only contradictions Checker Framework does
-  not report directly: a contract naming the lattice bottom qualifier, or two
-  contracts for the same target expression/result with different qualifiers.
+- A small AST contract lint rejects only a contradiction Checker Framework does
+  not report directly: two contracts for the same target expression/result with
+  incomparable qualifiers. A contract may name the lattice bottom qualifier.
   Grammar, index bounds, parameter-name spelling, and result-type checks stay
   with the Checker.
 
@@ -168,7 +168,7 @@ thresholds, or a bounded ablation; it must never become an off-switch for them.
 | `src/test/kotlin/pipeline/stages/GuardTemplatesTest.kt` | Deterministic emission, id/signature catalog, literal-only arguments, source/catalog digests, harness-emitted source round-trip, feature-gated helper validation. |
 | `src/test/kotlin/pipeline/stages/ValidateCertifiedHelpersTest.kt` | Decision validation (unknown id, non-literals, empty args, >1 guard), byte-exact emission, one-byte mutation rejection, agent-authored helper rejection, disabled-feature no-op. |
 | `src/test/kotlin/pipeline/validators/AstGuardTest.kt` | One literal-only guard call when enabled; rejection when disabled, with two calls, wrong method, non-literals, or outside an existing method body; suppression/contract/dependent gating. |
-| `src/test/kotlin/pipeline/validators/AstGuardContractTest.kt` | Bottom-qualifier contracts and incomparable contract pairs are rejected; comparable redundant pairs, built-in lattices, and Checker-owned grammar/index errors are left alone. |
+| `src/test/kotlin/pipeline/validators/AstGuardContractTest.kt` | Incomparable contract pairs are rejected; bottom-qualifier contracts of every kind, comparable redundant pairs, built-in lattices, and Checker-owned grammar/index errors are left alone. |
 | `src/test/kotlin/pipeline/validators/DiffAwareAstGuardTest.kt` | Signature and declaration digest lock, suppression/cast policies, frozen guard literals/methods/calls, test-file edits, and the application-added declaration-annotation policy. |
 | `src/test/kotlin/pipeline/stages/RepairStageTest.kt` | Diagnostic canonicalization/redaction (paths, values, contracts, bounds, poly names), source export not rewritten, checker-script redactor and budget line. |
 | `src/test/kotlin/pipeline/stages/RepairPromptTest.kt` | Renderer-owned clauses, all local/cast/declaration-annotation combinations, narrowed sanitization promise, frozen guard wording with enabled and disabled feature. |
