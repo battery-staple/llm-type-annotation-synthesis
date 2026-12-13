@@ -174,6 +174,22 @@ interface BuildRunner {
         extraClasspath: List<File> = emptyList()
     ): BuildResult
 
+    /**
+     * Compiles everything the test task compiles before any test runs
+     * (`build.test_compile_task`, `testClasses` by default): main, generated
+     * and test sources. [compile] runs only `compileJava`, which misses
+     * sources a build generates from main sources, such as agrona's primitive
+     * specialisations. [checker] has the same meaning as in [compile].
+     *
+     * The default throws so a runner that cannot build tests fails loudly
+     * instead of passing a weaker check; test fakes that never reach a caller
+     * of this method can rely on it.
+     */
+    suspend fun compileTests(
+        worktreeDir: File,
+        checker: CheckerConfig? = null,
+    ): BuildResult = throw UnsupportedOperationException("compileTests is not supported by ${this::class.simpleName}")
+
     /** Runs tests; [checker] has the same meaning as in [compile]. */
     suspend fun runTests(
         worktreeDir: File,

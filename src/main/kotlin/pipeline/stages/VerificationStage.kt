@@ -261,6 +261,7 @@ class VerificationStage(private val buildRunner: BuildRunner) : PipelineStage<Ve
         var suitePassed: Boolean? = null
         var suiteReportMissing = false
         var suiteLinkageError = false
+        var suiteCompileFailed = false
         var suiteExecuted = 0
         var suiteFailed = 0
         var suiteXmlName: String? = null
@@ -271,6 +272,7 @@ class VerificationStage(private val buildRunner: BuildRunner) : PipelineStage<Ve
                 recordTestTelemetry(ctx, input, suiteResult, "pre_existing_suite", null)
                 return StageResult.TransientFailure(RuntimeException("Verification suite timed out"), 0, emptyList())
             }
+            suiteCompileFailed = suiteResult.compileFailed
             // JUnit XML reports the display name, not the Java method name. The
             // filtered regression run above tells us which display name belongs
             // to the regression test, so exclude that exact outcome from the
@@ -360,6 +362,10 @@ class VerificationStage(private val buildRunner: BuildRunner) : PipelineStage<Ve
             put("regression_test_evidence_present", JsonPrimitive(!regEvidenceMissing))
             put("regression_linkage_error", JsonPrimitive(regLinkageError))
             put("suite_linkage_error", JsonPrimitive(suiteLinkageError))
+            // A build failure before any test ran stays verification_missing;
+            // these flags say when that build failure was a compile error.
+            put("regression_compile_failed", JsonPrimitive(regResult?.compileFailed ?: false))
+            put("suite_compile_failed", JsonPrimitive(suiteCompileFailed))
             if (suitePassed == null) {
                 put("original_tests_passed", JsonNull)
             } else {

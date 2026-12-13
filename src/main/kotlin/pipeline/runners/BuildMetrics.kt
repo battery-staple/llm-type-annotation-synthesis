@@ -21,6 +21,10 @@ class BuildMetrics(private val ctx: RunContext, private val runner: BuildRunner?
         { requireNotNull(runner).compile(worktreeDir, checker, extraClasspath) },
         { Triple(it.success, it.exitCode, it.timedOut) to if (it.success) null else it.output })
 
+    suspend fun compileTests(label: String, worktreeDir: File, checker: CheckerConfig? = null): BuildResult = measured("compile", label,
+        { requireNotNull(runner).compileTests(worktreeDir, checker) },
+        { Triple(it.success, it.exitCode, it.timedOut) to if (it.success) null else it.output })
+
     suspend fun tests(label: String, worktreeDir: File, testFilter: TestCoordinate? = null,
                       checker: CheckerConfig? = null, extraClasspath: List<File> = emptyList()): TestRunResult = measured("test", label,
         { requireNotNull(runner).runTests(worktreeDir, testFilter, checker, extraClasspath) },

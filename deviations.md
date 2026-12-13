@@ -981,3 +981,28 @@ features; they describe an earlier draft and remain historical context.
     contracts.
     The lint now checks only for incomparable contracts on one target.
     Application stages that run `AstGuard` accept placements they used to reject.
+131. **A repaired tree must build its test classes.** Repair counted a tree as
+    repaired when the checker pass reported zero errors, but `checkerPass`
+    compiles only main sources. In the 2026-12-07 `agrona-readline-unsigned`
+    rerun (`6032e1f0`), repair replaced `Arrays.fill(keys, null)` in
+    `Object2IntHashMap` and `Object2IntCounterMap` with an `int` loop. Agrona
+    generates the `Object2Long*` classes from those files by replacing `int`
+    with `long`, so `compileGeneratedJava` failed, verification ran no tests,
+    and the run ended `verification_missing`. Each repair turn whose edits
+    pass the guardrails now runs `build.test_compile_task` (`testClasses` by
+    default) before the checker. A failure is fed back to the agent with the
+    compiler errors, the session is saved as a `compile` discarded attempt, and
+    the checker is not run on that tree. If the final tree still fails,
+    repair is not converged, `fixer_metrics.json` records
+    `final_tree_compiles: false`, and `repair_compile_errors.log` keeps the
+    errors. Verdicts are unchanged: such a run still ends
+    `verification_missing`, and `verification_summary.json` now records
+    `regression_compile_failed` and `suite_compile_failed`. The gate task is
+    part of the repair cache key, so repair bundles cached before the gate are
+    not reused.
+132. **A discarded repair session is saved once.** When a session's checker
+    pass failed in the loop and that was the last session, repair saved it in
+    the loop and again after the loop, as two directories under the same
+    `attempt-N` (`cmsx-authorized-user-admin-check`, `0fe849af`, attempt 2).
+    The post-loop failure paths now save the last session only if the loop
+    has not already saved it.

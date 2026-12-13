@@ -57,6 +57,8 @@ object ArtifactNames {
     const val GUARDRAIL_EVENTS = "guardrail_events.json"
     const val FIXER_TRANSCRIPT = "fixer_transcript.json"
     const val FIXER_METRICS = "fixer_metrics.json"
+    /** Written only when the final repaired tree fails the compile gate. */
+    const val REPAIR_COMPILE_ERRORS = "repair_compile_errors.log"
 
     const val TEST_RESULTS_XML = "test_results.xml"
     const val SUITE_RESULTS_XML = "suite_results.xml"

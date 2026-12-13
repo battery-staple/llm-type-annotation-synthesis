@@ -94,6 +94,9 @@ class RepairStage(
             "test_roots" to ctx.testRoots.sorted(),
             "checker" to checkerSlice,
             "retry_turns_repair" to ctx.config.repair.retryTurns,
+            // Every repaired tree must build its test classes; naming the task
+            // also forks bundles cached before the gate existed.
+            "compile_gate_task" to ctx.build.testCompileTask,
             "freedom_policy" to ctx.config.effectiveFreedomPolicy().fingerprint(),
             "dependent_qualifiers" to BuiltinCheckerCatalog.enabledDependentQualifierNames(
                 ctx.config.effectiveFreedomPolicy()
@@ -183,11 +186,21 @@ class RepairStage(
         var lastAuditViolations: List<String> = emptyList()
         var checkerRunsUsed = 0
         var treeChangedSinceChecker = true
+        // Whether the current tree builds its test classes; null until the
+        // compile gate has run on it. The annotated baseline is never gated
+        // in the loop, so a reset to it makes the status unknown again.
+        var treeCompiles: Boolean? = null
+        var lastCompileOutput = ""
+        // Set once this turn's session is saved as a discarded attempt. The
+        // post-loop failure paths then leave it alone instead of saving the
+        // same session a second time.
+        var lastSessionRecorded = false
         var converged = false
         val timeoutSeconds = ctx.config.agent.timeoutMs / 1000
         val maxTurns = minOf(ctx.config.repair.retryTurns, ctx.config.agent.maxCheckerInvocations)
         while (turn < maxTurns && !converged) {
             turn++
+            lastSessionRecorded = false
             val attemptStartedMs = System.currentTimeMillis()
             val effectivePrompt = if (feedback.isEmpty()) prompt else "$prompt\n\n## Feedback (fix the workspace in place):\n$feedback"
             val runResult = agentRunner.runAgent(
@@ -243,9 +256,13 @@ class RepairStage(
                     patchOmittedReason = "no file changes were detected in the worktree",
                     diagnostics = lastDiagnostics,
                 )
+                lastSessionRecorded = true
+                // The tree is the annotated baseline again, which is not gated.
+                treeCompiles = null
                 continue
             }
             treeChangedSinceChecker = true
+            treeCompiles = null
             val pathAudit = FilesystemGuard.audit(
                 worktree, changed, StageName.REPAIR, false, false,
                 ctx.productionRoots, ctx.testRoots
@@ -275,8 +292,39 @@ class RepairStage(
                     patch = DiscardedAttemptRecorder.patchOrNull(worktree),
                     diagnostics = lastAuditViolations.joinToString("\n"),
                 )
+                lastSessionRecorded = true
                 resetToBaseline(worktree)
                 redactedSnapshots = prepareRepairWorkspace(worktree, workspace, checker, ctx, agentRunner.layout, redactions)
+                continue
+            }
+            // Compile gate: the checker pass builds only main sources, so a
+            // tree can reach zero checker errors while its generated or test
+            // sources no longer compile. Such a tree must not count as
+            // repaired, and the checker is not spent on it.
+            val compile = runCompileGate(ctx, worktree, checker, "repair_intermediate")
+            treeCompiles = compile.success
+            lastCompileOutput = compile.output
+            if (compile.timedOut) {
+                DiscardedAttemptRecorder.record(
+                    ctx, StageName.REPAIR, turn, attemptStartedMs, effectivePrompt,
+                    runResult.transcript, runResult, ctx.config.agent.steps.repair,
+                    DiscardCheck.COMPILE, "Repair compile gate timed out",
+                    patch = DiscardedAttemptRecorder.patchOrNull(worktree),
+                    diagnostics = compile.output,
+                )
+                return StageResult.TransientFailure(RuntimeException("Repair compile gate timed out"), stepsTaken, fullTranscript.toList())
+            }
+            if (!compile.success) {
+                feedback = compileGateFeedback(sanitize(compileFailureExcerpt(compile.output)))
+                DiscardedAttemptRecorder.record(
+                    ctx, StageName.REPAIR, turn, attemptStartedMs, effectivePrompt,
+                    runResult.transcript, runResult, ctx.config.agent.steps.repair,
+                    DiscardCheck.COMPILE, feedback,
+                    patch = DiscardedAttemptRecorder.patchOrNull(worktree),
+                    diagnostics = compile.output,
+                )
+                lastSessionRecorded = true
+                redactedSnapshots = refreshWorkspace(worktree, workspace, checker, ctx, agentRunner.layout, redactions)
                 continue
             }
             if (checkerRunsUsed >= ctx.config.agent.maxCheckerInvocations) break
@@ -306,6 +354,7 @@ class RepairStage(
                     patch = DiscardedAttemptRecorder.patchOrNull(worktree),
                     diagnostics = lastDiagnostics,
                 )
+                lastSessionRecorded = true
                 redactedSnapshots = refreshWorkspace(worktree, workspace, checker, ctx, agentRunner.layout, redactions)
                 continue
             }
@@ -320,9 +369,36 @@ class RepairStage(
                     patch = DiscardedAttemptRecorder.patchOrNull(worktree),
                     diagnostics = lastDiagnostics,
                 )
+                lastSessionRecorded = true
                 redactedSnapshots = refreshWorkspace(worktree, workspace, checker, ctx, agentRunner.layout, redactions)
                 prompt = basePrompt
             }
+        }
+
+        // The loop gates every tree it accepts; only a final tree that is the
+        // annotated baseline (after a guardrail reset or a session that left
+        // no edits) still needs the gate.
+        if (treeCompiles == null) {
+            val compile = runCompileGate(ctx, worktree, checker, "repair_final")
+            treeCompiles = compile.success
+            lastCompileOutput = compile.output
+            if (compile.timedOut) {
+                val lastResult = lastRunResult
+                if (lastResult != null && !lastSessionRecorded) {
+                    DiscardedAttemptRecorder.record(
+                        ctx, StageName.REPAIR, turn.coerceAtLeast(1), lastAttemptStartedMs, lastPrompt,
+                        lastResult.transcript, lastResult, ctx.config.agent.steps.repair,
+                        DiscardCheck.COMPILE, "Final repair compile gate timed out",
+                        patch = DiscardedAttemptRecorder.patchOrNull(worktree),
+                        diagnostics = compile.output,
+                    )
+                }
+                return StageResult.TransientFailure(RuntimeException("Final repair compile gate timed out"), stepsTaken, fullTranscript.toList())
+            }
+        }
+        val finalTreeCompiles = treeCompiles == true
+        if (!finalTreeCompiles) {
+            logger.warn { "repaired tree does not build its test classes (${ctx.build.testCompileTask}); repair is not converged" }
         }
 
         var finalChecker: pipeline.ports.CheckerResult? = null
@@ -333,7 +409,7 @@ class RepairStage(
             checkerRunsUsed++
             treeChangedSinceChecker = false
             if (finalChecker.timedOut) {
-                lastRunResult?.let { lastResult ->
+                lastRunResult?.takeUnless { lastSessionRecorded }?.let { lastResult ->
                     DiscardedAttemptRecorder.record(
                         ctx, StageName.REPAIR, turn.coerceAtLeast(1), lastAttemptStartedMs, lastPrompt,
                         lastResult.transcript, lastResult, ctx.config.agent.steps.repair,
@@ -344,14 +420,16 @@ class RepairStage(
                 }
                 return StageResult.TransientFailure(RuntimeException("Final repair checker timed out"), stepsTaken, fullTranscript.toList())
             }
-            if (checkerCompletedSuccessfully(finalChecker) && finalChecker.errorCount == 0) converged = true
+            if (checkerCompletedSuccessfully(finalChecker) && finalChecker.errorCount == 0 && finalTreeCompiles) converged = true
         } else if (finalCheckerRecord != null && treeChangedSinceChecker) {
             logger.warn { "checker invocation budget exhausted; reusing last intermediate result as final evidence" }
         }
         val remainingTypeErrors = finalCheckerRecord?.errorCount ?: -1
         if (finalCheckerRecord == null || !checkerCompletedSuccessfully(finalCheckerRecord.checkerInvoked, finalCheckerRecord.success)) {
             val haltMessage = "Repair checker did not complete successfully; convergence cannot be established"
-            lastRunResult?.let { lastResult ->
+            // When the last session already failed the checker in the loop,
+            // it was saved there; saving it again here would duplicate it.
+            lastRunResult?.takeUnless { lastSessionRecorded }?.let { lastResult ->
                 DiscardedAttemptRecorder.record(
                     ctx, StageName.REPAIR, turn.coerceAtLeast(1), lastAttemptStartedMs, lastPrompt,
                     lastResult.transcript, lastResult, ctx.config.agent.steps.repair,
@@ -371,6 +449,9 @@ class RepairStage(
             writer.copyIn(ArtifactNames.FINAL_CHECKER_ERRORS, finalLogPath)
         } else {
             writer.writeText(ArtifactNames.FINAL_CHECKER_ERRORS, "no checker run was performed within budget\n")
+        }
+        if (!finalTreeCompiles) {
+            writer.writeText(ArtifactNames.REPAIR_COMPILE_ERRORS, compileFailureExcerpt(lastCompileOutput, Int.MAX_VALUE))
         }
         val antiCheatJson = buildJsonObject {
             put("valid", JsonPrimitive(lastAuditValid))
@@ -431,6 +512,8 @@ class RepairStage(
                         JsonArray(errorProgression.map { JsonPrimitive(it) }),
                     )
                     put("remaining_type_errors", JsonPrimitive(remainingTypeErrors))
+                    put("compile_gate_task", JsonPrimitive(ctx.build.testCompileTask))
+                    put("final_tree_compiles", JsonPrimitive(finalTreeCompiles))
                     put("prompt_tokens", JsonPrimitive(promptTokens))
                     put("completion_tokens", JsonPrimitive(completionTokens))
                     put("total_tokens", JsonPrimitive(totalTokens))
@@ -466,6 +549,14 @@ class RepairStage(
             stagingDir,
         )
     }
+
+    private suspend fun runCompileGate(
+        ctx: RunContext,
+        worktree: File,
+        checker: CheckerConfig,
+        stage: String,
+    ): pipeline.ports.BuildResult =
+        BuildMetrics(ctx, buildRunner).compileTests("$stage compile gate", worktree, checker)
 
     private suspend fun runStageChecker(
         ctx: RunContext,
@@ -566,6 +657,29 @@ private class RepairTelemetryState {
         checkerDiagnostics = checkerDiagnostics.toList(),
     )
 }
+
+/**
+ * The part of a failed Gradle build worth showing: everything from the first
+ * failed task or compiler error onward, without stack frames. Gradle prints
+ * deprecation stack traces before the build starts, so the head of the output
+ * is usually noise.
+ */
+internal fun compileFailureExcerpt(output: String, limit: Int = RepairStage.MAX_FEEDBACK_CHARS): String {
+    val lines = output.lines().filterNot { it.trimStart().startsWith("at ") }
+    val start = lines.indexOfFirst { line ->
+        (line.startsWith("> Task ") && line.endsWith(" FAILED")) ||
+            line.contains(": error:") ||
+            line.startsWith("* What went wrong")
+    }
+    val text = if (start >= 0) lines.drop(start) else lines.takeLast(200)
+    return text.joinToString("\n").trim().take(limit)
+}
+
+internal fun compileGateFeedback(errors: String): String =
+    "The edited tree does not compile, so the checker was not run on it. " +
+        "The build compiles main, generated and test sources. A file under a build " +
+        "directory is generated from a source file: fix the source file it was generated from. " +
+        "Fix these compile errors:\n$errors"
 
 internal fun checkerCompletedSuccessfully(checker: pipeline.ports.CheckerResult): Boolean =
     checkerCompletedSuccessfully(checker.checkerInvoked, checker.success)

@@ -100,6 +100,23 @@ class GradleBuildRunner(
         )
     }
 
+    override suspend fun compileTests(worktreeDir: File, checker: CheckerConfig?): BuildResult {
+        val env = baseEnv().toMutableMap()
+        val args = mutableListOf(
+            build.wrapperExecutable,
+            prefixed(build.testCompileTask),
+            "--console=plain", "--stacktrace", "--no-watch-fs"
+        )
+        if (checker != null) addCheckerInit(worktreeDir, checker, emptyList(), args, env)
+        val result = runGradle(worktreeDir, args, env)
+        return BuildResult(
+            success = result.exitCode == 0 && !result.timedOut,
+            exitCode = result.exitCode,
+            output = result.output,
+            timedOut = result.timedOut
+        )
+    }
+
     override suspend fun runTests(
         worktreeDir: File,
         testFilter: TestCoordinate?,

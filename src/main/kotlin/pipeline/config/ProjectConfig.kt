@@ -219,6 +219,11 @@ data class BuildSection(
     val subproject: String = "",
     @SerialName("compile_task") val compileTask: String = "compileJava",
     @SerialName("test_task") val testTask: String = "test",
+    /**
+     * Builds every class the test task needs (main, generated and test
+     * sources) without running tests. Repair's compile gate runs it.
+     */
+    @SerialName("test_compile_task") val testCompileTask: String = "testClasses",
     @SerialName("checker_task") val checkerTask: String = "checkerPass",
     /**
      * Feature version of the JDK that runs Gradle in the runtime image (set as
