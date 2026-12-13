@@ -3,9 +3,16 @@
   <component name="VcsDirectoryMappings">
     <mapping directory="" vcs="Git" />
     <mapping directory="$PROJECT_DIR$/eval-repos/JSqlParser" vcs="Git" />
+    <mapping directory="$PROJECT_DIR$/eval-repos/JsonPath" vcs="Git" />
     <mapping directory="$PROJECT_DIR$/eval-repos/RoaringBitmap" vcs="Git" />
     <mapping directory="$PROJECT_DIR$/eval-repos/agrona" vcs="Git" />
+    <mapping directory="$PROJECT_DIR$/eval-repos/caffeine" vcs="Git" />
     <mapping directory="$PROJECT_DIR$/eval-repos/cmsx" vcs="Git" />
+    <mapping directory="$PROJECT_DIR$/eval-repos/jobrunr" vcs="Git" />
+    <mapping directory="$PROJECT_DIR$/eval-repos/picocli" vcs="Git" />
+    <mapping directory="$PROJECT_DIR$/eval-repos/reactor-core" vcs="Git" />
+    <mapping directory="$PROJECT_DIR$/eval-repos/resilience4j" vcs="Git" />
     <mapping directory="$PROJECT_DIR$/eval-repos/synthetic-id-swap" vcs="Git" />
+    <mapping directory="$PROJECT_DIR$/eval-repos/wiremock" vcs="Git" />
   </component>
 </project>
