@@ -336,8 +336,8 @@ class ApplicationStage(
             if (coverage != null && !coverage.passed) {
                 val uncovered = coverage.uncovered.take(10).joinToString("\n") { "- ${it.display}" }
                 if (coverageMode == CoverageGateMode.ENFORCE) {
-                    feedback = "The placement did not annotate any method the defect-fix diff modified. " +
-                        "The tree was reset to clean C-1; re-apply the placement guide so at least one " +
+                    feedback = "The placement did not annotate any of the required coverage target members. " +
+                        "The tree was reset; re-apply the placement guide so at least one " +
                         "of these members carries a qualifier:\n$uncovered"
                     DiscardedAttemptRecorder.record(
                         ctx, StageName.APPLICATION, attempt, attemptStartedMs, effectivePrompt,
@@ -844,21 +844,21 @@ internal fun applicationPrompt(template: String, lattice: SynthesizedLattice, ct
 }
 
 /**
- * Application is not the blind fixer, so it may see which members the defect
- * diff modified. Repair never receives this text. The section is omitted when
- * the gate is off or no targets could be derived.
+ * Lists the coverage-target members for Application without revealing that
+ * they were derived from the defect-fix diff. Repair never receives this text.
+ * The section is omitted when the gate is off or no targets could be derived.
  */
 internal fun coverageTargetsSection(targets: List<CoverageTarget>, mode: CoverageGateMode): String {
     if (mode == CoverageGateMode.OFF || targets.isEmpty()) return ""
     val enforcement = if (mode == CoverageGateMode.ENFORCE) {
-        "At least one of them must receive a qualifier; otherwise the harness\n" +
-            "rejects the placement and resets the tree."
+        "At least one of them must receive a qualifier; otherwise the placement\n" +
+            "is rejected and the tree is reset."
     } else {
         "A miss is recorded in the coverage audit but does not reset the tree."
     }
     val list = targets.take(12).joinToString("\n") { "- `${it.display}`" }
-    return "\n\n## Defect-flow coverage targets\n\n" +
-        "The harness derived these members from the defect's production diff. " +
+    return "\n\n## Priority coverage targets\n\n" +
+        "Ensure the placement policy covers these members in scope. " +
         enforcement + "\n\n" + list + "\n"
 }
 

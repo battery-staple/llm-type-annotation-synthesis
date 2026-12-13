@@ -162,6 +162,13 @@ class ApplicationCoverageGateTest {
                 assertEquals(ctx.config.application.retrySessions, records.size)
                 assertTrue(records.all { it.discardCheck == DiscardCheck.COVERAGE })
                 assertTrue(records.all { it.feedback!!.contains("Main.target") })
+                assertTrue(
+                    records.all { record ->
+                        val msg = record.feedback!!
+                        !msg.contains("defect", ignoreCase = true) && !msg.contains("diff", ignoreCase = true)
+                    },
+                    "coverage retry feedback must not mention a defect or diff",
+                )
                 assertEquals("", Git.statusPorcelain(worktree).trim())
             }
         } finally {
@@ -242,7 +249,7 @@ class ApplicationCoverageGateTest {
                 assertEquals(2, runner.checkerCalls)
                 assertTrue(database.readDiscardedAttempts(runId).isEmpty())
                 assertTrue(
-                    !agent.prompts.single().contains("Defect-flow coverage targets"),
+                    !agent.prompts.single().contains("Priority coverage targets"),
                     "an off gate must not reveal locations to the application agent",
                 )
                 assertTrue(
@@ -283,7 +290,13 @@ class ApplicationCoverageGateTest {
                 )
 
                 assertTrue(outcome is StageResult.Success, "outcome was $outcome")
-                assertTrue(agent.prompts.single().contains("Defect-flow coverage targets"))
+                val prompt = agent.prompts.single()
+                assertTrue(prompt.contains("Priority coverage targets"))
+                val coverageSection = prompt.substringAfter("## Priority coverage targets")
+                assertTrue(
+                    !coverageSection.contains("defect", ignoreCase = true) && !coverageSection.contains("diff", ignoreCase = true),
+                    "coverage targets section must not mention a defect or diff",
+                )
                 assertEquals(2, runner.checkerCalls)
                 assertTrue(database.readDiscardedAttempts(runId).isEmpty())
                 val audit = File(outcome.bundleDir!!, ArtifactNames.COVERAGE_AUDIT)
