@@ -1,9 +1,9 @@
 # Dockerization Plan: Containerized Builds and Agent Sessions
 
 Status: proposed (2026-11-23), revised the same day after a review against the
-code. Phases 0, 0.5, 1, and 2 are implemented on `main`, and Phase 3 on branch
-`docker-hardening`, which starts from `main` (see the status sections in §5);
-Phase 4 is not started. The Phase 0 review changed
+code. Phases 0 through 3 are implemented on `main` (Phase 3 merged on
+2026-12-07 as `f5b094f`; see the status sections in §5); Phase 4 is not
+started. The Phase 0 review changed
 four parts of the design: the `init.d` script turned out to be written by a
 pipeline agent (§1), bug 4 uses an allowlist rather than clearing every
 inherited flag (§7.5), module projects also need `-Xlint:-exports` (§7.6), and
@@ -620,10 +620,11 @@ With the old template, the same probes fail as described in the Background
 RoaringBitmap fails while creating `checkerPass`. That last failure was not in
 the original list.
 
-Not yet done for the Phase 0 exit: re-running `synthetic-id-swap` and `cmsx`
-through the full pipeline on the host to compare verdicts now that the
-agent-written `init.d` script is gone (this runs LLM agents), and a full
-pipeline run of JSqlParser and Agrona.
+Left open at the Phase 0 exit and done since: `synthetic-id-swap` and `cmsx`
+ran through the full pipeline on the host without the agent-written `init.d`
+script in the Phase 1 parity runs (below), and JSqlParser and Agrona ran
+through the full pipeline in Docker in the reruns of 2026-12-07/08 (Phase 3
+status).
 
 ### Phase 0.5 status (2026-11-23)
 
@@ -886,8 +887,8 @@ Items marked "Phase 3" were closed there; see the Phase 3 status below.
 
 ### Phase 3 status (2026-12-03)
 
-Implemented on branch `docker-hardening`, with image `lltas-runtime:0.3` =
-`sha256:9c9a88e5…`. `deviations.md` items 109–120 record the decisions.
+Implemented on branch `docker-hardening` and merged into `main` on 2026-12-07
+(PR #1, `f5b094f`), with image `lltas-runtime:0.3` = `sha256:9c9a88e5…`. `deviations.md` items 109–120 record the decisions.
 
 | Exit criterion | Result |
 |---|---|
@@ -931,6 +932,54 @@ run was made on Linux.
 - **SELinux hosts are not handled.** Bind mounts are not relabelled (`:z`).
 - Still open from Phase 2: the egress allowlist is per host, and host agents
   still read `~/.config/opencode/AGENTS.md`.
+
+#### Reruns of the affected Docker runs (2026-12-07/08)
+
+Every Docker run from 2026-11-29 to 2026-11-30 (image 0.2) that reached a
+verdict was affected by the broken `run-checker.sh` (item 111): 17 runs across
+11 benchmarks. Each of the 11 was rerun once after the merge, on image 0.3 with
+`--backend docker --build-jobs 1` and `opencode-go/deepseek-v4.1-flash`. The
+older runs are still in the database.
+
+| Benchmark | Run | Verdict | Cause, where not a success |
+|---|---|---|---|
+| synthetic-id-swap | `924f6f00` | full_success | |
+| roaringbitmap-runcontainer-foreach | `f0843e0d` | full_success | Repair bypasses the buggy `RunContainer.forEach` rather than fixing it |
+| agrona-readutf-unsigned-length | `d329d512` | full_success | |
+| roaringbitmap-reverse-iter-short | `06316327` | type_success_runtime_fail | |
+| roaringbitmap-absent-values | `5dca1825` | type_success_runtime_fail | |
+| cmsx-cli-token-authenticated-user | `cbd15f5b` | type_success_runtime_fail | |
+| cmsx-assignment-extension | `1010db4d` | fixer_incomplete | Needed a triage fix (below) |
+| jsqlparser-index-kind | `73310a21` | verification_missing | Application session hit the 15-minute `agent.timeout_ms` |
+| agrona-bounds-check | `8a48f0a9` | verification_missing | Guardrail rejections: a contract on the bottom qualifier, then a written `placement_guide.md` (both since fixed) |
+| agrona-readline-unsigned | `6032e1f0` | verification_missing | Repair rewrote code, probably breaking the compile |
+| cmsx-authorized-user-admin-check | `0fe849af` | verification_missing | Repair timeouts; 462 errors from a non-root default qualifier |
+
+`cmsx-assignment-extension` first failed triage (`c8716208`) and fails it on
+every attempt: `TestPatchSupport` trimmed split diff blocks and produced a
+corrupt patch. `1010db4d` ran with the fix, since merged as `8ea5427`. Run
+`b4990352` was interrupted
+when the batch was paused.
+
+None of these is a Docker failure. The reruns found these pipeline problems.
+Two are fixed:
+
+- The application prompt carried the synthesis-only instruction to record
+  qualifiers in `placement_guide.md`; agents wrote that file and the filesystem
+  guard rejected the session. Fixed in `b3459bf` (deviation 129): application
+  now gets its own wording of the contract and dependent qualifier rules.
+- Synthesis could record contracts on the lattice's bottom qualifier, which
+  `AstGuard` rejected. Fixed in `202781a` (deviation 130): `AstGuard` now
+  accepts contracts on the bottom.
+
+These are not fixed yet:
+
+- A lattice whose `@DefaultQualifierInHierarchy` is not the top qualifier
+  floods the checker with errors.
+- An agent can copy `run-checker.sh` without its redaction filter
+  (`agrona-readline-unsigned` did), which defeats the redaction.
+- A discarded attempt is recorded twice.
+- The verdict does not record the root cause of a failure.
 
 ### Containment canary test
 
