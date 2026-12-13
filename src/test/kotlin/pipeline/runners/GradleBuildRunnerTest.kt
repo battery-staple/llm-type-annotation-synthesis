@@ -231,6 +231,70 @@ class GradleBuildRunnerTest {
         }
     }
 
+    /**
+     * The build cache is enabled centrally so identical compile inputs in fresh
+     * worktrees restore FROM-CACHE. Test/checkerPass tasks are excluded
+     * per-task by the init scripts (`cacheIf=false`), never by disabling the
+     * cache for the whole invocation.
+     */
+    @Test
+    fun `compile test and checker invocations enable the build cache`() = runBlocking {
+        val dir = tempDir("gradle-runner-build-cache")
+        try {
+            runner().compile(dir, checker = null)
+            val compileArgs = FakeGradle.args(dir)
+            assertTrue("--build-cache" in compileArgs, "got: $compileArgs")
+            assertFalse("--no-build-cache" in compileArgs, "got: $compileArgs")
+
+            runner().runTests(dir, testFilter = null)
+            val testArgs = FakeGradle.args(dir)
+            assertTrue("--build-cache" in testArgs, "got: $testArgs")
+            assertFalse("--no-build-cache" in testArgs, "got: $testArgs")
+            val initScripts = testArgs.zipWithNext()
+                .filter { it.first == "--init-script" }
+                .map { it.second }
+            val guard = initScripts.singleOrNull { it.endsWith("buildcache-guard.init.gradle") }
+            assertTrue(guard != null, "test runs must attach the cache guard init script: $testArgs")
+            val guardFile = File(guard)
+            assertTrue(guardFile.isAbsolute && guardFile.isFile, "guard script must exist at an absolute path: $guard")
+            assertEquals(".pipeline-init", guardFile.parentFile.name)
+            assertFalse(guardFile.absolutePath.startsWith(dir.absolutePath + File.separator),
+                "guard script must live outside the worktree: $guard")
+
+            runner().runChecker(
+                worktreeDir = dir,
+                checkerHome = File(dir, "checker-home"),
+                customQualsJar = File(dir, "quals.jar"),
+                processor = "org.checkerframework.common.subtyping.SubtypingChecker",
+                quals = emptyList(),
+                checkerCategory = CheckerCategory.BUILTIN_CHECKER,
+                guardrailsMode = GuardrailsMode.DISABLED
+            )
+            val checkerArgs = FakeGradle.args(dir)
+            assertTrue("--build-cache" in checkerArgs, "got: $checkerArgs")
+            assertFalse("--no-build-cache" in checkerArgs, "got: $checkerArgs")
+        } finally {
+            FileOps.deleteRecursively(dir)
+        }
+    }
+
+    @Test
+    fun `an explicit no-build-cache opt-out is respected without a contradictory flag`() = runBlocking {
+        val dir = tempDir("gradle-runner-no-build-cache")
+        try {
+            val preflightStyle = GradleBuildRunner(
+                ProjectConfig(), BuildSection(), "17", "17",
+                extraGradleArgs = listOf("--no-build-cache")
+            )
+            preflightStyle.compile(dir, checker = null)
+            val args = FakeGradle.args(dir)
+            assertTrue("--no-build-cache" in args, "got: $args")
+            assertFalse("--build-cache" in args, "contradictory cache flags must never appear together: $args")
+        } finally {
+            FileOps.deleteRecursively(dir)
+        }
+    }
+
     @Test
     fun `checker task and absolute init script outside the worktree stay pinned`() = runBlocking {
         val dir = tempDir("gradle-runner-checker-args")

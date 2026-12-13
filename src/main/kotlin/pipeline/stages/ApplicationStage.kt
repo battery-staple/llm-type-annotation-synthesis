@@ -973,7 +973,7 @@ internal fun writeRunCompileScript(
         SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
         cd "${'$'}SCRIPT_DIR"
         $HARNESS_ENV_PLACEHOLDER
-        exec ${ctx.build.wrapperExecutable} $tasks --init-script "${layout.initScript}" --console=plain${agentGradleArgs(layout)}
+        exec "${ctx.build.wrapperExecutable}" $tasks --init-script "${layout.initScript}" --console=plain --build-cache${agentGradleArgs(layout)}
         """.trimIndent().replace(HARNESS_ENV_PLACEHOLDER, harnessEnvExports(checker, ctx, layout)),
     )
     helper.setExecutable(true)

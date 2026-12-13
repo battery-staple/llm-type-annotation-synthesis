@@ -129,7 +129,7 @@ class CheckerInitScriptTest {
             writeRunCheckerScript(workspace, checker(root), ctx)
 
             val script = workspace.resolve("run-checker.sh").readText()
-            assertContains(script, "exec ./gradlew :core:checkerPass --init-script")
+            assertContains(script, "exec \"./gradlew\" :core:checkerPass --init-script")
             assertContains(script, "export CF_AQUALS=\"policy.qual.RawPolicyState\"")
         } finally {
             FileOps.deleteRecursively(root)
@@ -168,7 +168,7 @@ class CheckerInitScriptTest {
 
             val script = workspace.resolve("run-compile.sh").readText()
             assertTrue(script.startsWith("#!/usr/bin/env bash\n"), "shebang must start the file:\n$script")
-            assertContains(script, "exec ./gradlew :core:compileJava :core:compileTestJava --init-script")
+            assertContains(script, "exec \"./gradlew\" :core:compileJava :core:compileTestJava --init-script")
             assertContains(script, "export CUSTOM_QUAL_JAR_PATH=\"\$SCRIPT_DIR/.agent-libs/custom-quals.jar\"")
             assertContains(script, "export CF_AQUALS=\"policy.qual.RawPolicyState\"")
             assertFalse("checkerPass" in script, "the application agent must not run the checker")
@@ -205,8 +205,8 @@ class CheckerInitScriptTest {
             assertContains(checkerScript, "COUNT_DIR=\"\$SCRIPT_DIR/../.checker-invocations\"")
             assertContains(checkerScript, "exec > >(python3 \"\$SCRIPT_DIR/../.pipeline-init/redact-checker-output.py\" --token '[REDACTED]') 2>&1")
             assertFalse("flock" in checkerScript || "@@" in checkerScript, checkerScript)
-            assertTrue(checkerScript.trimEnd().endsWith("--init-script \"\$SCRIPT_DIR/../.pipeline-init/checker.init.gradle\""), checkerScript)
-            assertTrue(compileScript.trimEnd().endsWith("--init-script \"\$SCRIPT_DIR/../.pipeline-init/checker.init.gradle\" --console=plain"), compileScript)
+            assertTrue(checkerScript.trimEnd().endsWith("--init-script \"\$SCRIPT_DIR/../.pipeline-init/checker.init.gradle\" --build-cache"), checkerScript)
+            assertTrue(compileScript.trimEnd().endsWith("--init-script \"\$SCRIPT_DIR/../.pipeline-init/checker.init.gradle\" --console=plain --build-cache"), compileScript)
             listOf(checkerScript, compileScript).forEach { script ->
                 assertFalse("JAVA_HOME" in script || "--offline" in script || "/gradle-ro" in script, script)
                 assertContains(script, "export CHECKERFRAMEWORK_HOME=\"${ctx.config.environment.checkerFrameworkHome}\"")
@@ -240,10 +240,10 @@ class CheckerInitScriptTest {
             assertContains(checkerScript, "COUNT_DIR=\"/state/checker-invocations\"")
             assertContains(
                 checkerScript,
-                "exec ./gradlew :core:checkerPass --init-script \"/harness/checker.init.gradle\" '--offline' " +
+                "exec \"./gradlew\" :core:checkerPass --init-script \"/harness/checker.init.gradle\" --build-cache '--offline' " +
                     "'-Porg.gradle.java.installations.paths=/opt/java/17,/opt/java/21'"
             )
-            assertContains(compileScript, "--init-script \"/harness/checker.init.gradle\" --console=plain '--offline'")
+            assertContains(compileScript, "--init-script \"/harness/checker.init.gradle\" --console=plain --build-cache '--offline'")
             assertContains(checkerScript, "exec > >(/usr/bin/python3 -I /harness/redact-checker-output.py --token '[REDACTED]') 2>&1")
             assertFalse("../" in checkerScript || "../" in compileScript, "a container helper has nothing beside its workspace")
             // Waiting for a slot comes after the budget check and before the run is counted.
@@ -259,7 +259,7 @@ class CheckerInitScriptTest {
             }
             // The prelude runs after the exports and before Gradle.
             assertTrue(checkerScript.indexOf("export JAVA_HOME") < checkerScript.indexOf("echo prelude"))
-            assertTrue(checkerScript.indexOf("echo prelude") < checkerScript.indexOf("exec ./gradlew"))
+            assertTrue(checkerScript.indexOf("echo prelude") < checkerScript.indexOf("exec \"./gradlew\""))
         } finally {
             FileOps.deleteRecursively(root)
         }

@@ -32,6 +32,7 @@ import pipeline.ports.TestRunResult
 import pipeline.ports.TestStatus
 import pipeline.stages.IngestionStage.Companion.contentHashOrMissing
 import pipeline.util.Git
+import pipeline.validators.SourceRoots
 import pipeline.util.PipelineJson
 
 /**
@@ -60,6 +61,21 @@ class VerificationStage(private val buildRunner: BuildRunner) : PipelineStage<Ve
             "repair_patch" to contentHashOrMissing(input.repair.repairPatch),
             "repair_final_log" to contentHashOrMissing(input.repair.finalCheckerErrorsLog),
             "repair_remaining_errors" to input.repair.remainingTypeErrors,
+            // Checker reuse replaces a live run with carried repair evidence;
+            // the evidence identity must be part of the key so a fresh result
+            // and a stale-result fallback never share a verification bundle.
+            "repair_checker_evidence" to listOf(
+                input.repair.finalCheckerOnFinalTree.toString(),
+                input.repair.finalCheckerInvoked.toString(),
+                input.repair.finalCheckerSuccess.toString(),
+                input.repair.finalCheckerTimedOut.toString(),
+                input.repair.finalCheckerExitCode?.toString().orEmpty(),
+                input.repair.finalCheckerWarningCount?.toString().orEmpty(),
+                input.repair.finalCheckerProcessor.orEmpty(),
+                input.repair.finalCheckerCategory?.name.orEmpty(),
+                input.repair.finalCheckerQuals.sorted().joinToString(","),
+                input.repair.finalCheckerCustomQualsJarSha.orEmpty(),
+            ).joinToString("|"),
             "processor" to input.lattice.processor,
             "custom_quals_jar_sha" to contentHashOrMissing(input.lattice.customQualsJar),
             "quals" to input.lattice.qualifierClassNames.map { it.value }.sorted(),
@@ -141,19 +157,41 @@ class VerificationStage(private val buildRunner: BuildRunner) : PipelineStage<Ve
             sampleTemperature = 0.0
         )
 
-        // b. Final checker run (main sources only, via BuildRunner).
-        log.info { "Verification: running final checker ${input.lattice.processor}" }
+        // b. Final checker run (main sources only, via BuildRunner). When the
+        // repair stage's last checker already ran on this exact production
+        // tree and the test-side patches touch test roots only, reuse its
+        // evidence (see repairCheckerReusable) instead of paying for a second
+        // identical checker pass; everything downstream (telemetry row, log
+        // artifact, declaration-validity gate, verdict) is unchanged.
         val metrics = BuildMetrics(ctx, buildRunner)
-        val checker = metrics.checker(
-            "final checker",
-            worktreeDir = worktree,
-            checkerHome = File(ctx.config.environment.checkerFrameworkHome),
-            customQualsJar = input.lattice.customQualsJar,
-            processor = input.lattice.processor,
-            quals = input.lattice.qualifierClassNames,
-            checkerCategory = input.lattice.checkerCategory,
-            guardrailsMode = ctx.config.guardrails.mode
+        val reuseRepairChecker = repairCheckerReusable(
+            ctx.productionRoots, ctx.testRoots, input, supportPatchOk, testPatchOk
         )
+        val checker = if (reuseRepairChecker) {
+            log.info { "Verification: reusing repair final checker evidence (production sources unchanged by test patches)" }
+            CheckerResult(
+                success = true,
+                exitCode = input.repair.finalCheckerExitCode!!,
+                checkerInvoked = true,
+                errorCount = input.repair.remainingTypeErrors,
+                warningCount = input.repair.finalCheckerWarningCount!!,
+                diagnostics = input.repair.finalCheckerDiagnostics,
+                diagnosticsLog = input.repair.finalCheckerErrorsLog,
+                timedOut = false
+            )
+        } else {
+            log.info { "Verification: running final checker ${input.lattice.processor}" }
+            metrics.checker(
+                "final checker",
+                worktreeDir = worktree,
+                checkerHome = File(ctx.config.environment.checkerFrameworkHome),
+                customQualsJar = input.lattice.customQualsJar,
+                processor = input.lattice.processor,
+                quals = input.lattice.qualifierClassNames,
+                checkerCategory = input.lattice.checkerCategory,
+                guardrailsMode = ctx.config.guardrails.mode
+            )
+        }
         val checkerLogArtifact = writer.copyIn(ArtifactNames.FINAL_CHECKER_ERRORS, checker.diagnosticsLog)
         val checkerRunId = TelemetryIds.id()
         recordCheckerTelemetry(ctx, input, checker, checkerRunId, checkerLogArtifact.absolutePath)
@@ -736,6 +774,65 @@ class VerificationStage(private val buildRunner: BuildRunner) : PipelineStage<Ve
                     }
                 }
             )
+
+        /**
+         * True when the repair stage's final checker evidence can stand in for
+         * verification's own checker run. Fail-closed: any doubt (stale or
+         * legacy evidence, identity drift, a support patch with changes, or a
+         * test patch touching anything outside test roots) means a live run.
+         * Support patches are build configuration by construction and can
+         * rewire the checker inputs, so any non-empty one disqualifies reuse
+         * even though it never touches production sources directly.
+         */
+        internal fun repairCheckerReusable(
+            productionRoots: List<String>,
+            testRoots: List<String>,
+            input: VerificationInput,
+            supportPatchOk: Boolean,
+            testPatchOk: Boolean,
+        ): Boolean {
+            val repair = input.repair
+            if (!repair.finalCheckerOnFinalTree) return false
+            if (!repair.finalCheckerInvoked || !repair.finalCheckerSuccess || repair.finalCheckerTimedOut) return false
+            repair.finalCheckerExitCode ?: return false
+            val warningCount = repair.finalCheckerWarningCount ?: return false
+            if (repair.remainingTypeErrors < 0) return false
+            if (repair.finalCheckerDiagnostics.count { it.severity == "error" } != repair.remainingTypeErrors) return false
+            if (repair.finalCheckerDiagnostics.count { it.severity == "warning" } != warningCount) return false
+            val logFile = repair.finalCheckerErrorsLog
+            if (!logFile.isFile) return false
+            val head = runCatching {
+                logFile.inputStream().use { it.readNBytes(64).toString(Charsets.UTF_8) }
+            }.getOrDefault("")
+            if (head.startsWith("no checker run was performed")) return false
+            val lattice = input.lattice
+            if (repair.finalCheckerProcessor != lattice.processor) return false
+            if (repair.finalCheckerCategory != lattice.checkerCategory) return false
+            if (repair.finalCheckerQuals.sorted() != lattice.qualifierClassNames.map { it.value }.sorted()) return false
+            if (repair.finalCheckerCustomQualsJarSha != contentHashOrMissing(lattice.customQualsJar)) return false
+            if (!supportPatchOk || !testPatchOk) return false
+            if (supportPatchHasChanges(input.sample.testSupportPatchFile)) return false
+            val testPatch = input.sample.testPatchFile
+            val paths = if (testPatch.isFile && testPatch.length() > 0L) {
+                ManifestTriageStage.extractPatchedPaths(testPatch.readText())
+            } else {
+                emptyList()
+            }
+            return paths.all { path ->
+                path.isNotBlank() &&
+                    !path.startsWith("/") &&
+                    path.split('/').none { it == ".." } &&
+                    SourceRoots.isTestDir(path, testRoots) &&
+                    !SourceRoots.isProductionPath(path, productionRoots) &&
+                    !TestPatchSupport.isBuildConfigPath(path)
+            }
+        }
+
+        private fun supportPatchHasChanges(file: File?): Boolean {
+            if (file == null || !file.isFile || file.length() == 0L) return false
+            val text = file.readText()
+            return text.isNotBlank() && TestPatchSupport.hasChanges(text)
+        }
 
         internal fun testsAddedByPatch(patchFile: File): Set<TestCoordinate> {
             if (!patchFile.isFile) return emptySet()

@@ -135,6 +135,9 @@ class GradleBuildRunner(
             args += "--tests"
             args += testFilter.gradleFilter
         }
+        // Test execution must never restore FROM-CACHE (see
+        // buildcache-guard.init.gradle); compile tasks feeding it still can.
+        args += listOf("--init-script", renderGuardInitScript(worktreeDir).absolutePath)
         if (checker != null) addCheckerInit(worktreeDir, checker, extraClasspath, args, env)
         val result = runGradle(worktreeDir, args, env)
         val output = result.output
@@ -306,6 +309,12 @@ class GradleBuildRunner(
         return CheckerInitScript.writeTo(anchor.resolve(".pipeline-init"))
     }
 
+    /** Copies the build-cache guard outside the worktree, next to the checker init script. */
+    private fun renderGuardInitScript(worktreeDir: File): File {
+        val anchor = worktreeDir.absoluteFile.parentFile ?: worktreeDir.absoluteFile
+        return CheckerInitScript.writeGuardTo(anchor.resolve(".pipeline-init"))
+    }
+
     private suspend fun runGradle(
         worktreeDir: File,
         args: List<String>,
@@ -322,8 +331,20 @@ class GradleBuildRunner(
         }.onFailure { logger.warn(it) { "Cannot prepare Gradle settings isolation for $worktreeDir" } }
         val timeoutSeconds = maxOf(60L, config.agent.timeoutMs / 1000L)
         val backendArgs = (backend as? DockerBackend)?.toolchainArgs.orEmpty()
+        // Build cache on by default: stages run in fresh worktrees, so project-local
+        // incremental state never survives, but identical compile inputs (same C-1
+        // sources across ingestion/triage/repair/verification) restore FROM-CACHE
+        // from the shared Gradle home instead of recompiling. Cacheability is
+        // per-task: checkerPass (checker.init.gradle) and Test tasks
+        // (buildcache-guard.init.gradle) are cacheIf=false, so diagnostics and
+        // test execution are never restored. A caller that already chose a cache
+        // flag (preflight passes --no-build-cache via extraGradleArgs) wins, so
+        // the two flags never appear together.
+        val cacheArgs = if ("--no-build-cache" in extraGradleArgs || "--build-cache" in extraGradleArgs ||
+            "--no-build-cache" in args || "--build-cache" in args
+        ) emptyList() else listOf("--build-cache")
         val spec = ExecSpec(
-            command = args + extraGradleArgs + backendArgs,
+            command = args + cacheArgs + extraGradleArgs + backendArgs,
             cwd = worktreeDir.absoluteFile,
             environment = env,
             mounts = buildMounts(worktreeDir, args, env, writableDirs),

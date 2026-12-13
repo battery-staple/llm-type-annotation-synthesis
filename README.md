@@ -187,8 +187,12 @@ full suite and `--no-cache` ignores cached results. The summary compares each
 outcome with the entry's `expected_preflight` prediction. Preflight never lets
 Gradle download a toolchain, so a missing JDK is reported as `jdk_unavailable`,
 and it runs with `--no-build-cache`, so the full suite really runs even in
-projects that enable Gradle's build cache. The other stages keep the project's
-cache setting.
+projects that enable Gradle's build cache. The other stages enable Gradle's
+build cache (`--build-cache`): stages run in fresh worktrees, so identical
+compile inputs restore FROM-CACHE from the shared Gradle home instead of
+recompiling. Test execution and the checker's `checkerPass` task are excluded
+per-task (`cacheIf=false` in the harness init scripts), so test results and
+diagnostics are never restored — only compile-type tasks benefit.
 
 ### Backfilling cached verification verdicts
 

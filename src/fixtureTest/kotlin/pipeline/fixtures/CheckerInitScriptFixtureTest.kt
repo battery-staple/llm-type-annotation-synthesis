@@ -302,6 +302,46 @@ class CheckerInitScriptFixtureTest {
         assertFalse(":checkerPass" in output, output)
     }
 
+    // --- Build cache -----------------------------------------------------------
+
+    /**
+     * checkerPass is `cacheIf=false` + `upToDateWhen=false`: with
+     * `--build-cache` enabled, a second identical invocation must still
+     * execute and print diagnostics. A FROM-CACHE/UP-TO-DATE pass prints
+     * nothing and would be misread as a clean run.
+     */
+    @Test
+    fun `checkerPass executes on every invocation even with the build cache enabled`() = fixture { p ->
+        p.strictGroovyBuild()
+        p.packageInfo()
+        p.account(planted = 1)
+        p.testSupport()
+
+        p.assertPlantedErrorsReported(p.run("--build-cache", "checkerPass"))
+        val second = p.run("--build-cache", "checkerPass")
+        p.assertPlantedErrorsReported(second)
+        val outcome = second.task(":checkerPass")?.outcome
+        assertTrue(
+            outcome != TaskOutcome.FROM_CACHE && outcome != TaskOutcome.UP_TO_DATE,
+            "checkerPass must execute on the second run, outcome=$outcome:\n${second.output}",
+        )
+    }
+
+    /** The Test cache guard must load and apply cleanly on a plain java project. */
+    @Test
+    fun `buildcache guard init script applies to a java project`() = fixture { p ->
+        p.groovyBuild("")
+        p.account(planted = 0)
+        p.testSupport()
+
+        val result = p.run(
+            "compileJava",
+            "compileTestJava",
+            initScripts = listOf(INIT_SCRIPT, GUARD_SCRIPT),
+        )
+        assertSucceeded(result, ":compileJava", ":compileTestJava")
+    }
+
     // --- Fixture support -------------------------------------------------------
 
     private class Project(val dir: File) {
@@ -372,12 +412,19 @@ class CheckerInitScriptFixtureTest {
                 "    static @ProbeTop String id(@ProbeTop String value) { return new Account().id(value); }\n}\n",
         )
 
-        fun run(vararg tasks: String, env: Map<String, String> = emptyMap()): BuildResult {
+        fun run(
+            vararg tasks: String,
+            env: Map<String, String> = emptyMap(),
+            initScripts: List<File> = listOf(INIT_SCRIPT),
+        ): BuildResult {
             val runner = GradleRunner.create()
                 .withProjectDir(dir)
                 .withTestKitDir(TESTKIT_DIR)
                 .withEnvironment(fixtureEnvironment() + env)
-                .withArguments(listOf("--init-script", INIT_SCRIPT.path, "--console=plain", "--stacktrace") + tasks)
+                .withArguments(
+                    listOf("--console=plain", "--stacktrace") +
+                        initScripts.flatMap { listOf("--init-script", it.path) } + tasks
+                )
             return try {
                 runner.build()
             } catch (failure: UnexpectedBuildFailure) {
@@ -480,6 +527,9 @@ class CheckerInitScriptFixtureTest {
 
         /** The bundled template, outside every fixture project, as the harness renders it. */
         private val INIT_SCRIPT: File by lazy { CheckerInitScript.writeTo(HARNESS_DIR.resolve("init")) }
+
+        /** The bundled build-cache guard template, rendered as the harness renders it. */
+        private val GUARD_SCRIPT: File by lazy { CheckerInitScript.writeGuardTo(HARNESS_DIR.resolve("guard")) }
 
         /** The preflight probe lattice, compiled the way production compiles qualifiers (--release 8). */
         private val PROBE_JAR: File by lazy {

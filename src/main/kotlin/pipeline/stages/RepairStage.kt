@@ -6,6 +6,7 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -202,6 +203,7 @@ class RepairStage(
         // post-loop failure paths then leave it alone instead of saving the
         // same session a second time.
         var lastSessionRecorded = false
+        var lastCheckerResult: pipeline.ports.CheckerResult? = null
         var converged = false
         val timeoutSeconds = ctx.config.agent.timeoutMs / 1000
         val maxTurns = minOf(ctx.config.repair.retryTurns, ctx.config.agent.maxCheckerInvocations)
@@ -337,6 +339,7 @@ class RepairStage(
             if (checkerRunsUsed >= ctx.config.agent.maxCheckerInvocations) break
             val result = runStageChecker(ctx, worktree, checker, "repair_intermediate", turn, checkerRuns, checkerDiagnostics)
             checkerRunsUsed++
+            lastCheckerResult = result
             treeChangedSinceChecker = false
             errorProgression += result.errorCount
             lastDiagnostics = GradleOutputExcerpt.checkerOutput(sanitize(result.diagnosticsLog.readText()), MAX_FEEDBACK_CHARS)
@@ -414,6 +417,7 @@ class RepairStage(
             finalChecker = runStageChecker(ctx, worktree, checker, "repair_final", null, checkerRuns, checkerDiagnostics)
             finalCheckerRecord = checkerRuns.lastOrNull()
             checkerRunsUsed++
+            lastCheckerResult = finalChecker
             treeChangedSinceChecker = false
             if (finalChecker.timedOut) {
                 lastRunResult?.takeUnless { lastSessionRecorded }?.let { lastResult ->
@@ -447,6 +451,14 @@ class RepairStage(
             }
             return StageResult.TransientFailure(RuntimeException(haltMessage), stepsTaken, fullTranscript.toList())
         }
+
+        // Evidence carried to verification for checker reuse. It is only
+        // trustworthy when the last checker ran on the unchanged final tree;
+        // the budget-exhausted branch above reuses a stale result and must
+        // stay flagged as such so verification falls back to a live checker.
+        val finalEvidence = lastCheckerResult
+        val finalCheckerOnFinalTree = finalEvidence != null && !treeChangedSinceChecker
+        val finalCheckerJarSha = IngestionStage.contentHashOrMissing(checker.customQualsJar)
 
         val patchFile = PatchManager(worktree).writePatch(stagingDir.resolve(ArtifactNames.REPAIR_PATCH))
         writer.register(ArtifactNames.REPAIR_PATCH, patchFile)
@@ -526,6 +538,32 @@ class RepairStage(
                     put("total_tokens", JsonPrimitive(totalTokens))
                     put("agent_steps", JsonPrimitive(stepsTaken))
                     put("duration_ms", JsonPrimitive(durationMs))
+                    put("final_checker_exit_code", finalEvidence?.exitCode?.let { JsonPrimitive(it) } ?: JsonNull)
+                    put("final_checker_warning_count", finalEvidence?.warningCount?.let { JsonPrimitive(it) } ?: JsonNull)
+                    put("final_checker_invoked", JsonPrimitive(finalEvidence?.checkerInvoked ?: false))
+                    put("final_checker_success", JsonPrimitive(finalEvidence?.success ?: false))
+                    put("final_checker_timed_out", JsonPrimitive(finalEvidence?.timedOut ?: false))
+                    put("final_checker_on_final_tree", JsonPrimitive(finalCheckerOnFinalTree))
+                    put("final_checker_processor", JsonPrimitive(checker.processor))
+                    put("final_checker_category", JsonPrimitive(checker.checkerCategory.name.lowercase()))
+                    put(
+                        "final_checker_quals",
+                        JsonArray(checker.qualifierClassNames.map { JsonPrimitive(it.value) }),
+                    )
+                    put("final_checker_custom_quals_jar_sha", JsonPrimitive(finalCheckerJarSha))
+                    put(
+                        "final_checker_diagnostics",
+                        JsonArray((finalEvidence?.diagnostics ?: emptyList()).map { diagnostic ->
+                            buildJsonObject {
+                                put("file_path", JsonPrimitive(diagnostic.filePath))
+                                put("line_number", JsonPrimitive(diagnostic.lineNumber))
+                                put("column_number", diagnostic.columnNumber?.let { JsonPrimitive(it) } ?: JsonNull)
+                                put("severity", JsonPrimitive(diagnostic.severity))
+                                put("error_category", JsonPrimitive(diagnostic.errorCategory))
+                                put("message", JsonPrimitive(diagnostic.message))
+                            }
+                        }),
+                    )
                 },
             ),
         )
@@ -550,6 +588,17 @@ class RepairStage(
                 antiCheatFile,
                 guardrailEventsFile,
                 remainingTypeErrors,
+                finalCheckerDiagnostics = finalEvidence?.diagnostics ?: emptyList(),
+                finalCheckerExitCode = finalEvidence?.exitCode,
+                finalCheckerWarningCount = finalEvidence?.warningCount,
+                finalCheckerInvoked = finalEvidence?.checkerInvoked ?: false,
+                finalCheckerSuccess = finalEvidence?.success ?: false,
+                finalCheckerTimedOut = finalEvidence?.timedOut ?: false,
+                finalCheckerOnFinalTree = finalCheckerOnFinalTree,
+                finalCheckerProcessor = checker.processor,
+                finalCheckerCategory = checker.checkerCategory,
+                finalCheckerQuals = checker.qualifierClassNames.map { it.value },
+                finalCheckerCustomQualsJarSha = finalCheckerJarSha,
             ),
             key,
             manifest,
@@ -633,9 +682,42 @@ class RepairStage(
         val metrics = bundleDir.resolve(ArtifactNames.FIXER_METRICS)
         if (!patch.isFile || !log.isFile || !audit.isFile || !events.isFile || !metrics.isFile) return null
         return runCatching {
-            val remaining = PipelineJson.json.parseToJsonElement(metrics.readText())
-                .jsonObject["remaining_type_errors"]?.jsonPrimitive?.content?.toInt() ?: -1
-            RepairResult(patch, log, audit, events, remaining)
+            val obj = PipelineJson.json.parseToJsonElement(metrics.readText()).jsonObject
+            fun intOrNull(name: String) = obj[name]?.takeUnless { it is JsonNull }?.jsonPrimitive?.content?.toIntOrNull()
+            fun boolOrFalse(name: String) =
+                obj[name]?.takeUnless { it is JsonNull }?.jsonPrimitive?.content?.toBooleanStrictOrNull() ?: false
+            fun stringOrNull(name: String) =
+                obj[name]?.takeUnless { it is JsonNull }?.jsonPrimitive?.content
+            val remaining = intOrNull("remaining_type_errors") ?: -1
+            val diagnostics = (obj["final_checker_diagnostics"] as? JsonArray).orEmpty().mapNotNull { element ->
+                val d = element.jsonObject
+                val path = d["file_path"]?.jsonPrimitive?.content ?: return@mapNotNull null
+                pipeline.ports.CheckerDiagnostic(
+                    filePath = path,
+                    lineNumber = d["line_number"]?.jsonPrimitive?.content?.toIntOrNull() ?: 0,
+                    columnNumber = d["column_number"]?.takeUnless { it is JsonNull }
+                        ?.jsonPrimitive?.content?.toIntOrNull(),
+                    severity = d["severity"]?.jsonPrimitive?.content ?: "error",
+                    errorCategory = d["error_category"]?.jsonPrimitive?.content ?: "",
+                    message = d["message"]?.jsonPrimitive?.content ?: "",
+                )
+            }
+            RepairResult(
+                patch, log, audit, events, remaining,
+                finalCheckerDiagnostics = diagnostics,
+                finalCheckerExitCode = intOrNull("final_checker_exit_code"),
+                finalCheckerWarningCount = intOrNull("final_checker_warning_count"),
+                finalCheckerInvoked = boolOrFalse("final_checker_invoked"),
+                finalCheckerSuccess = boolOrFalse("final_checker_success"),
+                finalCheckerTimedOut = boolOrFalse("final_checker_timed_out"),
+                finalCheckerOnFinalTree = boolOrFalse("final_checker_on_final_tree"),
+                finalCheckerProcessor = stringOrNull("final_checker_processor"),
+                finalCheckerCategory = stringOrNull("final_checker_category")?.uppercase()
+                    ?.let { runCatching { CheckerCategory.valueOf(it) }.getOrNull() },
+                finalCheckerQuals = (obj["final_checker_quals"] as? JsonArray).orEmpty()
+                    .mapNotNull { it.jsonPrimitive.content.takeIf { name -> name.isNotBlank() } },
+                finalCheckerCustomQualsJarSha = stringOrNull("final_checker_custom_quals_jar_sha"),
+            )
         }.getOrNull()
     }
 
@@ -933,7 +1015,7 @@ internal fun writeRunCheckerScript(
         echo $((${'$'}COUNT + 1)) > "${'$'}COUNT_FILE"
         $HARNESS_ENV_PLACEHOLDER
         exec > >(${layout.redactCommand} --token '[REDACTED]') 2>&1
-        exec ${ctx.build.wrapperExecutable} ${qualifiedTask(ctx.build, ctx.build.checkerTask)} --init-script "${layout.initScript}"${agentGradleArgs(layout)}
+        exec "${ctx.build.wrapperExecutable}" ${qualifiedTask(ctx.build, ctx.build.checkerTask)} --init-script "${layout.initScript}" --build-cache${agentGradleArgs(layout)}
         """.trimIndent()
             .replace("$CHECKER_SLOT_PLACEHOLDER\n", layout.checkerSlotPrelude.ifBlank { null }?.plus("\n").orEmpty())
             .replace(HARNESS_ENV_PLACEHOLDER, harnessEnvExports(checker, ctx, layout)),

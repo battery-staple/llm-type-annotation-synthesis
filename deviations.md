@@ -1019,3 +1019,32 @@ features; they describe an earlier draft and remain historical context.
     budget, and a note of how many were left out. A failed build without
     diagnostics is shown from its first failed task or failure summary,
     without stack frames. The repair and application cache keys change.
+134. **The Gradle build cache is enabled for harness builds, and verification
+    can reuse the repair checker's evidence.** Stages run in fresh worktrees,
+    so project-local incremental state never survives between stages; with the
+    cache on, identical compile inputs (same C-1 sources across
+    ingestion/triage, same annotated tree across application/repair/
+    verification) restore FROM-CACHE from the shared Gradle home instead of
+    recompiling. `GradleBuildRunner` adds `--build-cache` to every invocation
+    unless the caller already chose a cache flag (preflight's
+    `--no-build-cache` still wins, so preflight checks always really run).
+    Cacheability is per-task: `checkerPass` is `cacheIf=false` +
+    `upToDateWhen=false` in `checker.init.gradle` (diagnostics are harvested
+    from stdout; a restored pass would look clean), and Test tasks are
+    `cacheIf=false` + `upToDateWhen=false` via the new
+    `buildcache-guard.init.gradle` init script attached to every test
+    invocation, so test execution is never restored either. Agent helpers
+    (`run-checker.sh`, `run-compile.sh`) also pass `--build-cache`, so agent
+    compiles populate the same cache the harness later hits. Separately,
+    `VerificationStage` skips its final checker run when the repair result
+    carries fresh final-checker evidence (`finalCheckerOnFinalTree`, identity
+    tuple, structured diagnostics — legacy bundles default to no evidence and
+    always run live) and the support patch is empty and the test patch touches
+    test roots only; it then synthesizes the same `verification_final`
+    telemetry row from the carried evidence so verdict views and cache-hit
+    backfill behave exactly as with a live run. The declaration-validity gate
+    runs on the carried diagnostics unchanged. The verification cache key now
+    includes the evidence tuple. Explicit compile steps that look redundant
+    (triage's C-1 compile, application's compile) are kept: they classify
+    build-broken vs test-compilation failures, and with the cache on they are
+    cheap when their inputs were already built.

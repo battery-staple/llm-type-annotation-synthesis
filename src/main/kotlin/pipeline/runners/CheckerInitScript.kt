@@ -21,6 +21,19 @@ object CheckerInitScript {
         dir.mkdirs()
         return dir.resolve(FILE_NAME).also { it.writeText(template()) }
     }
+
+    const val GUARD_RESOURCE = "/templates/buildcache-guard.init.gradle"
+    const val GUARD_FILE_NAME = "buildcache-guard.init.gradle"
+
+    fun guardTemplate(): String =
+        CheckerInitScript::class.java.getResourceAsStream(GUARD_RESOURCE)?.bufferedReader()?.use { it.readText() }
+            ?: error("$GUARD_FILE_NAME template not found on classpath")
+
+    /** Writes the build-cache guard template to `<dir>/buildcache-guard.init.gradle` and returns it. */
+    fun writeGuardTo(dir: File): File {
+        dir.mkdirs()
+        return dir.resolve(GUARD_FILE_NAME).also { it.writeText(guardTemplate()) }
+    }
 }
 
 /**

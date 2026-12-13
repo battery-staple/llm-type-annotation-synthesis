@@ -1,0 +1,19 @@
+// Harness build-cache guard, passed alongside checker.init.gradle (or alone)
+// on every test invocation.
+//
+// The harness enables Gradle's build cache so identical compile tasks in
+// fresh worktrees can restore FROM-CACHE instead of recompiling. Test
+// execution itself must never come from the cache: a restored test task
+// would report results without running any test. Compilation tasks feeding
+// the test task keep their normal cacheability.
+//
+// beforeProject + plugins.withId mirrors checker.init.gradle: an init-script
+// allprojects block can break buildSrc convention plugins.
+gradle.beforeProject { project ->
+    project.plugins.withId('java') {
+        project.tasks.withType(Test).configureEach { testTask ->
+            testTask.outputs.cacheIf { false }
+            testTask.outputs.upToDateWhen { false }
+        }
+    }
+}

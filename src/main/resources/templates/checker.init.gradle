@@ -29,8 +29,8 @@ def optional = { Project project, String key, String fallback ->
 // compileJava or test (the JavaCC plugin's JavaToJavaccDependencyAction streams
 // tasks.withType(JavaCompile) in afterEvaluate). A configure-time throw would
 // then fail builds that never run the checker. Gradle calls asArguments() only
-// when checkerPass executes. The @Input fields still take part in up-to-date
-// checks, so a changed lattice re-runs the checker.
+// when checkerPass executes. checkerPass always executes (see its
+// registration), so a changed lattice is picked up on the next invocation.
 class CheckerQualsArgumentProvider implements org.gradle.process.CommandLineArgumentProvider {
     @org.gradle.api.tasks.Input
     String checkerCategory
@@ -425,6 +425,13 @@ gradle.beforeProject { project ->
                 classpath = project.files(main.output, main.compileClasspath, checkerQualJar, customQualJar, extraFiles)
                 dependsOn project.tasks.named('compileJava')
                 destinationDirectory.set(project.layout.buildDirectory.dir('checker-classes'))
+                // The harness harvests diagnostics from stdout, so this task must
+                // execute on every invocation: a FROM-CACHE or UP-TO-DATE
+                // checkerPass prints no diagnostics and would look like a clean
+                // run. Only checkerPass is uncacheable; its compileJava
+                // dependency can still restore FROM-CACHE.
+                outputs.cacheIf { false }
+                outputs.upToDateWhen { false }
                 sourceCompatibility = sourceCompat
                 targetCompatibility = targetCompat
                 options.fork = true

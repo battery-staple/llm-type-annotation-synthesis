@@ -5,6 +5,7 @@ import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
@@ -30,14 +31,18 @@ import pipeline.runners.DeclarationValidityEvidence
 import pipeline.runners.key
 import pipeline.util.Git
 import pipeline.util.PipelineJson
+import pipeline.validators.SourceRoots
 
 /** Focused coverage for the test-side patch application and linkage evidence gate. */
 class VerificationStageApplicationTest {
 
     private class RecordingDatabase : DatabasePort {
+        val projections = mutableListOf<TelemetryProjection>()
         override suspend fun recordRunStart(run: EvaluationRunRecord) = Unit
         override suspend fun recordStep(step: StepTrajectoryRecord) = Unit
-        override suspend fun recordStageTelemetry(projection: TelemetryProjection) = Unit
+        override suspend fun recordStageTelemetry(projection: TelemetryProjection) {
+            projections += projection
+        }
         override suspend fun recordVerdict(runId: RunId, verdict: EvalVerdict) = Unit
         override suspend fun finishRun(runId: RunId, status: String) = Unit
         override suspend fun readVerdict(runId: RunId): EvalVerdict? = null
@@ -110,6 +115,7 @@ class VerificationStageApplicationTest {
         onTests: (File) -> Unit,
         linkage: Boolean,
         diagnostics: List<CheckerDiagnostic> = emptyList(),
+        onChecker: () -> Unit = {},
     ): BuildRunner =
         object : BuildRunner {
             override suspend fun compile(
@@ -154,7 +160,9 @@ class VerificationStageApplicationTest {
                 quals: List<Fqcn>,
                 checkerCategory: CheckerCategory,
                 guardrailsMode: GuardrailsMode
-            ): CheckerResult = CheckerResult(
+            ): CheckerResult {
+                onChecker()
+                return CheckerResult(
                 success = true,
                 exitCode = 0,
                 checkerInvoked = true,
@@ -162,7 +170,8 @@ class VerificationStageApplicationTest {
                 warningCount = 0,
                 diagnostics = diagnostics,
                 diagnosticsLog = log
-            )
+                )
+            }
         }
 
     private fun newInput(
@@ -377,6 +386,181 @@ class VerificationStageApplicationTest {
             val result = VerificationStage(runner).execute(ctx, input)
             assertTrue(result is StageResult.Success, "verification should complete: $result")
             assertEquals(EvalVerdict.FIXER_INCOMPLETE, result.data.verdict)
+        } finally {
+            tmp.deleteRecursively()
+        }
+    }
+
+    private fun reusableRepair(base: VerificationInput, diagnostics: List<CheckerDiagnostic>): RepairResult =
+        base.repair.copy(
+            finalCheckerDiagnostics = diagnostics,
+            finalCheckerExitCode = 0,
+            finalCheckerWarningCount = diagnostics.count { it.severity == "warning" },
+            finalCheckerInvoked = true,
+            finalCheckerSuccess = true,
+            finalCheckerOnFinalTree = true,
+            finalCheckerProcessor = base.lattice.processor,
+            finalCheckerCategory = base.lattice.checkerCategory,
+            finalCheckerQuals = base.lattice.qualifierClassNames.map { it.value },
+            finalCheckerCustomQualsJarSha = IngestionStage.contentHashOrMissing(base.lattice.customQualsJar),
+        )
+
+    private fun reusable(
+        input: VerificationInput,
+        supportOk: Boolean = true,
+        testOk: Boolean = true,
+    ): Boolean = VerificationStage.repairCheckerReusable(
+        SourceRoots.DEFAULT_PRODUCTION_ROOTS,
+        SourceRoots.DEFAULT_TEST_ROOTS,
+        input,
+        supportOk,
+        testOk,
+    )
+
+    @Test
+    fun `repair checker reuse predicate fails closed on stale missing or mismatched evidence`() {
+        val tmp = Files.createTempDirectory("verification-reuse-predicate-").toFile()
+        try {
+            val repo = newRepo(tmp)
+            val warning = CheckerDiagnostic(
+                filePath = "src/main/java/com/example/App.java",
+                lineNumber = 3,
+                severity = "warning",
+                errorCategory = "cat",
+                message = "a warning",
+            )
+            val base = newInput(
+                tmp,
+                repo,
+                newPatch(tmp, ArtifactNames.TEST_SUPPORT_PATCH),
+                newPatch(tmp, ArtifactNames.TEST_PATCH, testPatch),
+            )
+            val good = reusableRepair(base, listOf(warning))
+            assertTrue(reusable(base.copy(repair = good)), "complete fresh evidence on a test-only tree must be reusable")
+            assertFalse(reusable(base), "legacy results without carried evidence must run a live checker")
+            assertFalse(
+                reusable(base.copy(repair = good.copy(finalCheckerOnFinalTree = false))),
+                "a stale checker result (tree changed since) must not be reused",
+            )
+            assertFalse(
+                reusable(base.copy(repair = good.copy(finalCheckerProcessor = "com.example.OtherChecker"))),
+                "processor drift must not be reused",
+            )
+            assertFalse(
+                reusable(base.copy(repair = good.copy(remainingTypeErrors = 1))),
+                "diagnostics that disagree with the error count must not be reused",
+            )
+            assertFalse(
+                reusable(base.copy(repair = good), supportOk = false),
+                "unapplied test-side patches must not be reused",
+            )
+
+            val withSupport = newInput(
+                tmp,
+                repo,
+                newPatch(tmp, ArtifactNames.TEST_SUPPORT_PATCH, supportPatch),
+                newPatch(tmp, ArtifactNames.TEST_PATCH, testPatch),
+            )
+            assertFalse(
+                reusable(withSupport.copy(repair = reusableRepair(withSupport, listOf(warning)))),
+                "any non-empty support patch (build config) must disqualify reuse",
+            )
+
+            val productionTestPatch = """
+                diff --git a/src/main/java/com/example/App.java b/src/main/java/com/example/App.java
+                --- a/src/main/java/com/example/App.java
+                +++ b/src/main/java/com/example/App.java
+                @@ -1 +1 @@
+                -class App {}
+                +class App { void m() {} }
+            """.trimIndent() + "\n"
+            val withProductionTest = newInput(
+                tmp,
+                repo,
+                newPatch(tmp, ArtifactNames.TEST_SUPPORT_PATCH),
+                newPatch(tmp, ArtifactNames.TEST_PATCH, productionTestPatch),
+            )
+            assertFalse(
+                reusable(withProductionTest.copy(repair = reusableRepair(withProductionTest, listOf(warning)))),
+                "a test patch touching production sources must run a live checker",
+            )
+        } finally {
+            tmp.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `verification reuses the repair checker evidence and still records a final checker row`() = runBlocking {
+        val tmp = Files.createTempDirectory("verification-checker-reuse-").toFile()
+        try {
+            val repo = newRepo(tmp)
+            val ctx = newContext(tmp, repo)
+            val database = ctx.database as RecordingDatabase
+            val log = newPatch(tmp, "checker.log", "no checker diagnostics\n")
+            var checkerCalls = 0
+            val runner = cleanRunner(tmp, log, onTests = {}, linkage = false, onChecker = { checkerCalls++ })
+            val warning = CheckerDiagnostic(
+                filePath = "src/main/java/com/example/App.java",
+                lineNumber = 3,
+                severity = "warning",
+                errorCategory = "cat",
+                message = "a warning",
+            )
+            val base = newInput(
+                tmp,
+                repo,
+                newPatch(tmp, ArtifactNames.TEST_SUPPORT_PATCH),
+                newPatch(tmp, ArtifactNames.TEST_PATCH, testPatch),
+            )
+            val input = base.copy(repair = reusableRepair(base, listOf(warning)))
+
+            val result = VerificationStage(runner).execute(ctx, input)
+            assertTrue(result is StageResult.Success, "verification should complete: $result")
+            assertEquals(0, checkerCalls, "the live checker must not run when repair evidence is reused")
+            assertEquals(EvalVerdict.TYPE_SUCCESS_RUNTIME_FAIL, result.data.verdict)
+            val rows = database.projections.flatMap { it.checkerRuns }
+            val finalRow = rows.singleOrNull { it.stage == "verification_final" }
+            assertTrue(finalRow != null, "a synthesized verification_final row must be recorded: $rows")
+            assertEquals(0, finalRow.errorCount)
+            assertEquals(1, finalRow.warningCount)
+            assertEquals(true, finalRow.success)
+            assertEquals(true, finalRow.checkerInvoked)
+        } finally {
+            tmp.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `declaration validity gate still fires on reused repair diagnostics`() = runBlocking {
+        val tmp = Files.createTempDirectory("verification-reuse-gate-").toFile()
+        try {
+            val repo = newRepo(tmp)
+            val ctx = newContext(tmp, repo)
+            val log = newPatch(tmp, "checker.log", "contracts.postcondition\n")
+            var checkerCalls = 0
+            val runner = cleanRunner(tmp, log, onTests = {}, linkage = false, onChecker = { checkerCalls++ })
+            val diagnostic = declarationOwnedDiagnostic()
+            val base = newInput(
+                tmp,
+                repo,
+                newPatch(tmp, ArtifactNames.TEST_SUPPORT_PATCH),
+                newPatch(tmp, ArtifactNames.TEST_PATCH, testPatch),
+            )
+            val input = base.copy(
+                repair = reusableRepair(base, listOf(diagnostic)).copy(
+                    remainingTypeErrors = 1,
+                    finalCheckerWarningCount = 0,
+                    finalCheckerExitCode = 1,
+                ),
+                declarationValidityFile = evidenceFile(tmp),
+            )
+
+            val error = assertFailsWith<StageTerminalException> {
+                VerificationStage(runner).execute(ctx, input)
+            }
+            assertEquals(0, checkerCalls, "reuse must skip the live checker but not the validity gate")
+            assertEquals(StageTerminalException.INVALID_ANNOTATION, error.status)
+            assertTrue(error.message.orEmpty().contains("1 declaration-owned"), error.message)
         } finally {
             tmp.deleteRecursively()
         }
