@@ -73,6 +73,128 @@ class WorkspaceWiringTest {
             assertSnapshot(workspace)
         }
 
+    @Test
+    fun `application and repair workspaces apply test view redactions without dirtying worktree on mirror-back`() =
+        withDir { root ->
+            val origin = root.resolve("origin").apply { mkdirs() }
+            val appTestSource = """
+                package demo;
+                import org.junit.jupiter.api.Test;
+                class AppTest {
+                    /** Buggy assertion doc. */
+                    @Test
+                    void buggyTest() {}
+                    @Test
+                    void goodTest() {}
+                }
+            """.trimIndent() + "\n"
+            GitRepos.init(
+                origin,
+                mapOf(
+                    "src/main/java/demo/App.java" to "package demo; class App {}\n",
+                    "src/test/java/demo/AppTest.java" to appTestSource,
+                    "src/test/resources/golden.txt" to "buggy golden\n",
+                ),
+            )
+            val worktree = root.resolve("worktree")
+            Git.addWorktree(origin, worktree, Git.revParse(origin, "HEAD"))
+            val redactions = pipeline.validators.TestViewRedactions(
+                omittedFiles = setOf("src/test/resources/golden.txt"),
+                strippedMethods = mapOf(
+                    "src/test/java/demo/AppTest.java" to setOf(
+                        pipeline.validators.RedactedMethod("AppTest", "buggyTest", 0)
+                    )
+                ),
+            )
+
+            // 1. Application workspace
+            val appWs = root.resolve("scratch/app_ws")
+            val appCtx = context(root, appWs)
+            val appSnapshots = prepareWorkspace(worktree, appWs, lattice(root), appCtx, testViewRedactions = redactions)
+            assertFalse(appWs.resolve("src/test/resources/golden.txt").exists())
+            val appExportedTest = appWs.resolve("src/test/java/demo/AppTest.java")
+            assertTrue(appExportedTest.isFile)
+            assertFalse("buggyTest" in appExportedTest.readText())
+            assertFalse("Buggy assertion doc" in appExportedTest.readText())
+            assertTrue("goodTest" in appExportedTest.readText())
+            assertFalse(appExportedTest.canWrite(), "stripped test file must be read-only in application workspace")
+
+            // Mirror back with no agent edits: worktree must remain completely clean.
+            val appUnchanged = pipeline.validators.TestViewRedactor.unchangedRedactedPaths(appWs, appSnapshots)
+            FileOps.mirrorTreeInto(appWs, worktree, ApplicationStage.MIRROR_EXCLUDES + appUnchanged)
+            assertEquals("", Git.statusPorcelain(worktree).trim(), "pristine worktree must not be dirtied by redaction")
+            assertTrue("buggyTest" in worktree.resolve("src/test/java/demo/AppTest.java").readText())
+            assertTrue(worktree.resolve("src/test/resources/golden.txt").isFile)
+
+            // 2. Repair workspace
+            val repairWs = root.resolve("scratch/repair_ws")
+            val repairCtx = context(root, repairWs)
+            val repairSnapshots = prepareRepairWorkspace(
+                worktree, repairWs, lattice(root).toCheckerConfig(), repairCtx, testViewRedactions = redactions
+            )
+            assertFalse(repairWs.resolve("src/test/resources/golden.txt").exists())
+            val repairExportedTest = repairWs.resolve("src/test/java/demo/AppTest.java")
+            assertFalse("buggyTest" in repairExportedTest.readText())
+            assertTrue("goodTest" in repairExportedTest.readText())
+            assertFalse(repairExportedTest.canWrite())
+
+            val repairUnchanged = pipeline.validators.TestViewRedactor.unchangedRedactedPaths(repairWs, repairSnapshots)
+            FileOps.mirrorTreeInto(repairWs, worktree, RepairStage.MIRROR_EXCLUDES + repairUnchanged)
+            assertEquals("", Git.statusPorcelain(worktree).trim())
+
+            // Tampering with the stripped file in workspace MUST mirror back so guards catch it.
+            repairExportedTest.setWritable(true, false)
+            repairExportedTest.appendText("// agent tamper\n")
+            val afterTamper = pipeline.validators.TestViewRedactor.unchangedRedactedPaths(repairWs, repairSnapshots)
+            FileOps.mirrorTreeInto(repairWs, worktree, RepairStage.MIRROR_EXCLUDES + afterTamper)
+            assertTrue(
+                "AppTest.java" in Git.statusPorcelain(worktree),
+                "tampered redacted test file must be mirrored back for guardrail rejection",
+            )
+        }
+
+    @Test
+    fun `test view redactions fork application and repair cache keys only when non-empty`() = withDir { root ->
+        val ctx = context(root, root.resolve("ws"))
+        val parent = CommitHash("a".repeat(40))
+        val lat = lattice(root)
+        val patch = root.resolve("annotations.patch").apply { writeText("") }
+        val log = root.resolve("errors.log").apply { writeText("") }
+        val nonEmpty = pipeline.validators.TestViewRedactions(
+            strippedMethods = mapOf(
+                "src/test/java/demo/AppTest.java" to setOf(
+                    pipeline.validators.RedactedMethod("AppTest", "buggyTest", 0)
+                )
+            )
+        )
+
+        val appStage = ApplicationStage(UnusedAgentRunner, UnusedBuildRunner)
+        val appDefault = appStage.computeCacheKey(ctx, ApplicationInput(ApplicationTarget(parent, root), lat))
+        val appEmpty = appStage.computeCacheKey(
+            ctx, ApplicationInput(ApplicationTarget(parent, root, pipeline.validators.TestViewRedactions.EMPTY), lat)
+        )
+        val appRedacted = appStage.computeCacheKey(ctx, ApplicationInput(ApplicationTarget(parent, root, nonEmpty), lat))
+        assertEquals(appDefault, appEmpty)
+        assertNotEquals(appDefault, appRedacted)
+
+        val repairStage = RepairStage(UnusedAgentRunner, UnusedBuildRunner)
+        val repDefault = repairStage.computeCacheKey(
+            ctx, RepairInput(BlindRepairTarget(parent, root), lat.toCheckerConfig(), log, patch)
+        )
+        val repEmpty = repairStage.computeCacheKey(
+            ctx,
+            RepairInput(
+                BlindRepairTarget(parent, root, pipeline.validators.TestViewRedactions.EMPTY),
+                lat.toCheckerConfig(), log, patch,
+            ),
+        )
+        val repRedacted = repairStage.computeCacheKey(
+            ctx, RepairInput(BlindRepairTarget(parent, root, nonEmpty), lat.toCheckerConfig(), log, patch)
+        )
+        assertEquals(repDefault, repEmpty)
+        assertNotEquals(repDefault, repRedacted)
+    }
+
     /**
      * The flag is an ablation: the requirement must reach the agent only when
      * it is set. Pre-fix, the template stated it unconditionally.
@@ -184,5 +306,45 @@ class WorkspaceWiringTest {
             stageAttemptNumber: Int?,
             internalAttemptNumber: Int?
         ): List<pipeline.db.DiscardedAttemptRecord> = emptyList()
+    }
+
+    private object UnusedAgentRunner : pipeline.ports.AgentRunner {
+        override suspend fun runAgent(
+            prompt: String,
+            cwd: File,
+            agentRole: String,
+            model: String,
+            maxSteps: Int,
+            timeoutSeconds: Long,
+            seed: Long,
+            temperature: Double,
+            environment: Map<String, String>,
+            onEvent: (suspend (AgentTranscriptEvent) -> Unit)?,
+        ): pipeline.ports.AgentRunResult = error("unused")
+    }
+
+    private object UnusedBuildRunner : pipeline.ports.BuildRunner {
+        override suspend fun compile(
+            worktreeDir: File,
+            checker: CheckerConfig?,
+            extraClasspath: List<File>,
+        ): pipeline.ports.BuildResult = error("unused")
+
+        override suspend fun runTests(
+            worktreeDir: File,
+            testFilter: TestCoordinate?,
+            checker: CheckerConfig?,
+            extraClasspath: List<File>,
+        ): pipeline.ports.TestRunResult = error("unused")
+
+        override suspend fun runChecker(
+            worktreeDir: File,
+            checkerHome: File,
+            customQualsJar: File,
+            processor: String,
+            quals: List<Fqcn>,
+            checkerCategory: CheckerCategory,
+            guardrailsMode: GuardrailsMode,
+        ): pipeline.ports.CheckerResult = error("unused")
     }
 }

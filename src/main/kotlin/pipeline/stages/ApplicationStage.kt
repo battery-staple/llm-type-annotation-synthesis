@@ -48,6 +48,8 @@ import pipeline.validators.CoverageTarget
 import pipeline.validators.FilesystemGuard
 import pipeline.validators.GuardrailViolationView
 import pipeline.validators.PlacementCoverage
+import pipeline.validators.TestViewRedactions
+import pipeline.validators.TestViewRedactor
 
 private val logger = KotlinLogging.logger {}
 
@@ -68,6 +70,7 @@ class ApplicationStage(
         val template = runCatching { PromptTemplates.load("application.md") }.getOrDefault("")
         val policy = ctx.config.effectiveFreedomPolicy()
         val coverageMode = ctx.config.application.coverageGate
+        val redactions = input.target.testViewRedactions
         val stageInput = mapOf(
             "parent" to input.target.parentHash.toString(),
             "lattice_jar_sha" to fileShaOrMissing(lattice.customQualsJar),
@@ -84,6 +87,10 @@ class ApplicationStage(
             mapOf(
                 "coverage_targets_sha" to (lattice.coverageTargetsFile?.let { fileShaOrMissing(it) } ?: "missing"),
             )
+        } + if (redactions.isEmpty) {
+            emptyMap()
+        } else {
+            mapOf("test_view_redactions_sha" to redactions.fingerprint())
         }
         val configSlice = buildStageRetryConfig(ctx) + mapOf(
             "model_application" to ctx.config.model.applicationModel,
@@ -158,7 +165,8 @@ class ApplicationStage(
             sampleTemperature = ctx.sampleTemperature,
         )
         val workspace = ctx.agentWorkspaceDir.resolve("application_${ctx.runId}")
-        prepareWorkspace(worktree, workspace, lattice, ctx, agentRunner.layout)
+        val redactions = input.target.testViewRedactions
+        var redactedSnapshots = prepareWorkspace(worktree, workspace, lattice, ctx, agentRunner.layout, redactions)
 
         // Establish the declaration-defect baseline on pristine C-1 before any
         // agent edit. Without it, a repository that already contains a malformed
@@ -270,7 +278,8 @@ class ApplicationStage(
                 throw t
             }
 
-            FileOps.mirrorTreeInto(workspace, worktree, MIRROR_EXCLUDES)
+            val unchangedRedacted = TestViewRedactor.unchangedRedactedPaths(workspace, redactedSnapshots)
+            FileOps.mirrorTreeInto(workspace, worktree, MIRROR_EXCLUDES + unchangedRedacted)
             val changed = PatchManager(worktree).changedPaths()
             if (changed.isEmpty()) {
                 feedback = "No file changes were detected in the worktree. Apply type annotations and qualifier imports; an empty patch is not acceptable." +
@@ -306,7 +315,7 @@ class ApplicationStage(
                     diagnostics = violations.joinToString("\n"),
                 )
                 resetWorktree(worktree)
-                prepareWorkspace(worktree, workspace, lattice, ctx, agentRunner.layout)
+                redactedSnapshots = prepareWorkspace(worktree, workspace, lattice, ctx, agentRunner.layout, redactions)
                 continue
             }
             // Coverage gate: the placement must reach a method the defect diff
@@ -338,7 +347,7 @@ class ApplicationStage(
                         diagnostics = coverage.targets.joinToString("\n") { it.display },
                     )
                     resetWorktree(worktree)
-                    prepareWorkspace(worktree, workspace, lattice, ctx, agentRunner.layout)
+                    redactedSnapshots = prepareWorkspace(worktree, workspace, lattice, ctx, agentRunner.layout, redactions)
                     continue
                 }
                 logger.warn {
@@ -357,7 +366,7 @@ class ApplicationStage(
                     diagnostics = compile.output,
                 )
                 resetWorktree(worktree)
-                prepareWorkspace(worktree, workspace, lattice, ctx, agentRunner.layout)
+                redactedSnapshots = prepareWorkspace(worktree, workspace, lattice, ctx, agentRunner.layout, redactions)
                 continue
             }
             val tests = metrics.tests("pre-existing suite", worktree, null, lattice.toCheckerConfig())
@@ -426,7 +435,7 @@ class ApplicationStage(
                     diagnostics = tests.output,
                 )
                 resetWorktree(worktree)
-                prepareWorkspace(worktree, workspace, lattice, ctx, agentRunner.layout)
+                redactedSnapshots = prepareWorkspace(worktree, workspace, lattice, ctx, agentRunner.layout, redactions)
                 continue
             }
             val checker = metrics.checker(
@@ -490,7 +499,7 @@ class ApplicationStage(
                     diagnostics = checkerLog + "\n" + checker.diagnostics.joinToString("\n") { it.message },
                 )
                 resetWorktree(worktree)
-                prepareWorkspace(worktree, workspace, lattice, ctx, agentRunner.layout)
+                redactedSnapshots = prepareWorkspace(worktree, workspace, lattice, ctx, agentRunner.layout, redactions)
                 continue
             }
             // Declaration admissibility gate. The Checker is the oracle: an
@@ -525,7 +534,7 @@ class ApplicationStage(
                         },
                     )
                     resetWorktree(worktree)
-                    prepareWorkspace(worktree, workspace, lattice, ctx, agentRunner.layout)
+                    redactedSnapshots = prepareWorkspace(worktree, workspace, lattice, ctx, agentRunner.layout, redactions)
                     continue
                 }
                 successChanged = changed
@@ -897,11 +906,14 @@ internal fun prepareWorkspace(
     lattice: SynthesizedLattice,
     ctx: RunContext,
     layout: AgentLayout = AgentLayout.HOST,
-) {
+    testViewRedactions: TestViewRedactions = TestViewRedactions.EMPTY,
+): Map<String, String> {
     FileOps.exportSanitized(
         worktree, workspace, excludeTests = false,
-        testRoots = ctx.testRoots
+        testRoots = ctx.testRoots,
+        excludedRelativePaths = testViewRedactions.omittedFiles,
     )
+    val redactedSnapshots = TestViewRedactor.applyToWorkspace(workspace, testViewRedactions)
     val agentLibs = workspace.resolve(".agent-libs")
     Files.createDirectories(agentLibs.toPath())
     if (lattice.customQualsJar.isFile) {
@@ -927,6 +939,7 @@ internal fun prepareWorkspace(
     // budget so repair cannot be starved by application self-checks.
     writeRunCheckerScript(workspace, lattice.toCheckerConfig(), ctx, layout, counterSubdir = "application")
     Git.initSnapshot(workspace)
+    return redactedSnapshots
 }
 
 /**

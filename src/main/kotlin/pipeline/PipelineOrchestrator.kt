@@ -408,9 +408,21 @@ class PipelineOrchestrator(
 
         val applicationWorktree = worktreeBase.resolve("application")
         materializeC1(entry, applicationWorktree, resolvedMirror)
+        val testViewRedactions = pipeline.validators.TestViewRedactor.derive(
+            testPatchFile = sample.testPatchFile,
+            c1Root = applicationWorktree,
+            testRoots = baseCtx.testRoots,
+        )
+        if (!testViewRedactions.isEmpty) {
+            val methodCount = testViewRedactions.strippedMethods.values.sumOf { it.size }
+            logger.info {
+                "Run $runId: hiding C-1 test_patch-modified tests from agent views " +
+                    "(omitted_files=${testViewRedactions.omittedFiles.size}, stripped_methods=$methodCount)"
+            }
+        }
         val annotated = requireStage(
             baseCtx, step(StageName.APPLICATION), application,
-            ApplicationInput(ApplicationTarget(sample.parentHash, applicationWorktree), lattice)
+            ApplicationInput(ApplicationTarget(sample.parentHash, applicationWorktree, testViewRedactions), lattice)
         )
         stopIfDue(runId, StageName.APPLICATION)?.let { return it }
 
@@ -427,7 +439,7 @@ class PipelineOrchestrator(
         val repaired = requireStage(
             baseCtx, step(StageName.REPAIR), repair,
             RepairInput(
-                BlindRepairTarget(sample.parentHash, repairWorktree),
+                BlindRepairTarget(sample.parentHash, repairWorktree, testViewRedactions),
                 lattice.toCheckerConfig(),
                 annotated.initialCheckerErrorsLog,
                 annotated.annotationsPatch

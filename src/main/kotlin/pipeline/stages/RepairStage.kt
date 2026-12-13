@@ -37,6 +37,8 @@ import pipeline.util.PipelineJson
 import pipeline.validators.DiffAwareAstGuard
 import pipeline.validators.FilesystemGuard
 import pipeline.validators.RepairViolation
+import pipeline.validators.TestViewRedactions
+import pipeline.validators.TestViewRedactor
 
 private val logger = KotlinLogging.logger {}
 
@@ -62,11 +64,16 @@ class RepairStage(
             repairLocalVariableRule(ctx.config.repair.localVariableAnnotations) +
             repairCastRule(ctx.config.repair.castPolicy) +
             repairDeclarationAnnotationRule(ctx.config.repair.declarationAnnotations)
+        val redactions = input.target.testViewRedactions
         val stageInput = mapOf(
             "parent" to input.target.parentHash.toString(),
             "annotations_patch_sha" to fileShaOrMissing(input.annotationsPatch),
             "initial_errors_sha" to fileShaOrMissing(input.initialCheckerErrorsLog),
-        )
+        ) + if (redactions.isEmpty) {
+            emptyMap()
+        } else {
+            mapOf("test_view_redactions_sha" to redactions.fingerprint())
+        }
         val checkerSlice = mapOf(
             "custom_quals_jar_sha" to fileShaOrMissing(checker.customQualsJar),
             "processor" to checker.processor,
@@ -142,7 +149,8 @@ class RepairStage(
         )
         val workspace = ctx.agentWorkspaceDir.resolve("repair_${ctx.runId}")
         val checker = input.checker
-        prepareRepairWorkspace(worktree, workspace, checker, ctx, agentRunner.layout)
+        val redactions = input.target.testViewRedactions
+        var redactedSnapshots = prepareRepairWorkspace(worktree, workspace, checker, ctx, agentRunner.layout, redactions)
 
         val initialErrors = sanitize(input.initialCheckerErrorsLog.readText()).take(MAX_PROMPT_ERRORS)
         val policy = ctx.config.effectiveFreedomPolicy()
@@ -221,7 +229,8 @@ class RepairStage(
                 throw t
             }
 
-            FileOps.mirrorTreeInto(workspace, worktree, MIRROR_EXCLUDES)
+            val unchangedRedacted = TestViewRedactor.unchangedRedactedPaths(workspace, redactedSnapshots)
+            FileOps.mirrorTreeInto(workspace, worktree, MIRROR_EXCLUDES + unchangedRedacted)
             val changed = PatchManager(worktree).changedPaths()
             if (changed.isEmpty()) {
                 feedback = "No file changes were detected. The last checker diagnostics were:\n" +
@@ -267,7 +276,7 @@ class RepairStage(
                     diagnostics = lastAuditViolations.joinToString("\n"),
                 )
                 resetToBaseline(worktree)
-                prepareRepairWorkspace(worktree, workspace, checker, ctx, agentRunner.layout)
+                redactedSnapshots = prepareRepairWorkspace(worktree, workspace, checker, ctx, agentRunner.layout, redactions)
                 continue
             }
             if (checkerRunsUsed >= ctx.config.agent.maxCheckerInvocations) break
@@ -297,7 +306,7 @@ class RepairStage(
                     patch = DiscardedAttemptRecorder.patchOrNull(worktree),
                     diagnostics = lastDiagnostics,
                 )
-                refreshWorkspace(worktree, workspace, checker, ctx, agentRunner.layout)
+                redactedSnapshots = refreshWorkspace(worktree, workspace, checker, ctx, agentRunner.layout, redactions)
                 continue
             }
             if (result.errorCount == 0) {
@@ -311,7 +320,7 @@ class RepairStage(
                     patch = DiscardedAttemptRecorder.patchOrNull(worktree),
                     diagnostics = lastDiagnostics,
                 )
-                refreshWorkspace(worktree, workspace, checker, ctx, agentRunner.layout)
+                redactedSnapshots = refreshWorkspace(worktree, workspace, checker, ctx, agentRunner.layout, redactions)
                 prompt = basePrompt
             }
         }
@@ -619,11 +628,15 @@ internal fun prepareRepairWorkspace(
     checker: CheckerConfig,
     ctx: RunContext,
     layout: AgentLayout = AgentLayout.HOST,
-) {
+    testViewRedactions: TestViewRedactions = TestViewRedactions.EMPTY,
+): Map<String, String> {
     FileOps.exportSanitized(
-        worktree, workspace, testReadOnly = true,
-        testRoots = ctx.testRoots
+        worktree, workspace, testReadOnly = false,
+        testRoots = ctx.testRoots,
+        excludedRelativePaths = testViewRedactions.omittedFiles,
     )
+    val redactedSnapshots = TestViewRedactor.applyToWorkspace(workspace, testViewRedactions)
+    FileOps.makeTestsReadOnly(workspace, ctx.testRoots)
     val agentLibs = workspace.resolve(".agent-libs")
     Files.createDirectories(agentLibs.toPath())
     if (checker.customQualsJar.isFile) {
@@ -646,6 +659,7 @@ internal fun prepareRepairWorkspace(
     writeCheckerInitScript(workspace)
     writeRunCheckerScript(workspace, checker, ctx, layout)
     Git.initSnapshot(workspace)
+    return redactedSnapshots
 }
 
 /** Re-exports accepted edits back into the agent workspace before the next agent turn. */
@@ -655,9 +669,9 @@ internal fun refreshWorkspace(
     checker: CheckerConfig,
     ctx: RunContext,
     layout: AgentLayout = AgentLayout.HOST,
-) {
-    prepareRepairWorkspace(worktree, workspace, checker, ctx, layout)
-}
+    testViewRedactions: TestViewRedactions = TestViewRedactions.EMPTY,
+): Map<String, String> =
+    prepareRepairWorkspace(worktree, workspace, checker, ctx, layout, testViewRedactions)
 
 /**
  * Writes the checker init script consumed by the agent-side run-checker.sh. It

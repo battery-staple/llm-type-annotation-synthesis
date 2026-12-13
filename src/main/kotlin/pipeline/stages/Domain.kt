@@ -615,7 +615,8 @@ data class SynthesizedLattice(
 
 data class ApplicationTarget(
     val parentHash: CommitHash,
-    val worktreeDir: File
+    val worktreeDir: File,
+    val testViewRedactions: pipeline.validators.TestViewRedactions = pipeline.validators.TestViewRedactions.EMPTY,
 )
 
 data class ApplicationInput(val target: ApplicationTarget, val lattice: SynthesizedLattice)
@@ -635,7 +636,8 @@ data class AnnotatedRepo(
 
 data class BlindRepairTarget(
     val parentHash: CommitHash,
-    val worktreeDir: File // Annotated baseline: clean C-1 + annotations.patch
+    val worktreeDir: File, // Annotated baseline: clean C-1 + annotations.patch
+    val testViewRedactions: pipeline.validators.TestViewRedactions = pipeline.validators.TestViewRedactions.EMPTY,
 )
 
 data class CheckerConfig(

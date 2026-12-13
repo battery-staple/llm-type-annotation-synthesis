@@ -291,7 +291,8 @@ object FileOps {
         destination: File,
         excludeTests: Boolean = false,
         testReadOnly: Boolean = false,
-        testRoots: List<String> = SourceRoots.DEFAULT_TEST_ROOTS
+        testRoots: List<String> = SourceRoots.DEFAULT_TEST_ROOTS,
+        excludedRelativePaths: Set<String> = emptySet(),
     ) {
         deleteRecursively(destination)
         destination.mkdirs()
@@ -300,11 +301,13 @@ object FileOps {
             stream.forEach { path ->
                 if (path == sourcePath) return@forEach
                 val relative = sourcePath.relativize(path)
+                val relativeStr = relative.toString().replace('\\', '/')
                 val first = relative.getName(0).toString()
                 if (Files.isSymbolicLink(path)) return@forEach
                 if (first in DEFAULT_EXCLUDED_DIRS) return@forEach
                 if (relative.any { it.toString() in AGENT_CONFIG_NAMES }) return@forEach
-                if (excludeTests && isUnderTestRoots(relative.toString(), testRoots)) {
+                if (relativeStr in excludedRelativePaths) return@forEach
+                if (excludeTests && isUnderTestRoots(relativeStr, testRoots)) {
                     return@forEach
                 }
                 val target = destination.toPath().resolve(relative)
