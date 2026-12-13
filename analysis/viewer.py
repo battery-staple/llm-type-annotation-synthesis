@@ -13,6 +13,8 @@ import re
 import sqlite3
 import subprocess
 import sys
+import time
+from datetime import datetime, timezone
 from functools import lru_cache
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1179,12 +1181,15 @@ def extract_key_config(config: dict[str, Any], run_row: dict[str, Any]) -> dict[
     }
 
 
-def fetch_runs_list(db_path: Path) -> list[dict[str, Any]]:
+def fetch_runs_list(db_path: Path, transcripts_dir: Path | None = None) -> list[dict[str, Any]]:
     with connect_db(db_path) as conn:
         cols = {row["name"] for row in conn.execute("PRAGMA table_info(evaluation_runs)").fetchall()}
         preflight_cols = preflight_columns(conn)
         batch_col = "r.batch_id" if "batch_id" in cols else "NULL AS batch_id"
         owner_col = "r.owner_pid" if "owner_pid" in cols else "NULL AS owner_pid"
+        heartbeat_col = (
+            "r.last_heartbeat_at" if "last_heartbeat_at" in cols else "NULL AS last_heartbeat_at"
+        )
         runs = rows_to_dicts(
             conn.execute(
                 f"""
@@ -1192,6 +1197,7 @@ def fetch_runs_list(db_path: Path) -> list[dict[str, Any]]:
                     r.run_id,
                     {batch_col},
                     {owner_col},
+                    {heartbeat_col},
                     r.benchmark_id,
                     r.commit_hash,
                     r.sample_index,
@@ -1332,7 +1338,7 @@ def fetch_runs_list(db_path: Path) -> list[dict[str, Any]]:
             run_id = r["run_id"]
             r["key_config"] = extract_key_config(cfg, r)
             r["steps"] = steps_by_run.get(run_id, [])
-            reconcile_run_status(r)
+            _reconcile_run_with_activity(r, conn, transcripts_dir)
             mark_in_progress(r["steps"], r.get("status"))
             accounting = llm_by_run.get(run_id) or token_accounting([])
             accounting["unmetered_steps"] = sum(
@@ -1361,7 +1367,9 @@ def preflight_columns(conn: sqlite3.Connection) -> str:
     )
 
 
-def fetch_run_detail(db_path: Path, cache_dir: Path, logs_dir: Path, run_id: str) -> dict[str, Any] | None:
+def fetch_run_detail(
+    db_path: Path, cache_dir: Path, logs_dir: Path, run_id: str, transcripts_dir: Path | None = None
+) -> dict[str, Any] | None:
     with connect_db(db_path) as conn:
         preflight_cols = preflight_columns(conn)
         run_row = conn.execute(
@@ -1408,10 +1416,10 @@ def fetch_run_detail(db_path: Path, cache_dir: Path, logs_dir: Path, run_id: str
             return None
 
         run = dict(run_row)
-        reconcile_run_status(run)
         config_snapshot = safe_json_loads(run.get("config_snapshot"), {}) or {}
         run["config_snapshot"] = config_snapshot
         run["key_config"] = extract_key_config(config_snapshot, run)
+        _reconcile_run_with_activity(run, conn, transcripts_dir)
 
         view_cols = table_columns(conn, "v_step_summaries")
         reasoning_view_col = (
@@ -1623,22 +1631,183 @@ def pid_alive(pid: int) -> bool:
     return True
 
 
-def reconcile_run_status(run: dict[str, Any]) -> None:
+# How long a run may be silent before a dead owner PID is trusted. The PID
+# check is only meaningful when viewer and pipeline share a PID namespace:
+# with the pipeline in a container and the viewer on the host, the container
+# PID does not exist host-side even while the run is alive. Shared-filesystem
+# activity (per-run DB rows, live transcript writes) is visible from either
+# side, so a dead PID is only treated as stale once the run has also been
+# quiet for this long. The longest legitimate silence is one agent turn
+# (tool call or LLM response) consuming the whole session, bounded by
+# agent.timeout_ms (20 min in project_config*.yaml, 30 min code default;
+# measured max gap across ~2k historical transcripts is ~15 min). The grace
+# is therefore derived per run: timeout + buffer, floored, with the
+# code-default timeout as fallback. Runs stamped by the pipeline heartbeat
+# (last_heartbeat_at, refreshed every 30s while the owner process lives) are
+# exempt from that derivation: silence then means the process is gone, so a
+# few missed beats suffice.
+RUN_ACTIVITY_TIMEOUT_BUFFER_SECONDS = 5 * 60
+RUN_ACTIVITY_MIN_GRACE_SECONDS = 10 * 60
+RUN_ACTIVITY_DEFAULT_GRACE_SECONDS = 35 * 60  # 30-min code-default timeout + buffer
+HEARTBEAT_GRACE_SECONDS = 3 * 60  # ~6 missed 30s heartbeats
+
+
+def _run_activity_grace_seconds(run: dict[str, Any]) -> float:
+    if _ts_to_epoch(run.get("last_heartbeat_at")) is not None:
+        return float(HEARTBEAT_GRACE_SECONDS)
+    timeout_ms: Any = None
+    key_config = run.get("key_config")
+    if isinstance(key_config, dict):
+        timeout_ms = key_config.get("agent_timeout_ms")
+    if timeout_ms is None:
+        snapshot = run.get("config_snapshot")
+        if isinstance(snapshot, str):
+            snapshot = safe_json_loads(snapshot, None)
+        if isinstance(snapshot, dict):
+            agent_cfg = snapshot.get("agent") or {}
+            if isinstance(agent_cfg, dict):
+                timeout_ms = agent_cfg.get("timeout_ms")
+    try:
+        timeout_seconds = float(timeout_ms) / 1000.0
+    except (TypeError, ValueError):
+        return float(RUN_ACTIVITY_DEFAULT_GRACE_SECONDS)
+    return max(RUN_ACTIVITY_MIN_GRACE_SECONDS, timeout_seconds + RUN_ACTIVITY_TIMEOUT_BUFFER_SECONDS)
+
+_ACTIVITY_TABLES = (
+    "step_trajectories",
+    "llm_invocations",
+    "checker_runs",
+    "test_runs",
+    "compilation_events",
+    "guardrail_events",
+    "agent_turns",
+    "discarded_attempts",
+    "retry_events",
+    "subprocess_metrics",
+)
+
+
+def _ts_to_epoch(value: Any) -> float | None:
+    """Parse a DB timestamp ('...T...Z' ISO or 'YYYY-MM-DD HH:MM:SS') to epoch.
+
+    Naive timestamps are pipeline-written UTC. Fractional seconds are
+    truncated to microseconds for older fromisoformat versions.
+    """
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).strip()
+    if not text:
+        return None
+    text = re.sub(r"(\.\d{6})\d+", r"\1", text)
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+def _transcript_activity_epoch(transcripts_dir: Path | None, run_id: Any) -> float | None:
+    if not transcripts_dir or not run_id:
+        return None
+    run_dir = Path(transcripts_dir) / str(run_id)
+    try:
+        entries = list(run_dir.glob("*.jsonl"))
+    except OSError:
+        return None
+    newest: float | None = None
+    for entry in entries:
+        try:
+            mtime = entry.stat().st_mtime
+        except OSError:
+            continue
+        newest = mtime if newest is None else max(newest, mtime)
+    return newest
+
+
+def _db_activity_epoch(conn: sqlite3.Connection, run_id: Any) -> float | None:
+    if not run_id:
+        return None
+    epochs: list[float] = []
+    for table in _ACTIVITY_TABLES:
+        cols = table_columns(conn, table)
+        if "run_id" not in cols or "created_at" not in cols:
+            continue
+        try:
+            row = conn.execute(f"SELECT MAX(created_at) FROM {table} WHERE run_id = ?", (run_id,)).fetchone()
+        except sqlite3.Error:
+            continue
+        epoch = _ts_to_epoch(row[0]) if row else None
+        if epoch is not None:
+            epochs.append(epoch)
+    return max(epochs) if epochs else None
+
+
+def _run_last_activity_epoch(
+    conn: sqlite3.Connection, run: dict[str, Any], transcripts_dir: Path | None = None
+) -> float | None:
+    epochs: list[float] = []
+    started = _ts_to_epoch(run.get("started_at"))
+    if started is not None:
+        epochs.append(started)
+    heartbeat = _ts_to_epoch(run.get("last_heartbeat_at"))
+    if heartbeat is not None:
+        epochs.append(heartbeat)
+    db_epoch = _db_activity_epoch(conn, run.get("run_id"))
+    if db_epoch is not None:
+        epochs.append(db_epoch)
+    transcript_epoch = _transcript_activity_epoch(transcripts_dir, run.get("run_id"))
+    if transcript_epoch is not None:
+        epochs.append(transcript_epoch)
+    return max(epochs) if epochs else None
+
+
+def reconcile_run_status(
+    run: dict[str, Any], last_activity_at: float | None = None, now: float | None = None
+) -> None:
     """Show a run whose pipeline process is gone as interrupted.
 
     The pipeline marks its runs interrupted from a shutdown hook, but a hard
     kill (SIGKILL, crash, power loss) leaves the row `running` until the next
     pipeline start reconciles it. The viewer is read-only, so it applies the
-    same owner_pid liveness rule as markStaleRunningRuns to what it displays.
+    same owner_pid liveness rule as markStaleRunningRuns to what it displays —
+    corroborated by recent activity, because the PID alone is meaningless
+    when the viewer runs in a different PID namespace than the pipeline
+    (e.g. pipeline in a container, viewer on the host). A run is only shown
+    as interrupted once its owner PID is dead here AND it has been quiet in
+    the shared DB / live transcripts longer than the per-run grace from
+    _run_activity_grace_seconds (agent timeout + buffer).
     """
     if run.get("status") != "running":
         return
     pid = run.get("owner_pid")
-    if pid is None or not pid_alive(int(pid)):
-        run["status"] = "interrupted"
+    if pid is not None and pid_alive(int(pid)):
+        return
+    if last_activity_at is not None:
+        current = time.time() if now is None else now
+        if current - float(last_activity_at) <= _run_activity_grace_seconds(run):
+            return
+    run["status"] = "interrupted"
 
 
-def live_run_ids(db_path: Path) -> list[str]:
+def _reconcile_run_with_activity(
+    run: dict[str, Any], conn: sqlite3.Connection, transcripts_dir: Path | None = None
+) -> None:
+    """Reconcile with per-run activity, computed only when the PID looks dead."""
+    activity: float | None = None
+    if run.get("status") == "running":
+        pid = run.get("owner_pid")
+        if pid is None or not pid_alive(int(pid)):
+            activity = _run_last_activity_epoch(conn, run, transcripts_dir)
+    reconcile_run_status(run, last_activity_at=activity)
+
+
+def live_run_ids(db_path: Path, transcripts_dir: Path | None = None) -> list[str]:
     """Runs still `running` after liveness reconciliation.
 
     A hard-killed pipeline writes nothing, so the DB mtime alone never tells the
@@ -1648,13 +1817,17 @@ def live_run_ids(db_path: Path) -> list[str]:
         with connect_db(db_path) as conn:
             cols = {row["name"] for row in conn.execute("PRAGMA table_info(evaluation_runs)").fetchall()}
             owner_col = "owner_pid" if "owner_pid" in cols else "NULL AS owner_pid"
+            snapshot_col = "config_snapshot" if "config_snapshot" in cols else "NULL AS config_snapshot"
+            heartbeat_col = (
+                "last_heartbeat_at" if "last_heartbeat_at" in cols else "NULL AS last_heartbeat_at"
+            )
             rows = rows_to_dicts(conn.execute(
-                f"SELECT run_id, status, {owner_col} FROM evaluation_runs WHERE status='running'"
+                f"SELECT run_id, status, started_at, {snapshot_col}, {heartbeat_col}, {owner_col} FROM evaluation_runs WHERE status='running'"
             ).fetchall())
+            for r in rows:
+                _reconcile_run_with_activity(r, conn, transcripts_dir)
     except (sqlite3.Error, FileNotFoundError):
         return []
-    for r in rows:
-        reconcile_run_status(r)
     return sorted(r["run_id"] for r in rows if r["status"] == "running")
 
 
@@ -1743,12 +1916,12 @@ class ViewerHandler(BaseHTTPRequestHandler):
                     "ok": True,
                     "db_path": str(self.db_path),
                     "db_mtime": mtime,
-                    "live_runs": live_run_ids(self.db_path),
+                    "live_runs": live_run_ids(self.db_path, self.transcripts_dir),
                 })
                 return
 
             if path == "/api/runs":
-                self.send_json({"runs": fetch_runs_list(self.db_path)})
+                self.send_json({"runs": fetch_runs_list(self.db_path, self.transcripts_dir)})
                 return
 
             if path == "/api/telemetry":
@@ -1777,7 +1950,9 @@ class ViewerHandler(BaseHTTPRequestHandler):
                 parts = [unquote(p) for p in path[len("/api/runs/"):].split("/") if p]
                 if len(parts) == 1:
                     run_id = parts[0]
-                    detail = fetch_run_detail(self.db_path, self.cache_dir, self.logs_dir, run_id)
+                    detail = fetch_run_detail(
+                        self.db_path, self.cache_dir, self.logs_dir, run_id, self.transcripts_dir
+                    )
                     if detail is None:
                         self.send_json({"error": f"Run not found: {run_id}"}, HTTPStatus.NOT_FOUND)
                     else:

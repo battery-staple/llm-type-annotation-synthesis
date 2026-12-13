@@ -1,7 +1,12 @@
 package pipeline.db
 
 import java.sql.Connection
+import java.time.Instant
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -9,13 +14,23 @@ import mu.KotlinLogging
 
 private val logger = KotlinLogging.logger {}
 
-open class DatabaseManager(private val connection: Connection) : AutoCloseable {
+open class DatabaseManager(
+    private val connection: Connection,
+    private val heartbeatIntervalMs: Long = HEARTBEAT_INTERVAL_MS
+) : AutoCloseable {
     private val mutex = Mutex()
     // One shared single-permit dispatcher; never create a new limitedParallelism
     // view per call, which would defeat confinement and add allocation overhead.
     private val dbDispatcher = Dispatchers.IO.limitedParallelism(1)
     private var inTransaction = false // guarded by mutex + dbDispatcher
     private val pendingOperationMetrics = ArrayDeque<OperationMetric>() // guarded by mutex + dbDispatcher
+
+    // Daemon thread: a heartbeat must never keep the JVM alive on its own, and
+    // close() cancels it explicitly before the connection is closed.
+    private val heartbeatExecutor = Executors.newSingleThreadScheduledExecutor { runnable ->
+        Thread(runnable, "pipeline-heartbeat").apply { isDaemon = true }
+    }
+    private var heartbeatFuture: ScheduledFuture<*>? = null
 
     private data class OperationMetric(
         val operation: String,
@@ -24,9 +39,12 @@ open class DatabaseManager(private val connection: Connection) : AutoCloseable {
         val errorMessage: String?
     )
 
-    private companion object {
+    companion object {
         // One extra commit per 200 operations instead of one per operation.
         const val METRIC_FLUSH_THRESHOLD = 200
+
+        /** Period of the owner-process heartbeat written to evaluation_runs. */
+        const val HEARTBEAT_INTERVAL_MS = 30_000L
     }
 
     init {
@@ -46,6 +64,39 @@ open class DatabaseManager(private val connection: Connection) : AutoCloseable {
             Schema.DDL.split(';').forEach { ddl ->
                 if (ddl.isNotBlank()) statement.execute(ddl)
             }
+        }
+        if (heartbeatIntervalMs > 0) {
+            heartbeatFuture = heartbeatExecutor.scheduleWithFixedDelay(
+                { beat() }, heartbeatIntervalMs, heartbeatIntervalMs, TimeUnit.MILLISECONDS
+            )
+        }
+    }
+
+    /**
+     * Stamp this process's still-running rows with the current time. The viewer
+     * uses the freshest stamp as liveness proof across PID namespaces (its own
+     * owner_pid check is meaningless when the pipeline runs in a container and
+     * the viewer on the host), so a live run stays visibly live even while a
+     * single agent turn produces no DB rows or transcript events for minutes.
+     * Goes through [transaction] like every other write, so it shares the
+     * single-connection mutex instead of racing it. Failures are logged and
+     * swallowed: a missed beat only delays the viewer's stale detection.
+     */
+    private fun beat() {
+        try {
+            runBlocking {
+                transaction("heartbeat", recordMetric = false) { c ->
+                    c.prepareStatement(
+                        "UPDATE evaluation_runs SET last_heartbeat_at = ? WHERE status = 'running' AND owner_pid = ?"
+                    ).use { s ->
+                        s.setString(1, Instant.now().toString())
+                        s.setLong(2, ProcessHandle.current().pid())
+                        s.executeUpdate()
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            logger.warn(t) { "Heartbeat update failed" }
         }
     }
 
@@ -98,6 +149,11 @@ open class DatabaseManager(private val connection: Connection) : AutoCloseable {
         if ("owner_pid" !in columns) {
             connection.createStatement().use { statement ->
                 statement.execute("ALTER TABLE evaluation_runs ADD COLUMN owner_pid INTEGER")
+            }
+        }
+        if ("last_heartbeat_at" !in columns) {
+            connection.createStatement().use { statement ->
+                statement.execute("ALTER TABLE evaluation_runs ADD COLUMN last_heartbeat_at TIMESTAMP")
             }
         }
     }
@@ -265,6 +321,15 @@ open class DatabaseManager(private val connection: Connection) : AutoCloseable {
     val jdbc: Connection get() = connection
 
     override fun close() {
+        // Stop the heartbeat first and let any in-flight beat finish, so it
+        // cannot touch the connection while metrics flush / the socket closes.
+        heartbeatFuture?.cancel(false)
+        heartbeatExecutor.shutdown()
+        try {
+            heartbeatExecutor.awaitTermination(2, TimeUnit.SECONDS)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
         flushOperationMetricsLocked()
         connection.close()
     }

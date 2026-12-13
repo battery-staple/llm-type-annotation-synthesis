@@ -20,8 +20,11 @@ data class RetryEvent(
     val errorClass: String, val errorMessage: String
 )
 
-class SQLiteDatabaseManager(private val databaseFile: File) :
-    DatabaseManager(openConnection(databaseFile)),
+class SQLiteDatabaseManager(
+    private val databaseFile: File,
+    heartbeatIntervalMs: Long = DatabaseManager.HEARTBEAT_INTERVAL_MS
+) :
+    DatabaseManager(openConnection(databaseFile), heartbeatIntervalMs),
     pipeline.ports.DatabasePort {
 
     override suspend fun recordRetry(event: RetryEvent) {

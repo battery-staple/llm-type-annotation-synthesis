@@ -110,7 +110,8 @@ CREATE TABLE IF NOT EXISTS evaluation_runs (
     started_at TIMESTAMP NOT NULL,
     completed_at TIMESTAMP,
     batch_id TEXT,
-    owner_pid INTEGER
+    owner_pid INTEGER,
+    last_heartbeat_at TIMESTAMP
 );
 
 CREATE INDEX IF NOT EXISTS idx_evaluation_runs_benchmark ON evaluation_runs(benchmark_id);
