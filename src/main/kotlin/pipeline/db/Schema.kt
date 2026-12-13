@@ -115,6 +115,8 @@ CREATE TABLE IF NOT EXISTS evaluation_runs (
 
 CREATE INDEX IF NOT EXISTS idx_evaluation_runs_benchmark ON evaluation_runs(benchmark_id);
 CREATE INDEX IF NOT EXISTS idx_evaluation_runs_batch ON evaluation_runs(batch_id);
+CREATE INDEX IF NOT EXISTS idx_evaluation_runs_status ON evaluation_runs(status);
+CREATE INDEX IF NOT EXISTS idx_evaluation_runs_started_at ON evaluation_runs(started_at DESC, run_id DESC);
 
 -- Individual Step Trajectories
 CREATE TABLE IF NOT EXISTS step_trajectories (
@@ -382,6 +384,32 @@ CREATE TABLE IF NOT EXISTS retry_events (
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
+-- Lookup and covering indexes for viewer queries, verdict computation, and per-run joins
+CREATE INDEX IF NOT EXISTS idx_step_trajectories_cas ON step_trajectories(step_name, cas_key, cache_hit);
+CREATE INDEX IF NOT EXISTS idx_synthesis_runs_run ON synthesis_runs(run_id);
+CREATE INDEX IF NOT EXISTS idx_checker_runs_run ON checker_runs(run_id);
+CREATE INDEX IF NOT EXISTS idx_checker_runs_step ON checker_runs(step_id);
+CREATE INDEX IF NOT EXISTS idx_test_runs_run ON test_runs(run_id);
+CREATE INDEX IF NOT EXISTS idx_test_runs_step ON test_runs(step_id);
+CREATE INDEX IF NOT EXISTS idx_test_runs_stage_suite ON test_runs(stage, suite_kind, run_id);
+CREATE INDEX IF NOT EXISTS idx_synthesized_qualifiers_run ON synthesized_qualifiers(run_id);
+CREATE INDEX IF NOT EXISTS idx_synthesized_helpers_run ON synthesized_helpers(run_id);
+CREATE INDEX IF NOT EXISTS idx_compilation_events_run ON compilation_events(run_id);
+CREATE INDEX IF NOT EXISTS idx_agent_turns_run ON agent_turns(run_id);
+CREATE INDEX IF NOT EXISTS idx_agent_turns_step_turn ON agent_turns(step_id, turn_index);
+CREATE INDEX IF NOT EXISTS idx_annotation_placements_run ON annotation_placements(run_id);
+CREATE INDEX IF NOT EXISTS idx_guardrail_events_run ON guardrail_events(run_id);
+CREATE INDEX IF NOT EXISTS idx_checker_diagnostics_run ON checker_diagnostics(run_id);
+CREATE INDEX IF NOT EXISTS idx_checker_diagnostics_step ON checker_diagnostics(step_id);
+CREATE INDEX IF NOT EXISTS idx_test_executions_run ON test_executions(run_id);
+CREATE INDEX IF NOT EXISTS idx_test_executions_test_run_reg ON test_executions(test_run_id, is_regression_test, status);
+CREATE INDEX IF NOT EXISTS idx_test_executions_failure_lookup
+    ON test_executions(test_run_id)
+    WHERE failure_message IS NOT NULL OR failure_type IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_llm_invocations_run ON llm_invocations(run_id);
+CREATE INDEX IF NOT EXISTS idx_llm_invocations_step ON llm_invocations(step_id) WHERE step_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_retry_events_run ON retry_events(run_id);
+
 -- Durable diagnostics for agent sessions whose output was discarded by an
 -- internal retry loop or a whole-stage retry. Artifact files are written next
 -- to the pipeline database before any worktree reset discards their source.
@@ -528,7 +556,8 @@ linkage_failures AS (
         SELECT run_id, test_run_id FROM latest_suite_run
     ) latest
     JOIN test_executions te ON te.test_run_id = latest.test_run_id
-    WHERE
+    WHERE (te.failure_message IS NOT NULL OR te.failure_type IS NOT NULL)
+      AND (
         te.failure_message LIKE '%NoClassDefFoundError%' OR
         te.failure_message LIKE '%ClassNotFoundException%' OR
         te.failure_message LIKE '%UnsatisfiedLinkError%' OR
@@ -547,6 +576,7 @@ linkage_failures AS (
         te.failure_type LIKE '%AbstractMethodError%' OR
         te.failure_type LIKE '%IncompatibleClassChangeError%' OR
         te.failure_type LIKE '%LinkageError%'
+      )
 ),
 regression AS (
     SELECT lr.run_id,
