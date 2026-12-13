@@ -15,7 +15,13 @@ The tooling around you is mechanical: it runs the checker and audits your
 edits. It is not an oracle and reveals nothing about the "right" answer.
 Resolve each diagnostic by making the code genuinely satisfy the qualifiers, so
 that a maintainer reviewing the method body would agree the change is correct
-rather than a way to silence the tool.
+rather than a way to silence the tool. A diagnostic may mean the method body
+violates the intended contract — in which case changing runtime behavior so the
+code satisfies the contract is expected — or it may mean an annotation does not
+match the method's intended semantics, in which case adjust or remove it where
+policy permits (or leave the diagnostic unresolved). Decide from the method's
+intended API semantics rather than assuming either the existing code or the
+annotation is automatically right.
 
 ## Diagnostics to resolve (selected processor: {{processor}})
 

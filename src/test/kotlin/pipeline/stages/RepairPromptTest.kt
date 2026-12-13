@@ -81,7 +81,7 @@ class RepairPromptTest {
         assertTrue(applicationAddedDeclarationRule in prompt.normalized(), prompt)
         assertTrue("NEVER remove or change an annotation that was already present in clean C-1" in prompt.normalized(), prompt)
         assertTrue("Do not add a declaration-annotation name application did not already use" in prompt.normalized(), prompt)
-        assertTrue("If a contract is false, remove or correct it" in prompt.normalized(), prompt)
+        assertTrue("If a contract does not match the method's intended semantics, remove or correct it rather than adding casts to satisfy it." in prompt.normalized(), prompt)
         assertFalse(frozenDeclarationRule in prompt, prompt)
         // Suppressions stay forbidden under both policies.
         assertTrue("`@SuppressWarnings` and other suppressions remain forbidden" in prompt.normalized(), prompt)
@@ -142,7 +142,7 @@ class RepairPromptTest {
     @Test
     fun `allowed cast rule requires an established fact and a stop rule`() {
         val prompt = render(LocalAnnotationPolicy.ALLOWED, CastPolicy.ALLOWED)
-        assertTrue("not evidence that the qualifier is true" in prompt.normalized(), prompt)
+        assertTrue("not evidence that the expression satisfies it" in prompt.normalized(), prompt)
         assertTrue("unchecked assertion, not a repair" in prompt.normalized(), prompt)
         assertTrue("several call sites" in prompt.normalized(), prompt)
         assertTrue("`cast.unsafe`" in prompt, prompt)

@@ -914,9 +914,9 @@ internal fun repairDeclarationAnnotationRule(policy: DeclarationAnnotationPolicy
         "- You MAY remove or rewrite a declaration annotation that application added.\n" +
             "  NEVER remove or change an annotation that was already present in clean C-1:\n" +
             "  those annotations stay frozen. Do not add a declaration-annotation name\n" +
-            "  application did not already use. If a contract is false, remove or correct\n" +
-            "  it rather than adding casts or code to satisfy it. `@SuppressWarnings` and\n" +
-            "  other suppressions remain forbidden."
+            "  application did not already use. If a contract does not match the method's\n" +
+            "  intended semantics, remove or correct it rather than adding casts to satisfy\n" +
+            "  it. `@SuppressWarnings` and other suppressions remain forbidden."
 }
 
 /** Whole clause injected into the repair prompt for the configured cast policy. */
@@ -929,8 +929,8 @@ internal fun repairCastRule(policy: CastPolicy): String = when (policy) {
     CastPolicy.ALLOWED ->
         "- Casts are a last resort: first change method-body logic so the qualifier\n" +
             "  follows from the code. A diagnostic's `required` type is what the checker\n" +
-            "  could not prove, not evidence that the qualifier is true. Use a cast only\n" +
-            "  to restate a fact established by an earlier check in the same method; a\n" +
+            "  could not prove, not evidence that the expression satisfies it. Use a cast\n" +
+            "  only to restate a fact established by an earlier check in the same method; a\n" +
             "  cast that merely changes the qualifier on an already-typed value is an\n" +
             "  unchecked assertion, not a repair. If you find yourself adding casts at\n" +
             "  several call sites to clear a batch of diagnostics, stop — casts are not a\n" +
