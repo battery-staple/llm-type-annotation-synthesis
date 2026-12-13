@@ -373,6 +373,24 @@ local source repository. The diff base is shown above the file list.
 
 Runtime state (`data/`, `logs/`, `.cache/`, `.worktrees/`, `vendor/`, build output) is gitignored. A fresh checkout needs the Checker Framework vendored before running.
 
+### Run viewer
+
+The viewer is a local web UI for browsing runs, stages, transcripts, patches,
+and diagnostics. It uses only the Python standard library. From the repository
+root:
+
+```bash
+python3 analysis/viewer.py
+```
+
+Then open http://127.0.0.1:8002. By default it reads `data/pipeline.db`,
+`.cache/stages`, `logs/runs`, and `logs/transcripts`. You can override these
+with `--db`, `--cache-dir`, `--logs-dir`, and `--transcripts-dir`, and change
+the address with `--bind` and `--port`. The `VIEWER_BIND` and `VIEWER_PORT`
+environment variables also set the address. The viewer opens the database
+read-only, but launch it only when no pipeline run is active (see
+`AGENTS.md`).
+
 ### Local environment
 
 Machine-specific values are supplied through environment variables, not the committed config:
