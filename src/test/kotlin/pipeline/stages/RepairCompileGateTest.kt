@@ -115,7 +115,11 @@ class RepairCompileGateTest {
 
     private class Fixture(val root: File, val ctx: RunContext, val input: RepairInput, val database: SQLiteDatabaseManager)
 
-    private fun withFixture(name: String, body: suspend (Fixture) -> Unit) = runBlocking {
+    private fun withFixture(
+        name: String,
+        initialLog: String = "src/main/java/Main.java:3: error: [return] incompatible types\n",
+        body: suspend (Fixture) -> Unit,
+    ) = runBlocking {
         val root = kotlin.io.path.createTempDirectory(name).toFile()
         val worktree = File(root, "run/repair")
         val runId = RunId("run-$name")
@@ -172,9 +176,7 @@ class RepairCompileGateTest {
                         checkerCategory = CheckerCategory.CUSTOM_QUALIFIER_HIERARCHY,
                         qualifierClassNames = listOf(Fqcn("example.Refined")),
                     ),
-                    initialCheckerErrorsLog = File(root, "initial.log").apply {
-                        writeText("src/main/java/Main.java:3: error: [return] incompatible types\n")
-                    },
+                    initialCheckerErrorsLog = File(root, "initial.log").apply { writeText(initialLog) },
                     annotationsPatch = File(root, "annotations.patch").apply { writeText("") },
                 )
                 body(Fixture(root, ctx, input, database))
@@ -256,6 +258,29 @@ class RepairCompileGateTest {
             .filter { it.isFile && it.name == "transcript.json" }
             .count()
         assertEquals(turns, savedDirs)
+    }
+
+    @Test
+    fun `the first prompt carries the checker errors behind a long Gradle preamble`() = withFixture(
+        "repair-prompt-errors",
+        initialLog = buildString {
+            appendLine("Specifying 'org.gradle.java.installations.auto-detect' as a project property is deprecated.")
+            repeat(1500) {
+                appendLine("\tat org.gradle.internal.service.DefaultServiceRegistry.find(DefaultServiceRegistry.java:$it)")
+            }
+            appendLine("> Task :checkerPass FAILED")
+            appendLine("src/main/java/Main.java:3: error: [return] incompatible types in return.")
+            appendLine("        return 0;")
+            appendLine("               ^")
+            appendLine("1 error")
+        },
+    ) { f ->
+        assertTrue(f.input.initialCheckerErrorsLog.length() > RepairStage.MAX_PROMPT_ERRORS)
+        val agent = BodyEditingAgent()
+        RepairStage(agent, ScriptedBuildRunner(compileResults = listOf(true))).execute(f.ctx, f.input)
+
+        assertTrue(agent.prompts[0].contains("Main.java:3: error: [return] incompatible types in return."))
+        assertFalse(agent.prompts[0].contains("DefaultServiceRegistry"))
     }
 
     private companion object {

@@ -40,6 +40,7 @@ import pipeline.runners.DeclarationValidityEvidence
 import pipeline.runners.qualifiedTask
 import pipeline.util.FileOps
 import pipeline.util.Git
+import pipeline.util.GradleOutputExcerpt
 import pipeline.util.Hashing
 import pipeline.util.PipelineJson
 import pipeline.validators.AstGuard
@@ -116,6 +117,8 @@ class ApplicationStage(
             "declaration_annotations" to ctx.config.repair.declarationAnnotations.name.lowercase(),
             "max_checker_invocations" to ctx.config.agent.maxCheckerInvocations,
             "restrict_imports" to ctx.config.application.restrictImports,
+            // How a failed build is cut down for retry feedback.
+            "feedback_excerpt" to "from_failure",
         ) + if (coverageMode == CoverageGateMode.OFF) {
             emptyMap()
         } else {
@@ -357,7 +360,7 @@ class ApplicationStage(
             }
             val compile = metrics.compile("application compile", worktree, lattice.toCheckerConfig())
             if (!compile.success) {
-                feedback = "Compilation of the annotated tree failed:\n" + compile.output.take(8000)
+                feedback = "Compilation of the annotated tree failed:\n" + GradleOutputExcerpt.failure(compile.output, 8000)
                 DiscardedAttemptRecorder.record(
                     ctx, StageName.APPLICATION, attempt, attemptStartedMs, effectivePrompt,
                     runResult.transcript, runResult, ctx.config.agent.steps.application,
@@ -426,7 +429,7 @@ class ApplicationStage(
                 throw StageHaltException(haltMessage)
             }
             if (!tests.success) {
-                feedback = "Test execution failed to produce a report:\n" + tests.output.take(8000)
+                feedback = "Test execution failed to produce a report:\n" + GradleOutputExcerpt.failure(tests.output, 8000)
                 DiscardedAttemptRecorder.record(
                     ctx, StageName.APPLICATION, attempt, attemptStartedMs, effectivePrompt,
                     runResult.transcript, runResult, ctx.config.agent.steps.application,

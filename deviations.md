@@ -1006,3 +1006,16 @@ features; they describe an earlier draft and remain historical context.
     `attempt-N` (`cmsx-authorized-user-admin-check`, `0fe849af`, attempt 2).
     The post-loop failure paths now save the last session only if the loop
     has not already saved it.
+133. **Agents get the checker errors, not Gradle's preamble.** Repair put the
+    first 60,000 characters of the initial checker log in its prompt, and the
+    first 30,000 characters of each later checker run in its feedback.
+    Application fed back the first 8,000 characters of a failed compile or
+    test run. In a build container Gradle 9 opens with a deprecation stack
+    trace for each `-P` toolchain property, about 76,000 characters on Agrona,
+    so 7 of the 47 cached initial logs, all from Agrona Docker runs, gave
+    repair a prompt with no checker error at all; those agents saw errors
+    only by running the checker themselves. Checker output is now cut by `GradleOutputExcerpt`: every
+    diagnostic once, errors before warnings, whole diagnostics up to the
+    budget, and a note of how many were left out. A failed build without
+    diagnostics is shown from its first failed task or failure summary,
+    without stack frames. The repair and application cache keys change.

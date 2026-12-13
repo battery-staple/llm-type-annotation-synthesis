@@ -32,6 +32,7 @@ import pipeline.runners.CheckerInitScript
 import pipeline.runners.qualifiedTask
 import pipeline.util.FileOps
 import pipeline.util.Git
+import pipeline.util.GradleOutputExcerpt
 import pipeline.util.Hashing
 import pipeline.util.PipelineJson
 import pipeline.validators.DiffAwareAstGuard
@@ -97,6 +98,8 @@ class RepairStage(
             // Every repaired tree must build its test classes; naming the task
             // also forks bundles cached before the gate existed.
             "compile_gate_task" to ctx.build.testCompileTask,
+            // How checker output is cut down for the prompt and feedback.
+            "prompt_diagnostics" to "errors_first",
             "freedom_policy" to ctx.config.effectiveFreedomPolicy().fingerprint(),
             "dependent_qualifiers" to BuiltinCheckerCatalog.enabledDependentQualifierNames(
                 ctx.config.effectiveFreedomPolicy()
@@ -155,7 +158,11 @@ class RepairStage(
         val redactions = input.target.testViewRedactions
         var redactedSnapshots = prepareRepairWorkspace(worktree, workspace, checker, ctx, agentRunner.layout, redactions)
 
-        val initialErrors = sanitize(input.initialCheckerErrorsLog.readText()).take(MAX_PROMPT_ERRORS)
+        // Errors first, without Gradle's preamble: in a build container the log
+        // opens with a deprecation trace longer than the prompt budget.
+        val initialErrors = GradleOutputExcerpt.checkerOutput(
+            sanitize(input.initialCheckerErrorsLog.readText()), MAX_PROMPT_ERRORS,
+        )
         val policy = ctx.config.effectiveFreedomPolicy()
         val baseQualifierNames = if (checker.checkerCategory == CheckerCategory.BUILTIN_CHECKER) {
             BuiltinCheckerCatalog.get(checker.processor)?.qualifierNames.orEmpty()
@@ -315,7 +322,7 @@ class RepairStage(
                 return StageResult.TransientFailure(RuntimeException("Repair compile gate timed out"), stepsTaken, fullTranscript.toList())
             }
             if (!compile.success) {
-                feedback = compileGateFeedback(sanitize(compileFailureExcerpt(compile.output)))
+                feedback = compileGateFeedback(GradleOutputExcerpt.failure(sanitize(compile.output), MAX_FEEDBACK_CHARS))
                 DiscardedAttemptRecorder.record(
                     ctx, StageName.REPAIR, turn, attemptStartedMs, effectivePrompt,
                     runResult.transcript, runResult, ctx.config.agent.steps.repair,
@@ -332,7 +339,7 @@ class RepairStage(
             checkerRunsUsed++
             treeChangedSinceChecker = false
             errorProgression += result.errorCount
-            lastDiagnostics = sanitize(result.diagnosticsLog.readText()).take(MAX_FEEDBACK_CHARS)
+            lastDiagnostics = GradleOutputExcerpt.checkerOutput(sanitize(result.diagnosticsLog.readText()), MAX_FEEDBACK_CHARS)
             if (result.timedOut) {
                 DiscardedAttemptRecorder.record(
                     ctx, StageName.REPAIR, turn, attemptStartedMs, effectivePrompt,
@@ -451,7 +458,7 @@ class RepairStage(
             writer.writeText(ArtifactNames.FINAL_CHECKER_ERRORS, "no checker run was performed within budget\n")
         }
         if (!finalTreeCompiles) {
-            writer.writeText(ArtifactNames.REPAIR_COMPILE_ERRORS, compileFailureExcerpt(lastCompileOutput, Int.MAX_VALUE))
+            writer.writeText(ArtifactNames.REPAIR_COMPILE_ERRORS, GradleOutputExcerpt.failure(lastCompileOutput, Int.MAX_VALUE))
         }
         val antiCheatJson = buildJsonObject {
             put("valid", JsonPrimitive(lastAuditValid))
@@ -656,23 +663,6 @@ private class RepairTelemetryState {
         checkerRuns = checkerRuns.toList(),
         checkerDiagnostics = checkerDiagnostics.toList(),
     )
-}
-
-/**
- * The part of a failed Gradle build worth showing: everything from the first
- * failed task or compiler error onward, without stack frames. Gradle prints
- * deprecation stack traces before the build starts, so the head of the output
- * is usually noise.
- */
-internal fun compileFailureExcerpt(output: String, limit: Int = RepairStage.MAX_FEEDBACK_CHARS): String {
-    val lines = output.lines().filterNot { it.trimStart().startsWith("at ") }
-    val start = lines.indexOfFirst { line ->
-        (line.startsWith("> Task ") && line.endsWith(" FAILED")) ||
-            line.contains(": error:") ||
-            line.startsWith("* What went wrong")
-    }
-    val text = if (start >= 0) lines.drop(start) else lines.takeLast(200)
-    return text.joinToString("\n").trim().take(limit)
 }
 
 internal fun compileGateFeedback(errors: String): String =
