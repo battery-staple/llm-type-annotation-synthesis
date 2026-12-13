@@ -109,7 +109,7 @@ signature edit and is not permitted even if the checker qual jar contains it.
 
 - {{immutable_code_rule}}
 - Never add `@SuppressWarnings`, `@AssumeAssertion`, casts to silence the
-  checker, or utility bypasses.
+  checker (including annotations on existing casts), or utility bypasses.
 - Never modify build scripts, `.astub` files, or files outside {{production_globs}}
   and {{test_globs}}. Test sources may receive ONLY qualifier annotations and
   qualifier imports; executable test logic is immutable.

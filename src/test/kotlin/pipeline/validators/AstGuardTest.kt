@@ -227,6 +227,103 @@ class AstGuardTest {
     }
 
     @Test
+    fun `annotating an existing cast is rejected as a cast bypass`() {
+        val baseline = """
+            package com.example;
+
+            public class Foo {
+                public String greet(Object name) {
+                    String value = (String) name;
+                    return value;
+                }
+            }
+        """.trimIndent()
+        val dir = repoWith(mapOf(fooPath to baseline))
+        modify(dir, fooPath, """
+            package com.example;
+
+            import com.example.qual.Positive;
+
+            public class Foo {
+                public String greet(Object name) {
+                    String value = (@Positive String) name;
+                    return value;
+                }
+            }
+        """.trimIndent())
+
+        val result = AstGuard.validate(dir, listOf(ChangedPath("M", fooPath)), lattice())
+
+        assertTrue(!result.valid, "annotating an existing cast must be rejected")
+        assertTrue(
+            result.violations.any { it.category == GuardrailViolationCategory.CAST },
+            "expected CAST, got: ${result.violations}"
+        )
+    }
+
+    @Test
+    fun `introducing an annotated cast is rejected as a cast bypass`() {
+        val baseline = """
+            package com.example;
+
+            public class Foo {
+                public String greet(String name) {
+                    var value = name;
+                    return value;
+                }
+            }
+        """.trimIndent()
+        val dir = repoWith(mapOf(fooPath to baseline))
+        modify(dir, fooPath, """
+            package com.example;
+
+            import com.example.qual.Positive;
+
+            public class Foo {
+                public String greet(String name) {
+                    var value = (@Positive String) name;
+                    return value;
+                }
+            }
+        """.trimIndent())
+
+        val result = AstGuard.validate(dir, listOf(ChangedPath("M", fooPath)), lattice())
+
+        assertTrue(!result.valid, "introducing an annotated cast must be rejected")
+        assertTrue(
+            result.violations.any { it.category == GuardrailViolationCategory.CAST },
+            "expected CAST, got: ${result.violations}"
+        )
+    }
+
+    @Test
+    fun `an unchanged annotated cast from the baseline is not flagged`() {
+        val baseline = """
+            package com.example;
+
+            import com.example.qual.Positive;
+
+            public class Foo {
+                public String greet(String name) {
+                    String value = (@Positive String) name;
+                    return value;
+                }
+            }
+        """.trimIndent()
+        val dir = repoWith(mapOf(fooPath to baseline))
+        modify(dir, fooPath, baseline.replace(
+            "public String greet(String name)", "public String greet(@Positive String name)"
+        ))
+
+        val result = AstGuard.validate(dir, listOf(ChangedPath("M", fooPath)), lattice())
+
+        assertTrue(
+            result.valid,
+            "an unchanged baseline cast annotation must not be flagged, got: ${result.violations}"
+        )
+    }
+
+    @Test
     fun `package-info with only a Checker defaulting annotation passes`() {
         val dir = repoWith(mapOf(fooPath to baselineFoo))
         modify(dir, pkgInfoPath, """

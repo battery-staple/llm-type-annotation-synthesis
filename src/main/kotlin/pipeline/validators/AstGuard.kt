@@ -13,6 +13,7 @@ import com.github.javaparser.ast.body.MethodDeclaration
 import com.github.javaparser.ast.body.TypeDeclaration
 import com.github.javaparser.ast.expr.AnnotationExpr
 import com.github.javaparser.ast.expr.ArrayInitializerExpr
+import com.github.javaparser.ast.expr.CastExpr
 import com.github.javaparser.ast.expr.ClassExpr
 import com.github.javaparser.ast.expr.EnclosedExpr
 import com.github.javaparser.ast.expr.Expression
@@ -274,6 +275,7 @@ object AstGuard {
                 checkAddedImports(original, modified, qualifierPackages, relPath, violations, guardsEnabled)
             }
             checkAddedAnnotations(original, modified, allowedNames, relPath, violations)
+            checkAddedCastAnnotations(original, modified, relPath, violations)
             checkContractPositions(modified, allowedNames, relPath, violations)
             checkContractSemantics(modified, allowedNames, contractLattice, relPath, violations)
             if (guardsEnabled) {
@@ -443,6 +445,41 @@ object AstGuard {
                 return@forEach
             }
             checkArgumentShapes(annotation, name, relPath, violations)
+        }
+    }
+
+    /**
+     * Application annotates declarations, never cast types. An annotation
+     * added anywhere inside a cast's type (including nested type arguments)
+     * asserts the expression's qualifier without the checker verifying the
+     * operand, so it is a bypass rather than a placement. Only additions
+     * relative to the baseline are flagged: an annotated cast already present
+     * in C-1 and left unchanged is not the agent's edit.
+     */
+    private fun checkAddedCastAnnotations(
+        original: CompilationUnit,
+        modified: CompilationUnit,
+        relPath: String,
+        violations: MutableList<AstViolation>
+    ) {
+        fun castTypeAnnotations(cu: CompilationUnit): List<AnnotationExpr> =
+            cu.findAll(CastExpr::class.java)
+                .flatMap { cast -> cast.type.findAll(AnnotationExpr::class.java) }
+        val remaining = castTypeAnnotations(original)
+            .groupingBy { normalize(it.toString()) }.eachCount().toMutableMap()
+        castTypeAnnotations(modified).forEach { annotation ->
+            val key = normalize(annotation.toString())
+            val count = remaining.getOrDefault(key, 0)
+            if (count > 0) {
+                remaining[key] = count - 1
+            } else {
+                violations += AstViolation(
+                    GuardrailViolationCategory.CAST, relPath,
+                    annotation.range.map { it.begin.line }.orElse(null),
+                    "Added annotation '${annotation.nameAsString}' on a cast type is not " +
+                        "permitted in application: annotate the declaration, not a cast"
+                )
+            }
         }
     }
 
