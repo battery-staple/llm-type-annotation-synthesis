@@ -140,10 +140,15 @@ internal object TestPatchSupport {
 
     fun hasLinkageFailure(result: TestRunResult): Boolean = hasLinkageFailure(result.outcomes)
 
+    // Trim only line terminators, never other whitespace: a hunk may legitimately
+    // end with a blank context line (" \n"), and stripping it corrupts the hunk
+    // line counts (git apply: "corrupt patch at line N").
+    private fun String.trimPatchEnd(): String = trimEnd('\n', '\r')
+
     private fun StringBuilder.appendBlock(block: String) {
         if (isNotEmpty()) append('\n')
-        append(block.trimEnd())
+        append(block.trimPatchEnd())
     }
 
-    private fun StringBuilder.text(): String = if (isEmpty()) "" else toString().trimEnd() + "\n"
+    private fun StringBuilder.text(): String = if (isEmpty()) "" else toString().trimPatchEnd() + "\n"
 }

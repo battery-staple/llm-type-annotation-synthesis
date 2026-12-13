@@ -44,6 +44,27 @@ class SupportPatchAndEvidenceTest {
     }
 
     @Test
+    fun `split preserves a trailing blank context line at the end of a hunk`() {
+        // A hunk whose last context line is blank (" \n") must survive the split:
+        // stripping it makes git apply fail with "corrupt patch".
+        fun testBlock(name: String): String =
+            "diff --git a/src/test/java/com/example/$name b/src/test/java/com/example/$name\n" +
+                "--- a/src/test/java/com/example/$name\n" +
+                "+++ b/src/test/java/com/example/$name\n" +
+                "@@ -1,3 +1,3 @@\n" +
+                " ctx\n" +
+                "-change\n" +
+                "+change\n" +
+                " \n"
+        val split = TestPatchSupport.split(
+            listOf(testBlock("AppTest.java"), testBlock("OtherTest.java")).joinToString(""),
+            SourceRoots.DEFAULT_TEST_ROOTS,
+        )
+        assertTrue(split.testPatch.contains("\n \ndiff --git"), "mid-patch blank context lost:\n${split.testPatch}")
+        assertTrue(split.testPatch.endsWith(" \n"), "final blank context lost:\n${split.testPatch}")
+    }
+
+    @Test
     fun `mixed and unsafe blocks are dropped rather than leaking between patches`() {
         val mixed = """
             diff --git a/build.gradle b/src/test/java/com/example/AppTest.java
