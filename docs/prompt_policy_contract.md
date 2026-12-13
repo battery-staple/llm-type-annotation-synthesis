@@ -74,6 +74,13 @@ pre-extension form.
   forbids even referencing `CertifiedGuards`.
 - All three appended sections are shared with synthesis; boundary rules state
   that `.astub` files are harness-owned and must not be created or edited.
+- Contract and dependent qualifier rules are **not** shared with synthesis.
+  Synthesis is told what to record in `placement_guide.md`; application renders
+  each feature's `applicationRuleText` instead
+  (`EffectiveFreedomPolicy.applicationPromptVariables`), which says to apply
+  what the placement policy gives. The template states that the placement
+  policy is not a workspace file. The application prompt never names
+  `placement_guide.md`, `synthesis_decision.json`, or `custom_quals_src`.
 - The application workspace includes `run-checker.sh` (budgeted by
   `agent.max_checker_invocations`). The prompt tells the agent to self-check
   before finishing and gives the contract grammar: `#1`/`#2` are parameters,

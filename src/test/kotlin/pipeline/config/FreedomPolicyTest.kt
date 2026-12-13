@@ -195,6 +195,35 @@ class FreedomPolicyTest {
     }
 
     @Test
+    fun `application variables replace only the guide-writing rules`() {
+        val policy = EffectiveFreedomPolicy(FreedomLevel.LEVEL_2, emptyMap())
+        val synthesis = policy.promptVariables()
+        val application = policy.applicationPromptVariables()
+
+        assertEquals(synthesis.keys, application.keys)
+        val rewritten = setOf("contract_rules", "dependent_qualifier_rules")
+        (synthesis.keys - rewritten).forEach { key ->
+            assertEquals(synthesis.getValue(key), application.getValue(key), "application changed $key")
+        }
+        rewritten.forEach { key ->
+            assertTrue(synthesis.getValue(key).contains("placement_guide.md"), "synthesis $key lost the guide rule")
+            assertFalse(application.getValue(key).contains("placement_guide.md"), "application $key: ${application.getValue(key)}")
+            assertFalse(application.getValue(key).contains("synthesis_decision.json"), "application $key")
+            assertFalse(application.getValue(key).contains("custom_quals_src"), "application $key")
+        }
+        listOf("@RequiresQualifier", "@EnsuresQualifier", "@EnsuresQualifierIf").forEach {
+            assertTrue(application.getValue("contract_rules").contains(it), it)
+        }
+        listOf("@IntRange", "@MinLen", "@Regex", "@KeyFor").forEach {
+            assertTrue(application.getValue("dependent_qualifier_rules").contains(it), it)
+        }
+        // Disabled features render nothing in either prompt.
+        val level0 = EffectiveFreedomPolicy(FreedomLevel.LEVEL_0, emptyMap()).applicationPromptVariables()
+        assertEquals("", level0.getValue("contract_rules"))
+        assertEquals("", level0.getValue("dependent_qualifier_rules"))
+    }
+
+    @Test
     fun `L0-L2 capability lists stay byte-identical while late features surface at L3-L4`() {
         val earlyEnabled = mapOf(
             FreedomLevel.LEVEL_0 to "marker_lattice, default_qualifier",

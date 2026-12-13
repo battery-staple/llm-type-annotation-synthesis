@@ -10,6 +10,11 @@ private fun dependentProcessorHint(processor: String): String =
         "under any other processor (including SubtypingChecker) these annotations are inert. " +
         "If the configured built-in is a poor fit, choose `builtin_checker` with $processor in synthesis_decision.json."
 
+/** The application-stage form of [dependentProcessorHint]: the processor is already chosen. */
+private fun appliedProcessorHint(processor: String): String =
+    " The element values are enforced only by $processor; under any other processor " +
+        "(including SubtypingChecker) these annotations are inert."
+
 @Serializable
 enum class FeatureLevel(val wireName: String, val rank: Int) {
     @SerialName("level0") LEVEL_0("level0", 0),
@@ -33,6 +38,13 @@ data class FeatureSpec(
     val ruleText: String,
     /** Rule rendered when a restriction is lifted instead of enforced. */
     val relaxedRuleText: String? = null,
+    /**
+     * Rule rendered in the application prompt in place of [ruleText], for a
+     * feature whose [ruleText] tells synthesis what to write into
+     * `placement_guide.md`. The application agent reads the guide in its
+     * prompt and must not write it, so it gets the applying side of the rule.
+     */
+    val applicationRuleText: String? = null,
     val validatorRuleId: String? = null,
     /** Annotation names used for matching, not for decoding config; all exist in vendored CF 3.42.0. */
     val nameHints: List<String> = emptyList(),
@@ -125,6 +137,9 @@ object FeatureCatalog {
                 "the target with a generic description (no repository symbols) together with the target method " +
                 "or constructor signature and the exact parameter position the precondition applies to. " +
                 "The application stage applies the recorded contract to that declaration.",
+            applicationRuleText = "- @RequiresQualifier preconditions: the placement policy gives each target " +
+                "method or constructor signature and the parameter position the precondition applies to. " +
+                "Add the contract to that declaration.",
             validatorRuleId = "contract.requires_qualifier",
             nameHints = listOf("org.checkerframework.framework.qual.RequiresQualifier")
         ),
@@ -139,6 +154,9 @@ object FeatureCatalog {
                 "the target with a generic description (no repository symbols) together with the target method " +
                 "or constructor signature and that the contract applies to the return value. " +
                 "The application stage applies the recorded contract to that declaration.",
+            applicationRuleText = "- @EnsuresQualifier postconditions: the placement policy gives each target " +
+                "method or constructor signature, with the contract applying to the return value. " +
+                "Add the contract to that declaration.",
             validatorRuleId = "contract.ensures_qualifier",
             nameHints = listOf("org.checkerframework.framework.qual.EnsuresQualifier")
         ),
@@ -154,6 +172,9 @@ object FeatureCatalog {
                 "method or constructor signature, the return-value position, and the boolean condition and result " +
                 "that determine the conditional outcome. The application stage applies the recorded contract to " +
                 "that declaration.",
+            applicationRuleText = "- @EnsuresQualifierIf conditional postconditions: the placement policy gives " +
+                "each target method or constructor signature, the return-value position, and the boolean result " +
+                "that establishes the qualifier. Add the contract to that declaration.",
             validatorRuleId = "contract.ensures_qualifier_if",
             nameHints = listOf("org.checkerframework.framework.qual.EnsuresQualifierIf")
         ),
@@ -168,6 +189,10 @@ object FeatureCatalog {
                 "bound in `placement_guide.md` as a literal value (no repository symbols), with no method calls, " +
                 "field access, casts, or other executable expressions." +
                 dependentProcessorHint("org.checkerframework.common.value.ValueChecker"),
+            applicationRuleText = "- Value-dependent qualifiers use @IntRange and @MinLen only. Use the literal " +
+                "bounds the placement policy gives, with no method calls, field access, casts, or other " +
+                "executable expressions." +
+                appliedProcessorHint("org.checkerframework.common.value.ValueChecker"),
             validatorRuleId = "dependent.value_range",
             nameHints = listOf(
                 "org.checkerframework.common.value.qual.IntRange",
@@ -186,6 +211,10 @@ object FeatureCatalog {
                 "literal string (no repository symbols), with no method calls, field access, casts, or other " +
                 "executable expressions." +
                 dependentProcessorHint("org.checkerframework.checker.regex.RegexChecker"),
+            applicationRuleText = "- Regex-dependent qualifiers use @Regex only. Use the literal patterns the " +
+                "placement policy gives, with no method calls, field access, casts, or other executable " +
+                "expressions." +
+                appliedProcessorHint("org.checkerframework.checker.regex.RegexChecker"),
             validatorRuleId = "dependent.regex",
             nameHints = listOf("org.checkerframework.checker.regex.qual.Regex"),
             requiredProcessor = "org.checkerframework.checker.regex.RegexChecker"
@@ -201,6 +230,10 @@ object FeatureCatalog {
                 "identifier (no repository symbols), with no method calls, field access, casts, or other " +
                 "executable expressions." +
                 dependentProcessorHint("org.checkerframework.checker.nullness.NullnessChecker"),
+            applicationRuleText = "- Map keys may use @KeyFor to tie a value to a particular map. Use the literal " +
+                "map names the placement policy gives, with no method calls, field access, casts, or other " +
+                "executable expressions." +
+                appliedProcessorHint("org.checkerframework.checker.nullness.NullnessChecker"),
             validatorRuleId = "dependent.key_for",
             nameHints = listOf("org.checkerframework.checker.nullness.qual.KeyFor"),
             requiredProcessor = "org.checkerframework.checker.nullness.NullnessChecker"
@@ -348,17 +381,29 @@ data class EffectiveFreedomPolicy(
             "$id=${level.wireName}"
         }
 
-    fun promptVariables(): Map<String, String> {
-        // A lifted restriction must be stated positively: omission alone would
-        // leave the agent assuming the restriction still applies.
-        fun rules(group: String): String = FeatureCatalog.inGroup(group)
-            .mapNotNull { spec ->
-                when {
-                    enabled(spec.id) -> spec.ruleText
-                    else -> spec.relaxedRuleText
-                }
+    // A lifted restriction must be stated positively: omission alone would
+    // leave the agent assuming the restriction still applies.
+    private fun rules(group: String, application: Boolean = false): String = FeatureCatalog.inGroup(group)
+        .mapNotNull { spec ->
+            when {
+                enabled(spec.id) -> if (application) spec.applicationRuleText ?: spec.ruleText else spec.ruleText
+                else -> spec.relaxedRuleText
             }
-            .joinToString("\n")
+        }
+        .joinToString("\n")
+
+    /**
+     * [promptVariables] for the application prompt. Contract and dependent
+     * qualifier rules tell synthesis what to record in `placement_guide.md`;
+     * the application agent gets the guide inside its prompt and may write only
+     * source files, so it gets each feature's [FeatureSpec.applicationRuleText].
+     */
+    fun applicationPromptVariables(): Map<String, String> = promptVariables() + mapOf(
+        "contract_rules" to rules(FeatureCatalog.CONTRACT_GROUP, application = true),
+        "dependent_qualifier_rules" to rules(FeatureCatalog.DEPENDENT_GROUP, application = true),
+    )
+
+    fun promptVariables(): Map<String, String> {
         fun names(kind: FeatureKind, active: Boolean): String {
             val base = FeatureCatalog.listedInPrompts()
                 .filter { it.kind == kind && enabled(it.id) == active }

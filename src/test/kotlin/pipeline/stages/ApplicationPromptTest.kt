@@ -13,7 +13,7 @@ import pipeline.config.SynthesisSection
 class ApplicationPromptTest {
 
     private fun variables(policy: EffectiveFreedomPolicy = FreedomPolicy.from(SynthesisSection())): Map<String, String> {
-        val freedom = policy.promptVariables()
+        val freedom = policy.applicationPromptVariables()
         val enabledContracts = BuiltinCheckerCatalog.enabledContractAnnotationNames(policy)
         val enabledDependent = BuiltinCheckerCatalog.enabledDependentQualifierNames(policy)
         return freedom + mapOf(
@@ -40,6 +40,23 @@ class ApplicationPromptTest {
         PromptTemplates.load("application.md"),
         variables(policy) + ("non_triviality_requirement" to nonTrivialityRequirement(tell)),
     )
+
+    @Test
+    fun `prompt never asks the agent to write synthesis artifacts`() {
+        // The guide arrives inside the prompt. An application agent told to
+        // "record" rules in placement_guide.md wrote that file at the workspace
+        // root, and the filesystem guard rejected the whole session.
+        FreedomLevel.entries.forEach { level ->
+            val prompt = render(false, EffectiveFreedomPolicy(level, emptyMap()))
+            listOf("placement_guide.md", "synthesis_decision.json", "custom_quals_src").forEach { artifact ->
+                assertFalse(prompt.contains(artifact), "$level application prompt mentions $artifact:\n$prompt")
+            }
+        }
+        val l2 = render(false, EffectiveFreedomPolicy(FreedomLevel.LEVEL_2, emptyMap()))
+        listOf("@RequiresQualifier", "@EnsuresQualifier", "@EnsuresQualifierIf", "@IntRange", "@Regex", "@KeyFor")
+            .forEach { assertTrue(l2.contains(it), "L2 application prompt lost the $it rule:\n$l2") }
+        assertTrue(l2.contains("it is not a file in the"), l2)
+    }
 
     @Test
     fun `prompt states that the workspace is real code, not a benchmark`() {

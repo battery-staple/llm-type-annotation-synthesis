@@ -29,6 +29,9 @@ when the field genuinely admits the weaker value by design.
 
 ## Placement policy
 
+The placement policy below is given here in full; it is not a file in the
+workspace. Apply it by editing source files only, and do not write it out.
+
 {{placement_guide}}
 
 {{checker_mode_note}}

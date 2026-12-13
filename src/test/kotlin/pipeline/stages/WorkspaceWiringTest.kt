@@ -10,6 +10,7 @@ import kotlin.test.assertTrue
 import pipeline.config.BuildSection
 import pipeline.config.PromptSection
 import pipeline.config.ProjectConfig
+import pipeline.config.SynthesisSection
 import pipeline.db.CommitTriageUpdate
 import pipeline.db.EvaluationRunRecord
 import pipeline.db.StepTrajectoryRecord
@@ -214,6 +215,24 @@ class WorkspaceWiringTest {
         assertNotEquals(silent, told)
         listOf(silent, told).forEach { prompt ->
             assertFalse(Regex("""\{\{\w+}}""").containsMatchIn(prompt), "unfilled placeholder in:\n$prompt")
+        }
+    }
+
+    /**
+     * The real application prompt must not tell the agent to write the guide.
+     * The contract and dependent rules used to be the synthesis wording ("In
+     * `placement_guide.md`, record ..."); agents then wrote that file and the
+     * filesystem guard rejected the session.
+     */
+    @Test
+    fun `application prompt never names the placement guide file at any freedom level`() = withDir { root ->
+        val template = PromptTemplates.load("application.md")
+        FreedomLevel.entries.forEach { level ->
+            val base = context(root, root.resolve("ws"))
+            val ctx = base.copy(config = base.config.copy(synthesis = SynthesisSection(freedomLevel = level)))
+            val prompt = applicationPrompt(template, lattice(root), ctx)
+            assertFalse("placement_guide.md" in prompt, "$level prompt names the guide file:\n$prompt")
+            if (level >= FreedomLevel.LEVEL_1) assertTrue("@RequiresQualifier" in prompt, "$level lost contract rules")
         }
     }
 

@@ -958,3 +958,15 @@ features; they describe an earlier draft and remain historical context.
     `GitWorktreeLifecycleTest` cases compared paths through macOS's `/var` link,
     and `OpenCodeDbTest` expected an `account_state` row that not every OpenCode
     login creates. They now compare real paths and the host's own database.
+129. **The application prompt no longer tells the agent to write the placement
+    guide.** Since `06cd867` the contract and dependent qualifier rules said
+    "In `placement_guide.md`, record ...", and the application prompt rendered
+    the same synthesis wording. Application agents then searched for that file,
+    did not find it, and wrote one at the workspace root, which the filesystem
+    guard rejects, so the whole session was discarded. Eight Docker runs from
+    2026-11-30 to 2026-12-08 lost at least one session this way, and it ended
+    the `agrona-bounds-check` rerun. Application now renders each feature's
+    `applicationRuleText`, which says to apply what the placement policy gives,
+    and the template says the policy is not a workspace file. The synthesis
+    prompt is unchanged. The application template changes, so do application
+    cache keys.

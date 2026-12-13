@@ -809,7 +809,7 @@ internal fun applicationPrompt(template: String, lattice: SynthesizedLattice, ct
     } else {
         "The selected checker uses a synthesized marker qualifier hierarchy. Use only the qualifiers listed below."
     }) + noEnabledQualifiersWarning(qualifierNames)
-    val freedomVars = policy.promptVariables()
+    val freedomVars = policy.applicationPromptVariables()
     val enabledContracts = BuiltinCheckerCatalog.enabledContractAnnotationNames(policy)
     val enabledDependent = BuiltinCheckerCatalog.enabledDependentQualifierNames(policy)
     return PromptTemplates.renderStrict(
