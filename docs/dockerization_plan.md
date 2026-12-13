@@ -952,7 +952,7 @@ older runs are still in the database.
 | cmsx-assignment-extension | `1010db4d` | fixer_incomplete | Needed a triage fix (below) |
 | jsqlparser-index-kind | `73310a21` | verification_missing | Application session hit the 15-minute `agent.timeout_ms` |
 | agrona-bounds-check | `8a48f0a9` | verification_missing | Guardrail rejections: a contract on the bottom qualifier, then a written `placement_guide.md` (both since fixed) |
-| agrona-readline-unsigned | `6032e1f0` | verification_missing | Repair rewrote code, probably breaking the compile |
+| agrona-readline-unsigned | `6032e1f0` | verification_missing | Repair rewrote code that Agrona's generated `Object2Long*` classes copy; they no longer compiled, so no test ran |
 | cmsx-authorized-user-admin-check | `0fe849af` | verification_missing | Repair timeouts; 462 errors from a non-root default qualifier |
 
 `cmsx-assignment-extension` first failed triage (`c8716208`) and fails it on
@@ -962,7 +962,7 @@ corrupt patch. `1010db4d` ran with the fix, since merged as `8ea5427`. Run
 when the batch was paused.
 
 None of these is a Docker failure. The reruns found these pipeline problems.
-Two are fixed:
+Four are fixed:
 
 - The application prompt carried the synthesis-only instruction to record
   qualifiers in `placement_guide.md`; agents wrote that file and the filesystem
@@ -971,6 +971,12 @@ Two are fixed:
 - Synthesis could record contracts on the lattice's bottom qualifier, which
   `AstGuard` rejected. Fixed in `202781a` (deviation 130): `AstGuard` now
   accepts contracts on the bottom.
+- Repair could leave a tree whose generated or test sources no longer
+  compile, because the checker pass builds only main sources. Fixed by a
+  compile gate (deviation 131): every repaired tree must build its test
+  classes before the checker runs, and a final tree that does not is recorded
+  as `final_tree_compiles: false`.
+- A discarded repair attempt could be recorded twice. Fixed (deviation 132).
 
 These are not fixed yet:
 
@@ -978,7 +984,6 @@ These are not fixed yet:
   floods the checker with errors.
 - An agent can copy `run-checker.sh` without its redaction filter
   (`agrona-readline-unsigned` did), which defeats the redaction.
-- A discarded attempt is recorded twice.
 - The verdict does not record the root cause of a failure.
 
 ### Containment canary test
