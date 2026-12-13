@@ -1097,10 +1097,10 @@ internal fun repairDeclarationAnnotationRule(policy: DeclarationAnnotationPolicy
             "  annotation on a declaration (type, method, constructor, field, parameter, or\n" +
             "  type parameter), including type-use annotations written there."
     DeclarationAnnotationPolicy.APPLICATION_ADDED ->
-        "- You MAY remove or rewrite a declaration annotation that application added.\n" +
-            "  NEVER remove or change an annotation that was already present in clean C-1:\n" +
-            "  those annotations stay frozen. Do not add a declaration-annotation name\n" +
-            "  application did not already use. If a contract does not match the method's\n" +
+        "- Declaration annotations drawn from the qualifiers listed above may be\n" +
+            "  removed or rewritten. All other declaration annotations are frozen: do not\n" +
+            "  remove or change them. Do not introduce a declaration-annotation name that\n" +
+            "  is not already used in this tree. If a contract does not match the method's\n" +
             "  intended semantics, remove or correct it rather than adding casts to satisfy\n" +
             "  it. `@SuppressWarnings` and other suppressions remain forbidden."
 }

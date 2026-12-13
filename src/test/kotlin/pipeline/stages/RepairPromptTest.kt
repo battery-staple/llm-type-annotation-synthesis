@@ -44,7 +44,7 @@ class RepairPromptTest {
     private val frozenCastRule = "NEVER add a type-annotated cast"
     private val allowedCastRule = "Casts are a last resort: first change method-body logic so the qualifier"
     private val frozenDeclarationRule = "Declaration annotations are frozen"
-    private val applicationAddedDeclarationRule = "You MAY remove or rewrite a declaration annotation that application added"
+    private val latticeDeclarationRule = "Declaration annotations drawn from the qualifiers listed above may be removed or rewritten"
 
     /** Collapse wrapping and indentation so prose checks survive harmless reformatting. */
     private fun String.normalized(): String = replace(Regex("\\s+"), " ")
@@ -68,23 +68,27 @@ class RepairPromptTest {
         )
         assertTrue(frozenDeclarationRule in prompt.normalized(), prompt)
         assertTrue("NEVER add, remove, move, or rewrite an annotation on a declaration" in prompt.normalized(), prompt)
-        assertFalse(applicationAddedDeclarationRule in prompt, prompt)
+        assertFalse(latticeDeclarationRule in prompt, prompt)
     }
 
     @Test
-    fun `application-added declaration rule frees only application annotations`() {
+    fun `lattice declaration rule frees only qualifiers in play`() {
         val prompt = render(
             LocalAnnotationPolicy.FROZEN,
             CastPolicy.FROZEN,
             DeclarationAnnotationPolicy.APPLICATION_ADDED,
         )
-        assertTrue(applicationAddedDeclarationRule in prompt.normalized(), prompt)
-        assertTrue("NEVER remove or change an annotation that was already present in clean C-1" in prompt.normalized(), prompt)
-        assertTrue("Do not add a declaration-annotation name application did not already use" in prompt.normalized(), prompt)
+        assertTrue(latticeDeclarationRule in prompt.normalized(), prompt)
+        assertTrue("All other declaration annotations are frozen: do not remove or change them" in prompt.normalized(), prompt)
+        assertTrue("Do not introduce a declaration-annotation name that is not already used in this tree" in prompt.normalized(), prompt)
         assertTrue("If a contract does not match the method's intended semantics, remove or correct it rather than adding casts to satisfy it." in prompt.normalized(), prompt)
         assertFalse(frozenDeclarationRule in prompt, prompt)
         // Suppressions stay forbidden under both policies.
         assertTrue("`@SuppressWarnings` and other suppressions remain forbidden" in prompt.normalized(), prompt)
+        // The rendered rule must describe the code, not the pipeline running it.
+        listOf("application", "C-1", "original implementation", "pipeline", "harness").forEach { leak ->
+            assertFalse(leak in prompt, "setup detail leaked into the prompt: $leak")
+        }
     }
 
     @Test
