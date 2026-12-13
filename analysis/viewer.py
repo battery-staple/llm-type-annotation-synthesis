@@ -209,6 +209,70 @@ def load_cas_transcript(cas_dir: Path | None) -> list[dict[str, Any]]:
     return []
 
 
+MAX_DISCARDED_PATCH_BYTES = 2 * 1024 * 1024
+
+
+def load_discarded_patch(db_path: Path, row: dict[str, Any]) -> dict[str, Any]:
+    """Inline a discarded attempt's patch.diff into its viewer row.
+
+    The pipeline stores only the file's absolute path in
+    ``discarded_attempts.patch_path``; the file itself lives under
+    ``<db dir>/discarded-attempts/...`` (see DiscardedAttemptRecorder).
+    Re-root the recorded path under the current database directory so a
+    patch written inside a container still resolves on the host, and only
+    ever serve ``patch.diff`` files from a ``discarded-attempts`` tree.
+    The absolute server path is dropped from the row sent to the browser.
+    """
+
+    row["patch"] = None
+    recorded = row.pop("patch_path", None)
+    root = db_path.resolve().parent / "discarded-attempts"
+    candidates: list[Path] = []
+
+    def add(candidate: Path) -> None:
+        if candidate not in candidates:
+            candidates.append(candidate)
+
+    if recorded:
+        raw = Path(str(recorded))
+        if "discarded-attempts" in raw.parts:
+            suffix = raw.parts[raw.parts.index("discarded-attempts") + 1 :]
+            if suffix:
+                add(root.joinpath(*suffix))
+        add(raw if raw.is_absolute() else root / raw)
+    attempt_id = row.get("attempt_id")
+    if attempt_id and row.get("run_id") and row.get("stage"):
+        add(
+            root
+            / str(row["run_id"])
+            / str(row["stage"])
+            / f"stage-attempt-{row.get('stage_attempt_number')}"
+            / f"attempt-{row.get('internal_attempt_number')}"
+            / str(attempt_id)
+            / "patch.diff"
+        )
+
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            continue
+        if resolved.name != "patch.diff" or "discarded-attempts" not in resolved.parts:
+            continue
+        if not resolved.is_file():
+            continue
+        size = resolved.stat().st_size
+        row["patch_bytes"] = size
+        if size > MAX_DISCARDED_PATCH_BYTES:
+            row["patch_omitted_reason"] = (
+                row.get("patch_omitted_reason") or "discarded patch too large (>2MB) to preview inline"
+            )
+            return row
+        row["patch"] = resolved.read_text(encoding="utf-8", errors="replace")
+        return row
+    return row
+
+
 # ---------------------------------------------------------------------------
 # Method-level diffs for annotation placements
 # ---------------------------------------------------------------------------
@@ -1501,15 +1565,34 @@ def fetch_run_detail(
             run["subprocess_metrics"] = []
 
         discarded_by_step: dict[str, list[dict[str, Any]]] = {}
+        discarded_present = table_columns(conn, "discarded_attempts")
+        discarded_wanted = (
+            "attempt_id",
+            "step_id",
+            "stage",
+            "stage_attempt_number",
+            "internal_attempt_number",
+            "termination",
+            "discard_check",
+            "feedback",
+            "agent_failure_message",
+            "exit_code",
+            "steps_counted",
+            "timed_out",
+            "patch_path",
+            "patch_omitted_reason",
+        )
+        discarded_select = ", ".join(
+            c for c in discarded_wanted if not discarded_present or c in discarded_present
+        )
         try:
             for row in rows_to_dicts(conn.execute(
-                """SELECT step_id, stage, stage_attempt_number, internal_attempt_number,
-                          termination, discard_check, feedback, agent_failure_message,
-                          exit_code, steps_counted, timed_out
+                f"""SELECT {discarded_select}
                    FROM discarded_attempts WHERE run_id = ?
-                   ORDER BY stage, stage_attempt_number, internal_attempt_number""",
+                   ORDER BY stage, stage_attempt_number, internal_attempt_number, attempt_id""",
                 (run_id,),
             ).fetchall()):
+                load_discarded_patch(db_path, row)
                 discarded_by_step.setdefault(row["step_id"], []).append(row)
         except sqlite3.Error:
             pass

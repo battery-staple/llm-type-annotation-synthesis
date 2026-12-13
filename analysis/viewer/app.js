@@ -2140,8 +2140,9 @@
     }
 
     // Tab counts
-    const hasPatch = Boolean(step.diff_patch || step.cas_diff_patch || (step.annotation_placements || []).length);
-    $("cntPatch").textContent = hasPatch ? (step.annotation_placements?.length || "1") : "";
+    const discardedPatchCount = (step.discarded_attempts || []).filter((d) => d.patch).length;
+    const hasPatch = Boolean(step.diff_patch || step.cas_diff_patch || (step.annotation_placements || []).length || discardedPatchCount);
+    $("cntPatch").textContent = hasPatch ? (step.annotation_placements?.length || discardedPatchCount || "1") : "";
     const rawEventCount = Math.max(
       (step.agent_turns || []).length,
       (step.cas_transcript || []).length,
@@ -2757,32 +2758,51 @@
     triage: "clean C-1 (parent commit)",
   };
 
-  function renderStagePatch(step) {
-    const patch = step.diff_patch || step.cas_diff_patch;
-    if (!patch) {
-      return `<div class="card"><div class="muted">No diff patch recorded for this stage.</div></div>`;
+  // Patch sections for a stage: the accepted patch (DB/CAS) first, then each
+  // discarded attempt's patch. Discarded patches matter when the stage halted
+  // before publishing a CAS bundle (e.g. the trivial-application halt), so no
+  // accepted patch exists even though the agent's diff was captured on disk.
+  function stagePatchSections(step) {
+    const sections = [];
+    const accepted = step.diff_patch || step.cas_diff_patch;
+    if (accepted) {
+      sections.push({
+        patch: accepted,
+        heading: null,
+        label: step.diff_patch
+          ? "step_trajectories.diff_patch"
+          : (step.cas_diff_source || `CAS: ${step.cas_diff_name || "patch"}`),
+      });
     }
-    const label = step.diff_patch
-      ? "step_trajectories.diff_patch"
-      : (step.cas_diff_source || `CAS: ${step.cas_diff_name || "patch"}`);
-    const files = parseUnifiedDiff(patch);
-    const totalAdds = files.reduce((sum, f) => sum + f.adds, 0);
-    const totalDels = files.reduce((sum, f) => sum + f.dels, 0);
+    for (const d of step.discarded_attempts || []) {
+      if (!d.patch) continue;
+      sections.push({
+        patch: d.patch,
+        heading: `Discarded attempt — stage attempt ${d.stage_attempt_number}, session ${d.internal_attempt_number} (${d.discard_check || "discarded"})`,
+        label: "discarded_attempts patch.diff",
+      });
+    }
+    return sections;
+  }
+
+  function renderStagePatch(step) {
+    const sections = stagePatchSections(step);
+    if (!sections.length) {
+      const omitted = (step.discarded_attempts || []).filter((d) => d.patch_omitted_reason);
+      const note = omitted.length
+        ? `<div class="muted" style="margin-top:6px;">Discarded attempt patch omitted: ${esc(omitted.map((d) => d.patch_omitted_reason).join("; "))}</div>`
+        : "";
+      return `<div class="card"><div class="muted">No diff patch recorded for this stage.</div>${note}</div>`;
+    }
     const base = STAGE_DIFF_BASE[step.step_name];
-    return `
-      <div class="pr-diff-summary">
-        <div class="pr-diff-summary-stats">
-          <span class="pr-diff-count">${files.length} changed file${files.length === 1 ? "" : "s"}</span>
-          <span class="badge badge-green">+${totalAdds}</span>
-          <span class="badge badge-red">-${totalDels}</span>
-        </div>
-        ${base ? `<div class="muted">Diff base: <code>${esc(base)}</code></div>` : ""}
-      </div>
-      <div class="diff-toolbar">
-        <span class="muted">Source: <code>${esc(label)}</code></span>
-        <button id="copyPatchBtn" class="btn">Copy Patch</button>
-      </div>
-      ${files.map((f, idx) => `
+    let fileCounter = 0;
+    return sections.map((section, sIdx) => {
+      const files = parseUnifiedDiff(section.patch);
+      const totalAdds = files.reduce((sum, f) => sum + f.adds, 0);
+      const totalDels = files.reduce((sum, f) => sum + f.dels, 0);
+      const filesHtml = files.map((f) => {
+        const idx = fileCounter++;
+        return `
         <div class="diff-file">
           <div class="diff-file-header" data-diff-idx="${idx}">
             <span>${esc(f.name)}</span>
@@ -2800,17 +2820,33 @@
               </div>
             `).join("")}
           </div>
+        </div>`;
+      }).join("");
+      return `
+      ${section.heading ? `<div class="card" style="margin-bottom:12px;"><h4>${esc(section.heading)}</h4>` : ""}
+      <div class="pr-diff-summary">
+        <div class="pr-diff-summary-stats">
+          <span class="pr-diff-count">${files.length} changed file${files.length === 1 ? "" : "s"}</span>
+          <span class="badge badge-green">+${totalAdds}</span>
+          <span class="badge badge-red">-${totalDels}</span>
         </div>
-      `).join("")}
-    `;
+        ${base ? `<div class="muted">Diff base: <code>${esc(base)}</code></div>` : ""}
+      </div>
+      <div class="diff-toolbar">
+        <span class="muted">Source: <code>${esc(section.label)}</code></span>
+        <button class="btn copy-patch-btn" data-patch-index="${sIdx}">Copy Patch</button>
+      </div>
+      ${filesHtml}
+      ${section.heading ? `</div>` : ""}`;
+    }).join("");
   }
 
   function bindDiffHandlers(container, step) {
-    const patch = step.diff_patch || step.cas_diff_patch;
-    const copyBtn = container.querySelector("#copyPatchBtn");
-    if (copyBtn && patch) {
-      copyBtn.addEventListener("click", () => copyText(patch, copyBtn));
-    }
+    const sections = stagePatchSections(step);
+    container.querySelectorAll(".copy-patch-btn").forEach((btn) => {
+      const section = sections[Number(btn.dataset.patchIndex)];
+      if (section) btn.addEventListener("click", () => copyText(section.patch, btn));
+    });
     container.querySelectorAll(".diff-file-header").forEach((hdr) => {
       hdr.addEventListener("click", () => {
         const body = container.querySelector(`#diffLines_${hdr.dataset.diffIdx}`);
@@ -3181,7 +3217,7 @@
         <h4>Discarded agent attempts (${rows.length})</h4>
         <p class="muted" style="font-size:11px;">Agent sessions whose output was discarded. “Stage attempt” is the orchestrator counter; “internal attempt” is the session retry counter inside that stage attempt.</p>
         <table class="data-table">
-          <thead><tr><th>Stage attempt</th><th>Internal attempt (session)</th><th>Termination</th><th>Discard check</th><th>Steps</th><th>Failure</th></tr></thead>
+          <thead><tr><th>Stage attempt</th><th>Internal attempt (session)</th><th>Termination</th><th>Discard check</th><th>Steps</th><th>Patch</th><th>Failure</th></tr></thead>
           <tbody>${rows.map((d) => `
             <tr>
               <td>${esc(d.stage_attempt_number)}</td>
@@ -3189,6 +3225,7 @@
               <td>${esc(d.termination)}</td>
               <td><code>${esc(d.discard_check)}</code></td>
               <td>${esc(d.steps_counted)}</td>
+              <td>${d.patch ? "patch.diff" : "-"}</td>
               <td>${d.agent_failure_message ? `<pre class="event-pre">${esc(String(d.agent_failure_message).slice(0, 400))}</pre>` : `<span class="muted">-</span>`}</td>
             </tr>
           `).join("")}</tbody>
