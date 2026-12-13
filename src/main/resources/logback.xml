@@ -52,7 +52,14 @@
         </sift>
     </appender>
 
-    <!-- Asynchronous Appender Wrapper to Prevent Pipeline Blocking -->
+    <!-- Asynchronous Appender Wrappers to Prevent Pipeline Blocking -->
+    <appender name="ASYNC_CONSOLE" class="ch.qos.logback.classic.AsyncAppender">
+        <appender-ref ref="CONSOLE" />
+        <queueSize>4096</queueSize>
+        <discardingThreshold>0</discardingThreshold>
+        <neverBlock>true</neverBlock>
+    </appender>
+
     <appender name="ASYNC_FILE" class="ch.qos.logback.classic.AsyncAppender">
         <appender-ref ref="ROLLING_FILE" />
         <queueSize>4096</queueSize>
@@ -61,8 +68,8 @@
     </appender>
 
     <root level="${PIPELINE_LOG_LEVEL}">
-        <appender-ref ref="CONSOLE" />
         <appender-ref ref="ASYNC_FILE" />
         <appender-ref ref="RUN_FILE" />
+        <appender-ref ref="ASYNC_CONSOLE" />
     </root>
 </configuration>
