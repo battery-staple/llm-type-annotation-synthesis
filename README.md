@@ -190,6 +190,23 @@ and it runs with `--no-build-cache`, so the full suite really runs even in
 projects that enable Gradle's build cache. The other stages keep the project's
 cache setting.
 
+### Backfilling cached verification verdicts
+
+When a verification stage is served from the CAS cache, its checker/test
+evidence is copied onto the new run so the verdict view reports the cached
+result (new runs do this automatically). Databases written before that fix can
+be repaired without re-running the pipeline:
+
+```bash
+./build/install/pipeline/bin/pipeline backfill-cached-verification \
+  --config project_config.yaml
+```
+
+It only touches cache-hit verification runs that still have no checker evidence,
+and copies evidence from the run that originally produced the cached bundle.
+Runs whose origin evidence is no longer in the database are left unchanged and
+reported as warnings.
+
 ### Builds and agents in Docker (optional)
 
 `execution.backend: docker` (or `--backend docker` on `run`, `preflight`, and

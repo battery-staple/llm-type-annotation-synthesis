@@ -618,6 +618,20 @@ class PipelineOrchestrator(
                         )
                     )
                     logger.info { "CAS HIT for ${stage.stageName.identifier} key=$cacheKey" }
+                    // Verification evidence is produced by stage.execute(), which a
+                    // cache hit skips. Re-key the origin run's evidence so the
+                    // verdict view sees a real result instead of "missing".
+                    if (stage.stageName == StageName.VERIFICATION) {
+                        val copied = database.copyCachedVerificationEvidence(
+                            ctx.runId, stepId, cacheKey.toString()
+                        )
+                        if (!copied) {
+                            logger.warn {
+                                "Cached verification for ${ctx.runId} has no evidence to copy " +
+                                    "(cas_key=$cacheKey); verdict may remain verification_missing"
+                            }
+                        }
+                    }
                     if (restored is VerifiedSample) database.updateCommit(CommitTriageUpdate(
                         commitHash = restored.commitHash.hash, testPatch = restored.testPatchFile.absolutePath
                     ))

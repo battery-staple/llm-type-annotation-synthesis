@@ -417,15 +417,46 @@ private fun printOutcome(outcome: PipelineRunOutcome) {
     if (outcome.haltMessage != null) println("note:                      ${outcome.haltMessage}")
 }
 
+/**
+ * Repairs verdicts already recorded for cache-hit verification runs. The fix
+ * for new runs lives in PipelineOrchestrator; this command backfills databases
+ * written before that fix without re-running the pipeline.
+ */
+class BackfillCachedVerificationCommand : CliktCommand(
+    name = "backfill-cached-verification",
+    help = "Copy verification evidence onto runs whose verification stage was a CAS cache hit"
+) {
+    private val configPath by option("--config", help = "Path to project_config.yaml").required()
+
+    override fun run() = runBlocking {
+        val config = loadConfig(configPath)
+        database(config).use { db ->
+            val pending = db.pendingCachedVerificationCopies()
+            var copied = 0
+            pending.forEach { (runId, stepId, casKey) ->
+                if (db.copyCachedVerificationEvidence(runId, stepId, casKey)) {
+                    copied++
+                } else {
+                    echo("WARN $runId: no origin evidence for cas_key=$casKey")
+                }
+            }
+            echo("Backfilled $copied of ${pending.size} cached verification run(s)")
+        }
+    }
+}
+
 class PipelineCli : CliktCommand(name = "pipeline") {
     override fun run() {
-        println("Use one of: init, run, verify-benchmark, preflight")
+        println("Use one of: init, run, verify-benchmark, preflight, backfill-cached-verification")
     }
 }
 
 fun main(args: Array<String>) {
     RuntimeCleanup.startup()
     PipelineCli()
-        .subcommands(InitCommand(), RunCommand(), VerifyBenchmarkCommand(), PreflightCommand())
+        .subcommands(
+            InitCommand(), RunCommand(), VerifyBenchmarkCommand(), PreflightCommand(),
+            BackfillCachedVerificationCommand()
+        )
         .main(args)
 }

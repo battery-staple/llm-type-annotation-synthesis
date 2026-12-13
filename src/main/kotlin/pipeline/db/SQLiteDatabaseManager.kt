@@ -11,6 +11,7 @@ import kotlinx.serialization.builtins.ListSerializer
 import pipeline.stages.AgentTranscriptEvent
 import pipeline.stages.EvalVerdict
 import pipeline.stages.RunId
+import pipeline.stages.TelemetryIds
 import pipeline.util.PipelineJson
 
 data class RetryEvent(
@@ -342,6 +343,224 @@ class SQLiteDatabaseManager(private val databaseFile: File) :
 
     override suspend fun recordStageTelemetry(projection: TelemetryProjection) {
         transaction("record_stage_telemetry") { c -> TelemetryProjector.project(c, projection) }
+    }
+
+    /**
+     * A cache hit restores the verification summary without re-running the
+     * checker or tests, so no evidence rows exist under this run id and the
+     * verdict view would report `verification_missing`. Copy the origin run's
+     * verification evidence, re-keyed onto this run/step. Everything is one
+     * transaction: a partial copy would produce an incoherent verdict.
+     */
+    override suspend fun copyCachedVerificationEvidence(
+        runId: RunId,
+        stepId: String,
+        casKey: String?
+    ): Boolean {
+        if (casKey.isNullOrBlank()) return false
+        return transaction("copy_cached_verification_evidence", recordMetric = false) { c ->
+            val alreadyCopied = c.prepareStatement(
+                "SELECT 1 FROM checker_runs WHERE run_id=? AND stage='verification_final' LIMIT 1"
+            ).use { s ->
+                s.setString(1, runId.value)
+                s.executeQuery().use { it.next() }
+            }
+            if (alreadyCopied) {
+                // Replays and retries must not duplicate or overwrite evidence.
+                true
+            } else {
+                val originRunId = findVerificationEvidenceOrigin(c, casKey, runId)
+                if (originRunId == null) {
+                    false
+                } else {
+                    copyVerificationCheckerEvidence(c, runId, stepId, originRunId)
+                    copyVerificationTestEvidence(c, runId, stepId, originRunId)
+                    true
+                }
+            }
+        }
+    }
+
+    /** Cache-hit verification steps whose runs still lack verification evidence. */
+    suspend fun pendingCachedVerificationCopies(): List<Triple<RunId, String, String>> =
+        read("pending_cached_verification_copies", recordMetric = false) { c ->
+            c.prepareStatement(
+                """SELECT st.run_id, st.step_id, st.cas_key
+                   FROM step_trajectories st
+                   WHERE st.step_name='verification' AND st.cache_hit=1 AND st.success=1
+                     AND st.cas_key IS NOT NULL
+                     AND NOT EXISTS (
+                       SELECT 1 FROM checker_runs cr
+                       WHERE cr.run_id=st.run_id AND cr.stage='verification_final'
+                     )"""
+            ).use { s ->
+                s.executeQuery().use { rs ->
+                    val pending = mutableListOf<Triple<RunId, String, String>>()
+                    while (rs.next()) {
+                        pending += Triple(RunId(rs.getString(1)), rs.getString(2), rs.getString(3))
+                    }
+                    pending
+                }
+            }
+        }
+
+    /** The nearest run with evidence for this cache key, preferring a real execution over a copy. */
+    private fun findVerificationEvidenceOrigin(c: Connection, casKey: String, targetRunId: RunId): String? {
+        val candidates = mutableListOf<String>()
+        c.prepareStatement(
+            """SELECT st.run_id FROM step_trajectories st
+               WHERE st.step_name='verification' AND st.cas_key=? AND st.run_id<>?
+               ORDER BY st.cache_hit ASC, st.completed_at DESC, st.started_at DESC"""
+        ).use { s ->
+            s.setString(1, casKey)
+            s.setString(2, targetRunId.value)
+            s.executeQuery().use { rs -> while (rs.next()) candidates += rs.getString(1) }
+        }
+        return candidates.firstOrNull { candidate ->
+            c.prepareStatement(
+                "SELECT 1 FROM checker_runs WHERE run_id=? AND stage='verification_final' LIMIT 1"
+            ).use { s ->
+                s.setString(1, candidate)
+                s.executeQuery().use { it.next() }
+            }
+        }
+    }
+
+    private fun copyVerificationCheckerEvidence(
+        c: Connection,
+        runId: RunId,
+        stepId: String,
+        originRunId: String
+    ) {
+        val originCheckerRunId = c.prepareStatement(
+            """SELECT checker_run_id FROM checker_runs
+               WHERE run_id=? AND stage='verification_final'
+               ORDER BY attempt_number DESC, created_at DESC, checker_run_id DESC LIMIT 1"""
+        ).use { s ->
+            s.setString(1, originRunId)
+            s.executeQuery().use { rs -> if (rs.next()) rs.getString(1) else null }
+        } ?: return
+
+        val newCheckerRunId = TelemetryIds.id()
+        c.prepareStatement(
+            """INSERT INTO checker_runs
+               (checker_run_id, run_id, step_id, stage, attempt_number, processor, checker_category,
+                quals, exit_code, success, checker_invoked, error_count, warning_count,
+                diagnostics_log_path, timed_out, created_at)
+               SELECT ?, ?, ?, stage, attempt_number, processor, checker_category, quals, exit_code,
+                      success, checker_invoked, error_count, warning_count, diagnostics_log_path,
+                      timed_out, created_at
+               FROM checker_runs WHERE checker_run_id=?"""
+        ).use { s ->
+            s.setString(1, newCheckerRunId)
+            s.setString(2, runId.value)
+            s.setString(3, stepId)
+            s.setString(4, originCheckerRunId)
+            s.executeUpdate()
+        }
+
+        copyRekeyedRows(
+            c = c,
+            selectSql = "SELECT diagnostic_id FROM checker_diagnostics WHERE checker_run_id=? ORDER BY diagnostic_id",
+            originFkId = originCheckerRunId,
+            insertSql = """INSERT INTO checker_diagnostics
+                (diagnostic_id, run_id, step_id, checker_run_id, stage, turn_index, severity, checker_name,
+                 error_category, file_path, line_number, enclosing_method, message, localization_tier,
+                 is_baseline_error, created_at)
+                SELECT ?, ?, ?, ?, stage, turn_index, severity, checker_name, error_category, file_path,
+                       line_number, enclosing_method, message, localization_tier, is_baseline_error, created_at
+                FROM checker_diagnostics WHERE diagnostic_id=?""",
+            runId = runId,
+            stepId = stepId,
+            newFkId = newCheckerRunId
+        )
+    }
+
+    private fun copyVerificationTestEvidence(
+        c: Connection,
+        runId: RunId,
+        stepId: String,
+        originRunId: String
+    ) {
+        // The verdict view selects the latest attempt per suite kind; copying
+        // that same row keeps the cached verdict in agreement with the view.
+        val originTestRuns = mutableListOf<String>()
+        c.prepareStatement(
+            """SELECT test_run_id, suite_kind FROM test_runs
+               WHERE run_id=? AND stage='verification' AND suite_kind IN ('regression_test','pre_existing_suite')
+               ORDER BY suite_kind ASC, attempt_number DESC, created_at DESC, test_run_id DESC"""
+        ).use { s ->
+            s.setString(1, originRunId)
+            s.executeQuery().use { rs ->
+                val seenSuites = mutableSetOf<String>()
+                while (rs.next()) {
+                    if (seenSuites.add(rs.getString(2))) originTestRuns += rs.getString(1)
+                }
+            }
+        }
+        originTestRuns.forEach { originTestRunId ->
+            val newTestRunId = TelemetryIds.id()
+            c.prepareStatement(
+                """INSERT INTO test_runs
+                   (test_run_id, run_id, step_id, stage, suite_kind, attempt_number, scope, exit_code,
+                    compile_failed, tests_found, passed_count, failed_count, skipped_count, success,
+                    timed_out, reported_failed_count, linkage_failure, xml_path, created_at)
+                   SELECT ?, ?, ?, stage, suite_kind, attempt_number, scope, exit_code, compile_failed,
+                          tests_found, passed_count, failed_count, skipped_count, success, timed_out,
+                          reported_failed_count, linkage_failure, xml_path, created_at
+                   FROM test_runs WHERE test_run_id=?"""
+            ).use { s ->
+                s.setString(1, newTestRunId)
+                s.setString(2, runId.value)
+                s.setString(3, stepId)
+                s.setString(4, originTestRunId)
+                s.executeUpdate()
+            }
+
+            copyRekeyedRows(
+                c = c,
+                selectSql = "SELECT execution_id FROM test_executions WHERE test_run_id=? ORDER BY execution_id",
+                originFkId = originTestRunId,
+                insertSql = """INSERT INTO test_executions
+                    (execution_id, run_id, step_id, test_run_id, stage, turn_index, test_suite, test_class,
+                     test_method, is_regression_test, status, duration_ms, failure_message, failure_type, created_at)
+                    SELECT ?, ?, ?, ?, stage, turn_index, test_suite, test_class, test_method,
+                           is_regression_test, status, duration_ms, failure_message, failure_type, created_at
+                    FROM test_executions WHERE execution_id=?""",
+                runId = runId,
+                stepId = stepId,
+                newFkId = newTestRunId
+            )
+        }
+    }
+
+    /** Copies child rows, replacing the four re-keyed columns (id, run, step, parent id). */
+    private fun copyRekeyedRows(
+        c: Connection,
+        selectSql: String,
+        originFkId: String,
+        insertSql: String,
+        runId: RunId,
+        stepId: String,
+        newFkId: String
+    ) {
+        val originIds = mutableListOf<String>()
+        c.prepareStatement(selectSql).use { s ->
+            s.setString(1, originFkId)
+            s.executeQuery().use { rs -> while (rs.next()) originIds += rs.getString(1) }
+        }
+        if (originIds.isEmpty()) return
+        c.prepareStatement(insertSql).use { s ->
+            originIds.forEach { originId ->
+                s.setString(1, TelemetryIds.id())
+                s.setString(2, runId.value)
+                s.setString(3, stepId)
+                s.setString(4, newFkId)
+                s.setString(5, originId)
+                s.addBatch()
+            }
+            s.executeBatch()
+        }
     }
 
     override suspend fun recordVerdict(runId: pipeline.stages.RunId, verdict: EvalVerdict) {

@@ -374,6 +374,19 @@ interface DatabasePort {
     suspend fun recordRunStart(run: EvaluationRunRecord)
     suspend fun recordStep(step: StepTrajectoryRecord)
     suspend fun recordStageTelemetry(projection: TelemetryProjection)
+
+    /**
+     * Re-key the origin run's verification evidence onto a run whose verification
+     * stage was served from the CAS cache. Returns true when the run has evidence
+     * (copied now or already present), false when no origin evidence was found.
+     * Stores that do not keep verification telemetry can keep the default no-op.
+     */
+    suspend fun copyCachedVerificationEvidence(
+        runId: RunId,
+        stepId: String,
+        casKey: String?
+    ): Boolean = false
+
     suspend fun recordVerdict(runId: RunId, verdict: EvalVerdict)
     suspend fun finishRun(runId: RunId, status: String)
     suspend fun readVerdict(runId: RunId): EvalVerdict?
