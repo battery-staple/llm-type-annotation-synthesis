@@ -962,7 +962,7 @@ corrupt patch. `1010db4d` ran with the fix, since merged as `8ea5427`. Run
 when the batch was paused.
 
 None of these is a Docker failure. The reruns found these pipeline problems.
-Four are fixed:
+Five are fixed:
 
 - The application prompt carried the synthesis-only instruction to record
   qualifiers in `placement_guide.md`; agents wrote that file and the filesystem
@@ -977,6 +977,10 @@ Four are fixed:
   classes before the checker runs, and a final tree that does not is recorded
   as `final_tree_compiles: false`.
 - A discarded repair attempt could be recorded twice. Fixed (deviation 132).
+- Repair prompts carried no checker errors in 7 Agrona Docker runs: the
+  prompt took the head of the checker log, and Gradle's deprecation trace
+  filled it. Fixed (deviation 133): prompts and feedback now list the
+  errors first.
 
 These are not fixed yet:
 
