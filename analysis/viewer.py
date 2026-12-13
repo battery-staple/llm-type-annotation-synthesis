@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import gzip
 import json
 import mimetypes
 import os
@@ -1239,7 +1240,8 @@ def fetch_runs_list(db_path: Path) -> list[dict[str, Any]]:
                 f"""
                 SELECT
                     st.run_id, st.step_id, st.step_number, st.attempt_number, st.step_name,
-                    st.success, st.cache_hit, st.started_at, st.completed_at, st.compiler_diagnostics,
+                    st.success, st.cache_hit, st.started_at, st.completed_at,
+                    SUBSTR(st.compiler_diagnostics, 1, 120) AS compiler_diagnostics,
                     {unmetered_col},
                     vs.turns_taken, vs.total_prompt_tokens, vs.total_completion_tokens,
                     vs.total_tokens, {reasoning_view_col},
@@ -1252,24 +1254,59 @@ def fetch_runs_list(db_path: Path) -> list[dict[str, Any]]:
         ):
             steps_by_run.setdefault(s["run_id"], []).append(s)
 
-        # Aggregate the raw invocation rows (including triage calls that carry
-        # no step_id) with the same helper the detail view uses, so the list,
-        # the detail header and the matrix can never disagree.
+        # Aggregate llm_invocations (including triage calls that carry no
+        # step_id) in SQL using the same total_tokens fallback as
+        # token_accounting(), avoiding fetching tens of thousands of raw rows
+        # into Python on every list load.
+        reasoning_expr = llm_reasoning_expr(conn)
         llm_by_run: dict[str, dict[str, Any]] = {}
-        invocations_by_run: dict[str, list[dict[str, Any]]] = {}
-        for row in rows_to_dicts(
-            conn.execute(
-                f"""
-                SELECT run_id, stage, prompt_tokens, completion_tokens, total_tokens,
-                       latency_ms, {llm_reasoning_expr(conn)} AS reasoning_tokens
-                FROM llm_invocations
-                WHERE run_id IS NOT NULL
-                """
-            ).fetchall()
-        ):
-            invocations_by_run.setdefault(row["run_id"], []).append(normalize_invocation(row))
-        for run_id, invocations in invocations_by_run.items():
-            llm_by_run[run_id] = token_accounting(invocations)
+        for row in conn.execute(
+            f"""
+            SELECT
+                run_id,
+                COALESCE(NULLIF(stage, ''), 'unknown') AS stage,
+                COUNT(*) AS llm_calls,
+                SUM(COALESCE(prompt_tokens, 0)) AS prompt_tokens,
+                SUM(COALESCE(completion_tokens, 0)) AS completion_tokens,
+                SUM(COALESCE({reasoning_expr}, 0)) AS reasoning_tokens,
+                SUM(
+                    CASE
+                        WHEN COALESCE(total_tokens, 0) != 0 THEN total_tokens
+                        ELSE COALESCE(prompt_tokens, 0)
+                           + COALESCE(completion_tokens, 0)
+                           + COALESCE({reasoning_expr}, 0)
+                    END
+                ) AS total_tokens,
+                SUM(COALESCE(latency_ms, 0)) AS total_latency_ms
+            FROM llm_invocations
+            WHERE run_id IS NOT NULL
+            GROUP BY run_id, COALESCE(NULLIF(stage, ''), 'unknown')
+            """
+        ).fetchall():
+            run_id = row["run_id"]
+            stage = str(row["stage"] or "unknown")
+            total = llm_by_run.get(run_id)
+            if total is None:
+                total = token_accounting([])
+                llm_by_run[run_id] = total
+            stage_bucket = {
+                "llm_calls": row_int(row, "llm_calls"),
+                "prompt_tokens": row_int(row, "prompt_tokens"),
+                "completion_tokens": row_int(row, "completion_tokens"),
+                "reasoning_tokens": row_int(row, "reasoning_tokens"),
+                "total_tokens": row_int(row, "total_tokens"),
+                "total_latency_ms": row_int(row, "total_latency_ms"),
+            }
+            total["by_stage"][stage] = stage_bucket
+            for key in (
+                "llm_calls",
+                "prompt_tokens",
+                "completion_tokens",
+                "reasoning_tokens",
+                "total_tokens",
+                "total_latency_ms",
+            ):
+                total[key] += stage_bucket[key]
 
         # Stage-level retries are run-wide; keep them separate from the
         # per-attempt/session information attached to each step.
@@ -1302,8 +1339,6 @@ def fetch_runs_list(db_path: Path) -> list[dict[str, Any]]:
                 max(0, row_int(s, "unmetered_steps")) for s in r["steps"]
             )
             r["token_accounting"] = accounting
-            # Legacy key: kept as an alias so every consumer shares one source.
-            r["llm_stats"] = accounting
             retries = retry_by_run.get(run_id, {})
             r["stage_retries"] = retries.get("stage_retries", 0)
             r["final_stage_failures"] = retries.get("final_stage_failures", 0)
@@ -1651,9 +1686,16 @@ class ViewerHandler(BaseHTTPRequestHandler):
         # away, aborted poll); writes/flushes then raise BrokenPipeError /
         # ConnectionResetError. That is not a server error: swallow it and
         # close so no traceback (or failed error-response) follows.
+        accept_encoding = self.headers.get("Accept-Encoding", "") if self.headers else ""
+        use_gzip = len(body) >= 1024 and "gzip" in accept_encoding.lower()
+        if use_gzip:
+            body = gzip.compress(body, compresslevel=1)
         try:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
+            if use_gzip:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
@@ -1662,7 +1704,7 @@ class ViewerHandler(BaseHTTPRequestHandler):
             self.close_connection = True
 
     def send_json(self, payload: Any, status: int = HTTPStatus.OK) -> None:
-        body = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
+        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8")
         self._send_body(body, "application/json; charset=utf-8", status)
 
     def send_text(self, text: str, content_type: str = "text/plain; charset=utf-8", status: int = HTTPStatus.OK) -> None:

@@ -3880,7 +3880,10 @@
 
   function startAutoRefresh() {
     if (state.autoRefreshTimer) clearInterval(state.autoRefreshTimer);
+    let inFlight = false;
     state.autoRefreshTimer = setInterval(async () => {
+      if (inFlight) return;
+      inFlight = true;
       try {
         const health = await apiGet("/api/health");
         // live_runs changes when a pipeline process dies without writing
@@ -3892,6 +3895,8 @@
         }
       } catch {
         // Ignore transient poll errors
+      } finally {
+        inFlight = false;
       }
     }, 5000);
   }
