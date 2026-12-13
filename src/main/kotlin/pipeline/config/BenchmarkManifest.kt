@@ -6,6 +6,7 @@ import java.io.File
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import pipeline.stages.BenchmarkEntry
+import pipeline.stages.BenchmarkFamily
 import pipeline.stages.BenchmarkId
 import pipeline.stages.CommitHash
 import pipeline.stages.Fqcn
@@ -33,7 +34,18 @@ data class BenchmarkManifestEntry(
 )
 
 @Serializable
-data class BenchmarkManifest(val benchmarks: List<BenchmarkManifestEntry> = emptyList())
+data class BenchmarkFamilyManifestEntry(
+    val id: String,
+    val description: String = "",
+    @SerialName("source_benchmark") val sourceBenchmark: String,
+    val benchmarks: List<String> = emptyList()
+)
+
+@Serializable
+data class BenchmarkManifest(
+    val benchmarks: List<BenchmarkManifestEntry> = emptyList(),
+    val families: List<BenchmarkFamilyManifestEntry> = emptyList()
+)
 
 object BenchmarkManifestLoader {
     private val yaml = Yaml(configuration = YamlConfiguration(strictMode = false))
@@ -82,6 +94,54 @@ object BenchmarkManifestLoader {
             )
         }
     }
+
+    /**
+     * Loads and validates the optional top-level `families:` section of [file]
+     * against the already-loaded [entries].
+     */
+    fun loadFamilies(file: File, entries: List<BenchmarkEntry>): List<BenchmarkFamily> {
+        val absolute = file.absoluteFile
+        require(absolute.isFile) { "Benchmark manifest not found: ${absolute.absolutePath}" }
+        val manifest = yaml.decodeFromString(BenchmarkManifest.serializer(), absolute.readText())
+        val seenFamilies = mutableSetOf<String>()
+        return manifest.families.map { row ->
+            require(row.id.isNotBlank()) { "Family id must not be blank in ${file.path}" }
+            require(seenFamilies.add(row.id)) { "Duplicate family id '${row.id}' in ${file.path}" }
+            require(row.sourceBenchmark.isNotBlank()) {
+                "Family '${row.id}' in ${file.path} must declare a non-blank source_benchmark"
+            }
+            val source = resolve(entries, row.sourceBenchmark)
+                ?: throw IllegalArgumentException(
+                    "Family '${row.id}' references unknown source_benchmark '${row.sourceBenchmark}' in ${file.path}"
+                )
+            val seenMembers = mutableSetOf<String>()
+            val members = row.benchmarks.map { memberId ->
+                val resolved = resolve(entries, memberId)
+                    ?: throw IllegalArgumentException(
+                        "Family '${row.id}' references unknown benchmark '$memberId' in ${file.path}"
+                    )
+                require(seenMembers.add(resolved.benchmarkId.canonical)) {
+                    "Family '${row.id}' lists duplicate benchmark '${resolved.benchmarkId.canonical}' in ${file.path}"
+                }
+                resolved
+            }
+            require(members.size >= 2) {
+                "Family '${row.id}' in ${file.path} must contain at least 2 benchmarks (found ${members.size})"
+            }
+            require(members.any { it.benchmarkId.canonical == source.benchmarkId.canonical }) {
+                "Family '${row.id}' source_benchmark '${source.benchmarkId.canonical}' must be listed in its benchmarks in ${file.path}"
+            }
+            BenchmarkFamily(
+                id = row.id,
+                description = row.description,
+                sourceBenchmark = source,
+                benchmarks = members
+            )
+        }
+    }
+
+    fun resolveFamily(families: List<BenchmarkFamily>, rawId: String): BenchmarkFamily? =
+        families.firstOrNull { it.id == rawId }
 
     fun resolve(entries: List<BenchmarkEntry>, rawId: String): BenchmarkEntry? {
         val parsed = BenchmarkId.parse(rawId)

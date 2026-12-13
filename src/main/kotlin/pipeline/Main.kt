@@ -86,11 +86,12 @@ private fun checkRepoClean(benchmarkRepo: File) {
 internal const val NO_TOOLCHAIN_DOWNLOAD = "-Porg.gradle.java.installations.auto-download=false"
 
 /**
- * Preflight never reads or writes Gradle's build cache. Projects that enable it
- * (`org.gradle.caching=true`, as JSqlParser and resilience4j do) would otherwise
- * restore test results from an earlier build: P7 then measures a suite that
- * did not run, and the verdict depends on what this machine's cache holds. The
- * other stages keep the project's cache setting.
+ * Preflight never reads or writes Gradle's build cache, so its checks always
+ * execute for real: P7 must measure a suite that ran, not one restored from
+ * an earlier build on this machine. Other stages enable the build cache
+ * (GradleBuildRunner adds `--build-cache` unless this flag is present);
+ * test execution and checkerPass are excluded per-task via `cacheIf=false`
+ * in the harness init scripts, so only compile-type tasks restore.
  */
 internal const val NO_BUILD_CACHE = "--no-build-cache"
 
@@ -203,7 +204,8 @@ internal fun validateRunSelection(
     benchmark: String?,
     allBenchmarks: Boolean,
     jobs: Int?,
-    mode: pipeline.stages.TriageMode
+    mode: pipeline.stages.TriageMode,
+    latticeFrom: String? = null
 ) {
     if (benchmark != null && allBenchmarks) {
         throw UsageError("Specify either --benchmark or --all, not both")
@@ -217,12 +219,40 @@ internal fun validateRunSelection(
     if (jobs != null && mode != pipeline.stages.TriageMode.CRAWLER && !allBenchmarks) {
         throw UsageError("--jobs is only available in crawler mode or with --all")
     }
+    if (latticeFrom != null) {
+        if (mode != pipeline.stages.TriageMode.MANIFEST) {
+            throw UsageError("--lattice-from is only available in manifest mode")
+        }
+        if (allBenchmarks) {
+            throw UsageError("--lattice-from cannot be combined with --all; use `pipeline generalize` for family runs")
+        }
+    }
+}
+
+internal fun validateGeneralizeSelection(
+    family: String?,
+    allFamilies: Boolean,
+    sourceOverride: String?
+) {
+    if (family != null && allFamilies) {
+        throw UsageError("Specify either --family or --all-families, not both")
+    }
+    if (family == null && !allFamilies) {
+        throw UsageError("Must specify either --family or --all-families")
+    }
+    if (sourceOverride != null && allFamilies) {
+        throw UsageError("--source can only be used with --family, not --all-families")
+    }
 }
 
 class RunCommand : CliktCommand(name = "run", help = "Run the end-to-end pipeline for curated benchmark(s) or crawl a repository") {
     private val configPath by option("--config", help = "Path to project_config.yaml").required()
     private val benchmark by option("--benchmark", help = "Benchmark id from benchmarks.yaml (or repo id in crawler mode)")
     private val allBenchmarks by option("--all", help = "Run all benchmarks in the manifest in parallel (manifest mode only)").flag()
+    private val latticeFrom by option(
+        "--lattice-from",
+        help = "Synthesize a lattice from this benchmark id (reusing CAS cache if present) and transfer it to --benchmark (manifest mode only)"
+    )
     private val seed by option("--seed", help = "Deterministic sample seed / sample index").int().default(0)
     private val model by option("--model", help = "Override the configured model for every stage")
     private val triageMode by option("--triage-mode", help = "Override triage.mode (manifest | crawler)")
@@ -275,7 +305,7 @@ class RunCommand : CliktCommand(name = "run", help = "Run the end-to-end pipelin
                     else -> throw UsageError("Invalid --triage-mode '$raw'; expected 'manifest' or 'crawler'")
                 }
             } ?: updated.triage.mode
-            validateRunSelection(benchmark, allBenchmarks, jobs, resolvedMode)
+            validateRunSelection(benchmark, allBenchmarks, jobs, resolvedMode, latticeFrom)
             if (triageMode != null || depth != null || limit != null || jobs != null) {
                 updated = updated.copy(
                     triage = updated.triage.copy(
@@ -355,12 +385,206 @@ class RunCommand : CliktCommand(name = "run", help = "Run the end-to-end pipelin
                     val selectedBenchmark = requireNotNull(benchmark)
                     val entry = BenchmarkManifestLoader.resolve(entries, selectedBenchmark)
                         ?: error("Benchmark '$selectedBenchmark' not found in ${manifestFile.path}; known ids: ${entries.joinToString { it.benchmarkId.canonical }}")
-                    checkRepoClean(File(entry.repoUrl))
-                    val runners = Runners(config, entry.build, entry.sourceCompatibility, entry.targetCompatibility, backend)
-                    val orchestrator = buildOrchestrator(config, runners, db, cas, stopAfterStage, agentSandbox)
-                    val outcome = orchestrator.runSingleSample(entry, seed)
-                    printOutcome(outcome)
+                    val sourceId = latticeFrom
+                    if (sourceId != null) {
+                        val sourceEntry = BenchmarkManifestLoader.resolve(entries, sourceId)
+                            ?: error("Source benchmark '$sourceId' not found in ${manifestFile.path}; known ids: ${entries.joinToString { it.benchmarkId.canonical }}")
+                        listOf(File(sourceEntry.repoUrl), File(entry.repoUrl))
+                            .distinctBy { runCatching { it.canonicalPath }.getOrDefault(it.absolutePath) }
+                            .forEach { checkRepoClean(it) }
+                        val sharedBuilds = Semaphore(config.concurrency.builds)
+                        val openCodeDb = OpenCodeDb.prepare()
+                        val sharedAgentRunner = CoroutineOpenCodeRunner(
+                            databasePath = openCodeDb?.absolutePath,
+                            concurrency = Semaphore(config.concurrency.agents),
+                            sandbox = agentSandbox
+                        )
+                        val sharedJavac = JavacRunner()
+                        var capturedLattice: pipeline.stages.TransferredLattice? = null
+                        val sourceRunners = Runners(
+                            config, sourceEntry.build, sourceEntry.sourceCompatibility, sourceEntry.targetCompatibility,
+                            backend, sharedBuilds
+                        )
+                        val sourceOrchestrator = buildOrchestrator(
+                            config, sourceRunners, db, cas, StageName.SYNTHESIS, agentSandbox,
+                            agentRunner = sharedAgentRunner, javac = sharedJavac
+                        )
+                        val sourceOutcome = sourceOrchestrator.runSingleSample(
+                            entry = sourceEntry,
+                            sampleSeed = seed,
+                            onLatticeSynthesized = { transferred -> capturedLattice = transferred }
+                        )
+                        printOutcome(sourceOutcome)
+                        val transferred = capturedLattice
+                        if (transferred == null) {
+                            echo("Source benchmark '${sourceEntry.benchmarkId.canonical}' did not synthesize a lattice; skipping target '${entry.benchmarkId.canonical}'.")
+                        } else {
+                            val targetRunners = Runners(
+                                config, entry.build, entry.sourceCompatibility, entry.targetCompatibility,
+                                backend, sharedBuilds
+                            )
+                            val targetOrchestrator = buildOrchestrator(
+                                config, targetRunners, db, cas, stopAfterStage, agentSandbox,
+                                agentRunner = sharedAgentRunner, javac = sharedJavac
+                            )
+                            val targetOutcome = targetOrchestrator.runSingleSample(
+                                entry = entry,
+                                sampleSeed = seed,
+                                transferredLattice = transferred
+                            )
+                            printOutcome(targetOutcome)
+                        }
+                    } else {
+                        checkRepoClean(File(entry.repoUrl))
+                        val runners = Runners(config, entry.build, entry.sourceCompatibility, entry.targetCompatibility, backend)
+                        val orchestrator = buildOrchestrator(config, runners, db, cas, stopAfterStage, agentSandbox)
+                        val outcome = orchestrator.runSingleSample(entry, seed)
+                        printOutcome(outcome)
+                    }
                 }
+            }
+        }
+    }
+}
+
+class GeneralizeCommand : CliktCommand(
+    name = "generalize",
+    help = "Test lattice generalizability across a benchmark family (synthesize on one source bug, evaluate all family members)"
+) {
+    private val configPath by option("--config", help = "Path to project_config.yaml").required()
+    private val family by option("--family", help = "Family id from the `families:` section of benchmarks.yaml")
+    private val allFamilies by option("--all-families", help = "Run every family declared in benchmarks.yaml").flag()
+    private val sourceOverride by option(
+        "--source",
+        help = "Override the family's source_benchmark for this run (must be a member of --family)"
+    )
+    private val seed by option("--seed", help = "Deterministic sample seed / sample index").int().default(0)
+    private val model by option("--model", help = "Override the configured model for every stage")
+    private val jobs by option("--jobs", help = "Maximum concurrent family members (must be >= 1)").int()
+    private val agentJobs by option("--agent-jobs", help = "Maximum concurrent agent/LLM calls (must be >= 1)").int()
+    private val buildJobs by option("--build-jobs", help = "Maximum concurrent Gradle invocations (must be >= 1)").int()
+    private val backendOption by option("--backend", help = "Override execution.backend (local | docker)")
+    private val preflight by option(
+        "--preflight",
+        help = "Also run the build-integration preflight between ingestion and triage"
+    ).flag()
+    private val stopAfter by option(
+        "--stop-after",
+        help = "Stop once this stage succeeds and skip every later stage. Values: ${STAGE_IDS.joinToString("|")}"
+    )
+
+    override fun run() = runBlocking {
+        validateGeneralizeSelection(family, allFamilies, sourceOverride)
+        val stopAfterStage = stopAfter?.let { raw ->
+            try {
+                parseStopAfter(raw)
+            } catch (invalid: IllegalArgumentException) {
+                throw UsageError(invalid.message ?: "invalid --stop-after value '$raw'")
+            }
+        }
+        val loaded = loadConfig(configPath)
+        val overridden = loaded.let { c ->
+            var updated = model?.let { chosen ->
+                c.copy(
+                    model = ModelSection(
+                        default = chosen,
+                        triage = chosen,
+                        synthesis = chosen,
+                        application = chosen,
+                        repair = chosen
+                    )
+                )
+            } ?: c
+            if (jobs != null && jobs!! < 1) throw UsageError("--jobs must be at least 1")
+            if (agentJobs != null && agentJobs!! < 1) throw UsageError("--agent-jobs must be at least 1")
+            if (buildJobs != null && buildJobs!! < 1) throw UsageError("--build-jobs must be at least 1")
+            if (jobs != null) {
+                updated = updated.copy(triage = updated.triage.copy(jobs = jobs!!))
+            }
+            if (agentJobs != null || buildJobs != null) {
+                updated = updated.copy(
+                    concurrency = updated.concurrency.copy(
+                        agents = agentJobs ?: updated.concurrency.agents,
+                        builds = buildJobs ?: updated.concurrency.builds
+                    )
+                )
+            }
+            if (preflight) updated = updated.copy(preflight = updated.preflight.copy(enabled = true))
+            updated
+        }
+        requirePreflightForStop(stopAfterStage, overridden.preflight.enabled)
+
+        val manifestFile = File(overridden.triage.manifestFile)
+        val entries = BenchmarkManifestLoader.load(manifestFile, overridden)
+        val allDeclaredFamilies = BenchmarkManifestLoader.loadFamilies(manifestFile, entries)
+        val selectedFamilies = if (allFamilies) {
+            require(allDeclaredFamilies.isNotEmpty()) { "No families declared in ${manifestFile.path}" }
+            allDeclaredFamilies
+        } else {
+            val famId = requireNotNull(family)
+            val resolved = BenchmarkManifestLoader.resolveFamily(allDeclaredFamilies, famId)
+                ?: throw UsageError(
+                    "Family '$famId' not found in ${manifestFile.path}; known families: " +
+                        allDeclaredFamilies.joinToString { it.id }
+                )
+            val effective = sourceOverride?.let { rawSource ->
+                val overrideEntry = BenchmarkManifestLoader.resolve(resolved.benchmarks, rawSource)
+                    ?: throw UsageError(
+                        "--source '$rawSource' is not a member of family '${resolved.id}'; members: " +
+                            resolved.benchmarks.joinToString { it.benchmarkId.canonical }
+                    )
+                resolved.copy(sourceBenchmark = overrideEntry)
+            } ?: resolved
+            listOf(effective)
+        }
+
+        selectedFamilies.flatMap { it.benchmarks }
+            .map { File(it.repoUrl) }
+            .distinctBy { runCatching { it.canonicalPath }.getOrDefault(it.absolutePath) }
+            .forEach { checkRepoClean(it) }
+
+        val (config, backend) = withBackend(overridden, backendOption)
+        val agentSandbox = (backend as? DockerBackend)?.let { DockerAgentSandbox.create(config, it) }
+        val cas = CasEngine(File(config.cache.stagesDir), config.cache.enabled)
+        database(config).use { db ->
+            db.markStaleRunningRuns()
+            Runtime.getRuntime().addShutdownHook(Thread({
+                runCatching { db.markOwnRunsInterrupted() }
+                    .onFailure { System.err.println("Could not mark interrupted runs: $it") }
+            }, "mark-runs-interrupted"))
+
+            val sharedBuilds = Semaphore(config.concurrency.builds)
+            val openCodeDb = OpenCodeDb.prepare()
+            val sharedAgentRunner = CoroutineOpenCodeRunner(
+                databasePath = openCodeDb?.absolutePath,
+                concurrency = Semaphore(config.concurrency.agents),
+                sandbox = agentSandbox
+            )
+            val sharedJavac = JavacRunner()
+
+            val familyOutcomes = selectedFamilies.map { fam ->
+                runFamilyGeneralization(
+                    family = fam,
+                    sampleSeed = seed,
+                    jobs = config.triage.jobs,
+                    evalReposDir = config.paths.evalRepos(),
+                    stopAfter = stopAfterStage,
+                    orchestratorFor = { entry ->
+                        val runners = Runners(
+                            config, entry.build, entry.sourceCompatibility, entry.targetCompatibility,
+                            backend, sharedBuilds
+                        )
+                        buildOrchestrator(
+                            config, runners, db, cas, stopAfterStage, agentSandbox,
+                            agentRunner = sharedAgentRunner, javac = sharedJavac
+                        )
+                    }
+                )
+            }
+            familyOutcomes.forEach { famOutcome ->
+                printOutcome(famOutcome.sourceOutcome)
+                famOutcome.targetOutcomes.forEach { printOutcome(it) }
+                printFamilySummary(famOutcome)
             }
         }
     }
@@ -400,6 +624,11 @@ private fun printOutcome(outcome: PipelineRunOutcome) {
     val lifecycle = lifecycleStatus(outcome)
     println("")
     println("run_id:                    ${outcome.runId}")
+    if (outcome.benchmarkId != null) println("benchmark_id:              ${outcome.benchmarkId}")
+    if (outcome.familyId != null) println("family_id:                 ${outcome.familyId}")
+    if (outcome.latticeSourceBenchmarkId != null) {
+        println("lattice_source_benchmark:  ${outcome.latticeSourceBenchmarkId}")
+    }
     println("lifecycle_status:          $lifecycle")
     if (outcome.stoppedAfter != null) {
         println("stopped_after:             ${outcome.stoppedAfter.identifier}")
@@ -415,6 +644,30 @@ private fun printOutcome(outcome: PipelineRunOutcome) {
     println("suite_results_xml:         ${r.suiteResultsXml?.path ?: "-"}")
     println("summary:                   ${r.verificationSummaryFile.path}")
     if (outcome.haltMessage != null) println("note:                      ${outcome.haltMessage}")
+}
+
+private fun printFamilySummary(outcome: FamilyGeneralizationOutcome) {
+    val fam = outcome.family
+    val srcId = fam.sourceBenchmark.benchmarkId.canonical
+    val srcLifecycle = lifecycleStatus(outcome.sourceOutcome)
+    val srcVerdict = outcome.sourceOutcome.result.verdict.name.lowercase()
+    println("")
+    println("=== Family: ${fam.id} (source: $srcId, batch: ${outcome.batchId}) ===")
+    println("  [source] %-42s lifecycle=%-10s verdict=%s".format(srcId, srcLifecycle, srcVerdict))
+    outcome.targetOutcomes.forEach { target ->
+        val tid = target.benchmarkId ?: target.runId.value
+        val tLifecycle = lifecycleStatus(target)
+        val tVerdict = target.result.verdict.name.lowercase()
+        println("  [target] %-42s lifecycle=%-10s verdict=%s".format(tid, tLifecycle, tVerdict))
+    }
+    val totalTargets = fam.targetBenchmarks.size
+    val fullSuccessTargets = outcome.targetOutcomes.count {
+        lifecycleStatus(it) == "success" && it.result.verdict == pipeline.stages.EvalVerdict.FULL_SUCCESS
+    }
+    val regressionPassTargets = outcome.targetOutcomes.count {
+        lifecycleStatus(it) == "success" && it.result.regressionTestPassed == true
+    }
+    println("  transfer full_success: $fullSuccessTargets/$totalTargets (regression_passed: $regressionPassTargets/$totalTargets)")
 }
 
 /**
@@ -447,7 +700,7 @@ class BackfillCachedVerificationCommand : CliktCommand(
 
 class PipelineCli : CliktCommand(name = "pipeline") {
     override fun run() {
-        println("Use one of: init, run, verify-benchmark, preflight, backfill-cached-verification")
+        println("Use one of: init, run, generalize, verify-benchmark, preflight, backfill-cached-verification")
     }
 }
 
@@ -455,7 +708,7 @@ fun main(args: Array<String>) {
     RuntimeCleanup.startup()
     PipelineCli()
         .subcommands(
-            InitCommand(), RunCommand(), VerifyBenchmarkCommand(), PreflightCommand(),
+            InitCommand(), RunCommand(), GeneralizeCommand(), VerifyBenchmarkCommand(), PreflightCommand(),
             BackfillCachedVerificationCommand()
         )
         .main(args)

@@ -280,6 +280,31 @@ def main() -> int:
         ORDER BY d.run_id, d.file_path, d.line_number
     """))
 
+    section("Lattice generalizability")
+    run_cols = columns(connection, "evaluation_runs")
+    if {"family_id", "lattice_source_benchmark_id"}.issubset(run_cols) and has_view(connection, "v_evaluation_verdicts"):
+        gen_rows = query(connection, """
+            SELECT
+                COALESCE(r.family_id, '(ad-hoc)') AS family_id,
+                COALESCE(r.lattice_source_benchmark_id, r.benchmark_id) AS source_benchmark,
+                CASE WHEN r.lattice_source_benchmark_id IS NULL THEN 'source' ELSE 'target' END AS role,
+                COUNT(*) AS runs,
+                SUM(CASE WHEN v.verdict = 'full_success' THEN 1 ELSE 0 END) AS full_success,
+                SUM(CASE WHEN v.reg_test_passed = 1 THEN 1 ELSE 0 END) AS reg_passed,
+                SUM(CASE WHEN v.verdict = 'type_success_runtime_fail' THEN 1 ELSE 0 END) AS type_ok_rt_fail
+            FROM evaluation_runs r
+            LEFT JOIN v_evaluation_verdicts v ON r.run_id = v.run_id
+            WHERE r.family_id IS NOT NULL OR r.lattice_source_benchmark_id IS NOT NULL
+            GROUP BY 1, 2, 3
+            ORDER BY 1, 2, 3
+        """)
+        if gen_rows:
+            print_table(gen_rows)
+        else:
+            print("  (none)")
+    else:
+        print("  Unavailable: this database predates lattice generalizability provenance.")
+
     connection.close()
     return 0
 

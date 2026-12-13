@@ -1455,3 +1455,105 @@ benchmarks:
   #     compile_task: "compileJava"
   #     test_task: "test"
   #     checker_task: "checkerPass"
+
+# --- Lattice-generalizability benchmark families -----------------------------
+# Each family groups similar bugs expected to share a single qualifier lattice.
+# `source_benchmark` is explicit (set to the earliest commit by Git timestamp)
+# and can be overridden per run with `pipeline generalize --source <id>`.
+# Standalone benchmarks do not belong to any family.
+families:
+  - id: "cmsx-authenticated-vs-authorized-user"
+    description: "CMSX authenticated account vs authorized (View As) user conflation (@AuthenticatedUser vs @AuthorizedUser)."
+    source_benchmark: "cmsx-authorized-user-admin-check"
+    benchmarks:
+      - "cmsx-authorized-user-admin-check"
+      - "cmsx-cli-token-authenticated-user"
+      - "cmsx-privilege-level-viewas"
+
+  - id: "agrona-nullreference-unmap"
+    description: "Agrona map/collection NullReference sentinel unmapping (@RawSlotValue vs @UserValue)."
+    source_benchmark: "agrona-biint-foreach-unmap"
+    benchmarks:
+      - "agrona-biint-foreach-unmap"
+      - "agrona-biint-remove-unmap"
+      - "agrona-biint-tostring-unmap"
+      - "agrona-int2obj-setvalue-unmap"
+
+  - id: "agrona-directbuffer-encoding"
+    description: "Agrona DirectBufferDataInput length, encoding, byte-order, and signedness representation."
+    source_benchmark: "agrona-readstringutf8-position"
+    benchmarks:
+      - "agrona-readstringutf8-position"
+      - "agrona-readstringascii-position"
+      - "agrona-readutf-unsigned-length"
+      - "agrona-readstringutf8-byteorder"
+      - "agrona-readline-unsigned"
+
+  - id: "agrona-primitive-sentinel"
+    description: "Agrona primitive collection sentinel (missingValue / nullValue) confusion."
+    source_benchmark: "agrona-inthashset-retainall"
+    benchmarks:
+      - "agrona-inthashset-retainall"
+      - "agrona-intarraylist-nullvalue"
+
+  - id: "roaringbitmap-owned-vs-shared-container"
+    description: "RoaringBitmap owned vs shared/aliased container mutation (@Owned vs @Shared)."
+    source_benchmark: "roaringbitmap-ornot-mutate-input"
+    benchmarks:
+      - "roaringbitmap-ornot-mutate-input"
+      - "roaringbitmap-xor-shared-containers"
+      - "roaringbitmap-cow-shared-write"
+
+  - id: "owned-vs-shared-mutation"
+    description: "Cross-repo owned vs shared/aliased object defensive-copy discipline (@Owned vs @Shared)."
+    source_benchmark: "roaringbitmap-ornot-mutate-input"
+    benchmarks:
+      - "roaringbitmap-ornot-mutate-input"
+      - "resilience4j-bulkhead-from-mutation"
+      - "roaringbitmap-xor-shared-containers"
+      - "roaringbitmap-cow-shared-write"
+
+  - id: "roaringbitmap-stale-cache"
+    description: "RoaringBitmap derived-cache / working-buffer invalidation after mutation or reset (@CacheValid vs @CacheStale)."
+    source_benchmark: "roaringbitmap-fastrank-stale-cache"
+    benchmarks:
+      - "roaringbitmap-fastrank-stale-cache"
+      - "roaringbitmap-appender-reset-dirty"
+
+  - id: "roaringbitmap-range-bounds"
+    description: "RoaringBitmap inclusive vs exclusive range-end bounds."
+    source_benchmark: "roaringbitmap-contains-range-end"
+    benchmarks:
+      - "roaringbitmap-contains-range-end"
+      - "roaringbitmap-ornot-rangeend"
+      - "roaringbitmap-bitmap-contains-run-end"
+
+  - id: "jsqlparser-qualified-identifier"
+    description: "JSqlParser qualified/quoted SQL identifiers vs raw/unqualified strings."
+    source_benchmark: "jsqlparser-alter-rename-qualified"
+    benchmarks:
+      - "jsqlparser-alter-rename-qualified"
+      - "jsqlparser-tablestmt-qualified"
+      - "jsqlparser-column-quoted-parts"
+
+  - id: "jsqlparser-deparser-visitor"
+    description: "JSqlParser deparser visitor context forwarding and expression dispatch."
+    source_benchmark: "jsqlparser-pipe-visitor-dispatch"
+    benchmarks:
+      - "jsqlparser-pipe-visitor-dispatch"
+      - "jsqlparser-deparser-context"
+
+  - id: "jsqlparser-stale-representation"
+    description: "JSqlParser derived/mutually-exclusive AST classification state left stale on mutation."
+    source_benchmark: "jsqlparser-index-kind"
+    benchmarks:
+      - "jsqlparser-index-kind"
+      - "jsqlparser-partition-key-kind"
+
+  - id: "nullness-checks"
+    description: "Cross-repo nullness / missing-value handling before dereference."
+    source_benchmark: "resilience4j-retry-interrupt-npe"
+    benchmarks:
+      - "resilience4j-retry-interrupt-npe"
+      - "cmsx-addadmin-null-param"
+

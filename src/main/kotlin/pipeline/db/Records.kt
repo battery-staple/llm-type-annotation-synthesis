@@ -33,7 +33,10 @@ data class EvaluationRunRecord(
     val verificationScope: VerificationScope,
     val status: String = "running",
     val startedAt: String,
-    val batchId: String? = null
+    val batchId: String? = null,
+    val familyId: String? = null,
+    val latticeSourceRunId: String? = null,
+    val latticeSourceBenchmarkId: String? = null
 )
 
 data class StepTrajectoryRecord(

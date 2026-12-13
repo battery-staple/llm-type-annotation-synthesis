@@ -279,8 +279,9 @@ class SQLiteDatabaseManager(
             c.prepareStatement(
                 """INSERT OR IGNORE INTO evaluation_runs
                    (run_id, benchmark_id, commit_hash, sample_index, sample_temperature, cas_cache_key,
-                    config_snapshot, guardrails_mode, verification_scope, status, started_at, batch_id, owner_pid)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)"""
+                    config_snapshot, guardrails_mode, verification_scope, status, started_at, batch_id, owner_pid,
+                    family_id, lattice_source_run_id, lattice_source_benchmark_id)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"""
             ).use { s ->
                 s.setString(1, run.runId.value)
                 s.setString(2, run.benchmarkId)
@@ -295,6 +296,9 @@ class SQLiteDatabaseManager(
                 s.setString(11, run.startedAt)
                 s.setString(12, run.batchId)
                 s.setLong(13, ProcessHandle.current().pid())
+                s.setString(14, run.familyId)
+                s.setString(15, run.latticeSourceRunId)
+                s.setString(16, run.latticeSourceBenchmarkId)
                 s.executeUpdate()
             }
         }

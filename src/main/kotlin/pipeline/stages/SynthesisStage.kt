@@ -218,18 +218,7 @@ class SynthesisStage(
         // defect-fix diff modified. Application uses them to reject an
         // off-target placement; repair never sees them.
         val coverageMode = ctx.config.application.coverageGate
-        val coverageTargets = if (coverageMode == CoverageGateMode.OFF) {
-            emptyList()
-        } else {
-            runCatching {
-                PlacementCoverage.deriveTargets(bug.commitDiff) { path ->
-                    val read = pipeline.util.Git.run(ctx.repoDir, "show", "${bug.parentHash.hash}:$path")
-                    if (read.exitCode == 0) read.stdout else null
-                }
-            }.onFailure {
-                logger.warn { "coverage target derivation failed: ${it.message}" }
-            }.getOrDefault(emptyList())
-        }
+        val coverageTargets = deriveCoverageTargets(coverageMode, bug.commitDiff, ctx.repoDir, bug.parentHash)
         if (coverageMode != CoverageGateMode.OFF) {
             logger.info { "synthesis coverage targets derived: ${coverageTargets.size}" }
         }
@@ -1088,3 +1077,47 @@ internal object ProjectPackages {
                 "package the project does not declare."
         }
 }
+
+/**
+ * Deterministic, harness-owned coverage target derivation: extracts the members
+ * modified by [productionDiff] at [parentHash]. Shared between [SynthesisStage]
+ * and transferred-lattice target binding in [pipeline.PipelineOrchestrator].
+ */
+internal fun deriveCoverageTargets(
+    coverageMode: CoverageGateMode,
+    productionDiff: String,
+    repoDir: File,
+    parentHash: CommitHash,
+): List<pipeline.validators.CoverageTarget> {
+    if (coverageMode == CoverageGateMode.OFF) return emptyList()
+    return runCatching {
+        PlacementCoverage.deriveTargets(productionDiff) { path ->
+            val read = pipeline.util.Git.run(repoDir, "show", "${parentHash.hash}:$path")
+            if (read.exitCode == 0) read.stdout else null
+        }
+    }.onFailure {
+        logger.warn { "coverage target derivation failed: ${it.message}" }
+    }.getOrDefault(emptyList())
+}
+
+/**
+ * Serializes [targets] in the exact [CoverageTargetsFile] JSON format expected
+ * by [ApplicationStage] and its CAS cache key.
+ */
+internal fun writeCoverageTargetsFile(
+    destFile: File,
+    targets: List<pipeline.validators.CoverageTarget>,
+): File {
+    destFile.parentFile?.mkdirs()
+    destFile.writeText(
+        PipelineJson.json.encodeToString(
+            CoverageTargetsFile.serializer(),
+            CoverageTargetsFile(
+                version = CoverageTargetsFile.CURRENT_VERSION,
+                targets = targets,
+            ),
+        )
+    )
+    return destFile
+}
+

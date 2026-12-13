@@ -4,8 +4,16 @@ import java.io.File
 import java.time.Duration
 import java.time.Instant
 import java.util.UUID
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.slf4j.MDCContext
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
@@ -13,10 +21,13 @@ import kotlinx.serialization.json.buildJsonObject
 import mu.KotlinLogging
 import pipeline.cas.CasEngine
 import pipeline.config.BuildSection
+import pipeline.config.CoverageGateMode
 import pipeline.config.ProjectConfig
 import pipeline.db.CommitTriageUpdate
 import pipeline.db.EvaluationRunRecord
 import pipeline.db.StepTrajectoryRecord
+import pipeline.db.SynthesisRunRecord
+import pipeline.db.TelemetryProjection
 import pipeline.ports.DatabasePort
 import pipeline.stages.*
 import pipeline.stages.BenchmarkCheckoutGuard
@@ -43,7 +54,17 @@ data class PipelineRunOutcome(
     val stoppedAfter: StageName? = null,
     val limitSkipped: Boolean = false,
     /** Preflight reason code when the repository is outside the supported envelope. */
-    val unsupportedReason: String? = null
+    val unsupportedReason: String? = null,
+    val benchmarkId: String? = null,
+    val familyId: String? = null,
+    val latticeSourceBenchmarkId: String? = null
+)
+
+data class FamilyGeneralizationOutcome(
+    val family: BenchmarkFamily,
+    val batchId: String,
+    val sourceOutcome: PipelineRunOutcome,
+    val targetOutcomes: List<PipelineRunOutcome>
 )
 
 /**
@@ -142,9 +163,18 @@ class PipelineOrchestrator(
         entry: BenchmarkEntry,
         sampleSeed: Int,
         batchId: String? = null,
-        resolvedMirror: File? = null
+        resolvedMirror: File? = null,
+        familyId: String? = null,
+        transferredLattice: TransferredLattice? = null,
+        onLatticeSynthesized: ((TransferredLattice) -> Unit)? = null
     ): PipelineRunOutcome {
-        val (runId, worktreeBase, baseCtx) = initRunContext(entry, sampleSeed, batchId)
+        val (runId, worktreeBase, baseCtx) = initRunContext(
+            entry = entry,
+            sampleSeed = sampleSeed,
+            batchId = batchId,
+            familyId = familyId,
+            transferredLattice = transferredLattice
+        )
         try {
             val outcome = withRunHandling(runId) {
                 val worktree = stageOrDiscard(
@@ -160,8 +190,21 @@ class PipelineOrchestrator(
                     ManifestTriageInput(entry.benchmarkId, worktree, entry.regressionTest, entry.testPatchFile)
                 ) ?: return@withRunHandling finishDiscarded(runId, "triage discarded the sample")
 
-                runDownstreamStages(runId, entry, sample, baseCtx, worktreeBase, resolvedMirror)
-            }
+                runDownstreamStages(
+                    runId = runId,
+                    entry = entry,
+                    sample = sample,
+                    baseCtx = baseCtx,
+                    worktreeBase = worktreeBase,
+                    resolvedMirror = resolvedMirror,
+                    transferredLattice = transferredLattice,
+                    onLatticeSynthesized = onLatticeSynthesized
+                )
+            }.copy(
+                benchmarkId = entry.benchmarkId.canonical,
+                familyId = familyId,
+                latticeSourceBenchmarkId = transferredLattice?.sourceBenchmarkId?.canonical
+            )
             cleanupCompletedRun(outcome, entry, worktreeBase, resolvedMirror)
             return outcome
         } finally {
@@ -309,7 +352,9 @@ class PipelineOrchestrator(
     private suspend fun initRunContext(
         entry: BenchmarkEntry,
         sampleSeed: Int,
-        batchId: String? = null
+        batchId: String? = null,
+        familyId: String? = null,
+        transferredLattice: TransferredLattice? = null
     ): Triple<RunId, File, RunContext> {
         val runId = RunId(UUID.randomUUID().toString())
         val startedAt = Instant.now().toString()
@@ -350,7 +395,10 @@ class PipelineOrchestrator(
                 guardrailsMode = config.guardrails.mode,
                 verificationScope = config.verification.scope,
                 startedAt = startedAt,
-                batchId = batchId
+                batchId = batchId,
+                familyId = familyId,
+                latticeSourceRunId = transferredLattice?.sourceRunId?.value,
+                latticeSourceBenchmarkId = transferredLattice?.sourceBenchmarkId?.canonical
             )
         )
 
@@ -382,7 +430,9 @@ class PipelineOrchestrator(
         baseCtx: RunContext,
         worktreeBase: File,
         resolvedMirror: File? = null,
-        downstreamGate: DownstreamGate = DownstreamGate.AllowAll
+        downstreamGate: DownstreamGate = DownstreamGate.AllowAll,
+        transferredLattice: TransferredLattice? = null,
+        onLatticeSynthesized: ((TransferredLattice) -> Unit)? = null
     ): PipelineRunOutcome {
         // Triage is the first boundary: every downstream stage starts from a
         // verified sample, so a stop requested here must also skip the
@@ -400,10 +450,33 @@ class PipelineOrchestrator(
         }
 
         val productionDiff = productionDiff(entry)
-        val lattice = requireStage(
-            baseCtx, step(StageName.SYNTHESIS), synthesis,
-            SynthesisInput(entry.toBugContext(commitDiff = productionDiff))
-        )
+        val synthesisStepNumber = step(StageName.SYNTHESIS)
+        val lattice = if (transferredLattice == null) {
+            val synthesisInput = SynthesisInput(entry.toBugContext(commitDiff = productionDiff))
+            val synthCasKey = synthesis.computeCacheKey(
+                baseCtx.copy(stepNumber = synthesisStepNumber, stageName = StageName.SYNTHESIS),
+                synthesisInput
+            )
+            val synthesized = requireStage(baseCtx, synthesisStepNumber, synthesis, synthesisInput)
+            onLatticeSynthesized?.invoke(
+                TransferredLattice(
+                    lattice = synthesized,
+                    sourceRunId = runId,
+                    sourceBenchmarkId = entry.benchmarkId,
+                    sourceSynthesisCasKey = synthCasKey
+                )
+            )
+            synthesized
+        } else {
+            bindTransferredLattice(
+                runId = runId,
+                stepNumber = synthesisStepNumber,
+                entry = entry,
+                baseCtx = baseCtx,
+                productionDiff = productionDiff,
+                transferred = transferredLattice
+            )
+        }
         stopIfDue(runId, StageName.SYNTHESIS)?.let { return it }
 
         val applicationWorktree = worktreeBase.resolve("application")
@@ -466,6 +539,86 @@ class PipelineOrchestrator(
         database.recordVerdict(runId, result.verdict)
         logger.info { "Run $runId completed with verdict ${result.verdict}" }
         return PipelineRunOutcome(runId, result)
+    }
+
+    /**
+     * Binds a lattice synthesized on another benchmark to [entry]:
+     * - re-derives coverage targets from [entry]'s own production diff at C-1
+     *   so Application's coverage gate and CAS cache key target this bug rather
+     *   than the source bug;
+     * - records a transferred `synthesis` step trajectory (`cacheHit = true`,
+     *   zero LLM tokens) and `synthesis_runs` metadata row for observability.
+     */
+    private suspend fun bindTransferredLattice(
+        runId: RunId,
+        stepNumber: Int,
+        entry: BenchmarkEntry,
+        baseCtx: RunContext,
+        productionDiff: String,
+        transferred: TransferredLattice
+    ): SynthesizedLattice {
+        val coverageMode = config.application.coverageGate
+        val targetCoverageTargets = deriveCoverageTargets(
+            coverageMode = coverageMode,
+            productionDiff = productionDiff,
+            repoDir = resolveMetadataRepo(entry),
+            parentHash = entry.parentHash
+        )
+        val targetCoverageFile = if (coverageMode == CoverageGateMode.OFF) {
+            null
+        } else {
+            writeCoverageTargetsFile(
+                baseCtx.agentWorkspaceDir.resolve("transferred-lattice/coverage_targets.json"),
+                targetCoverageTargets
+            )
+        }
+        val bound = transferred.lattice.copy(
+            coverageTargetsFile = targetCoverageFile,
+            coverageTargets = targetCoverageTargets
+        )
+        val now = Instant.now().toString()
+        val stepId = UUID.randomUUID().toString()
+        database.recordStep(
+            StepTrajectoryRecord(
+                stepId = stepId,
+                runId = runId,
+                stepNumber = stepNumber,
+                attemptNumber = 1,
+                stepName = StageName.SYNTHESIS.identifier,
+                casKey = transferred.sourceSynthesisCasKey?.toString(),
+                cacheHit = true,
+                success = true,
+                startedAt = now,
+                completedAt = now
+            )
+        )
+        database.recordStageTelemetry(
+            TelemetryProjection(
+                synthesisRun = SynthesisRunRecord(
+                    synthesisRunId = UUID.randomUUID().toString(),
+                    runId = runId,
+                    stepId = stepId,
+                    attemptNumber = 1,
+                    customQualsJarPath = bound.customQualsJar.absolutePath,
+                    placementGuidePath = bound.placementGuideFile.absolutePath,
+                    qualifierCount = bound.qualifiersCount,
+                    helpersCount = bound.helpersCount,
+                    policyRuleCount = bound.policyRuleCount,
+                    processor = bound.processor,
+                    checkerCategory = bound.checkerCategory,
+                    transcriptPath = null,
+                    metricsPath = null,
+                    decisionSource = "transferred",
+                    decisionRationale = "Transferred lattice from ${transferred.sourceBenchmarkId.canonical} (run ${transferred.sourceRunId.value})",
+                    fallbackOccurred = false
+                )
+            )
+        )
+        logger.info {
+            "Run $runId using transferred lattice from ${transferred.sourceBenchmarkId.canonical} " +
+                "(sourceRun=${transferred.sourceRunId.value}, coverageTargets=${targetCoverageTargets.size})"
+        }
+        return bound
     }
 
     /**
@@ -1032,4 +1185,156 @@ internal suspend fun runManifestBatch(
         }
     }
 }
+
+/**
+ * Runs a lattice-generalizability experiment for [family]:
+ * 1. Runs [BenchmarkFamily.sourceBenchmark] end-to-end; as soon as its
+ *    synthesis stage succeeds, the produced [TransferredLattice] is released.
+ * 2. Evaluates all [BenchmarkFamily.targetBenchmarks] in parallel (sharing the
+ *    same `Semaphore(jobs)` permit pool with the source run so `--jobs 1` stays
+ *    strictly sequential and `--jobs >= 2` overlaps targets with the source's
+ *    downstream stages).
+ * 3. If source synthesis does not produce a lattice (discard/halt/unsupported)
+ *    or [stopAfter] ends at or before `synthesis`, targets are skipped cleanly.
+ */
+internal suspend fun runFamilyGeneralization(
+    family: BenchmarkFamily,
+    sampleSeed: Int,
+    jobs: Int,
+    evalReposDir: File,
+    orchestratorFor: (BenchmarkEntry) -> PipelineOrchestrator,
+    stopAfter: StageName? = null,
+    ensureMirror: (repoUrl: String, evalReposDir: File, repoName: String) -> File = Git::ensureMirror
+): FamilyGeneralizationOutcome = coroutineScope {
+    require(jobs >= 1) { "jobs must be at least 1" }
+    val batchId = UUID.randomUUID().toString()
+    val allEntries = family.benchmarks
+
+    allEntries.map { File(it.repoUrl) }
+        .distinctBy { runCatching { it.canonicalPath }.getOrDefault(it.absolutePath) }
+        .forEach { checkoutDir ->
+            BenchmarkCheckoutGuard.reset(checkoutDir, contaminationScopeFor(checkoutDir))
+        }
+
+    val mirrorsByRepo = allEntries.map { it.repoUrl }.distinct().associateWith { repoUrl ->
+        val repoName = File(repoUrl).name.removeSuffix(".git")
+        ensureMirror(repoUrl, evalReposDir, repoName)
+    }
+
+    val sourceEntry = family.sourceBenchmark
+    val targetEntries = family.targetBenchmarks
+    val sourceOrchestrator = orchestratorFor(sourceEntry)
+    val targetOrchestrators = targetEntries.map { it to orchestratorFor(it) }
+
+    val permits = Semaphore(jobs)
+    val latticeDeferred = CompletableDeferred<TransferredLattice?>()
+
+    val sourceJob = async {
+        try {
+            permits.withPermit {
+                withContext(Dispatchers.IO) {
+                    sourceOrchestrator.runSingleSample(
+                        entry = sourceEntry,
+                        sampleSeed = sampleSeed,
+                        batchId = batchId,
+                        resolvedMirror = mirrorsByRepo.getValue(sourceEntry.repoUrl),
+                        familyId = family.id,
+                        onLatticeSynthesized = { transferred -> latticeDeferred.complete(transferred) }
+                    )
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            latticeDeferred.complete(null)
+            throw cancelled
+        } catch (failure: Throwable) {
+            latticeDeferred.complete(null)
+            logger.error(failure) {
+                "Family '${family.id}' source benchmark '${sourceEntry.benchmarkId.canonical}' failed"
+            }
+            val id = RunId(UUID.randomUUID().toString())
+            PipelineRunOutcome(
+                runId = id,
+                result = VerificationResult(
+                    verdict = EvalVerdict.VERIFICATION_MISSING,
+                    regressionTestPassed = null,
+                    originalTestsPassed = null,
+                    remainingCheckerErrors = null,
+                    testResultsXml = null,
+                    suiteResultsXml = null,
+                    verificationSummaryFile = File("verification-missing-$id.md")
+                ),
+                haltMessage = failure.message,
+                benchmarkId = sourceEntry.benchmarkId.canonical,
+                familyId = family.id
+            )
+        } finally {
+            if (!latticeDeferred.isCompleted) {
+                latticeDeferred.complete(null)
+            }
+        }
+    }
+
+    val transferredLattice = latticeDeferred.await()
+    val stopBeforeTargets = stopAfter != null && stopAfter.ordinal <= StageName.SYNTHESIS.ordinal
+    val targetOutcomes = if (transferredLattice == null || stopBeforeTargets) {
+        if (transferredLattice == null) {
+            logger.warn {
+                "Family '${family.id}': source benchmark '${sourceEntry.benchmarkId.canonical}' " +
+                    "did not produce a lattice; skipping ${targetEntries.size} target benchmark(s)"
+            }
+        }
+        emptyList()
+    } else {
+        targetOrchestrators.map { (targetEntry, orchestrator) ->
+            async {
+                try {
+                    permits.withPermit {
+                        withContext(Dispatchers.IO) {
+                            orchestrator.runSingleSample(
+                                entry = targetEntry,
+                                sampleSeed = sampleSeed,
+                                batchId = batchId,
+                                resolvedMirror = mirrorsByRepo.getValue(targetEntry.repoUrl),
+                                familyId = family.id,
+                                transferredLattice = transferredLattice
+                            )
+                        }
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Throwable) {
+                    logger.error(failure) {
+                        "Family '${family.id}' target benchmark '${targetEntry.benchmarkId.canonical}' failed"
+                    }
+                    val id = RunId(UUID.randomUUID().toString())
+                    PipelineRunOutcome(
+                        runId = id,
+                        result = VerificationResult(
+                            verdict = EvalVerdict.VERIFICATION_MISSING,
+                            regressionTestPassed = null,
+                            originalTestsPassed = null,
+                            remainingCheckerErrors = null,
+                            testResultsXml = null,
+                            suiteResultsXml = null,
+                            verificationSummaryFile = File("verification-missing-$id.md")
+                        ),
+                        haltMessage = failure.message,
+                        benchmarkId = targetEntry.benchmarkId.canonical,
+                        familyId = family.id,
+                        latticeSourceBenchmarkId = transferredLattice.sourceBenchmarkId.canonical
+                    )
+                }
+            }
+        }.awaitAll()
+    }
+
+    val sourceOutcome = sourceJob.await()
+    FamilyGeneralizationOutcome(
+        family = family,
+        batchId = batchId,
+        sourceOutcome = sourceOutcome,
+        targetOutcomes = targetOutcomes
+    )
+}
+
 

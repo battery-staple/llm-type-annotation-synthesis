@@ -1190,6 +1190,15 @@ def fetch_runs_list(db_path: Path, transcripts_dir: Path | None = None) -> list[
         heartbeat_col = (
             "r.last_heartbeat_at" if "last_heartbeat_at" in cols else "NULL AS last_heartbeat_at"
         )
+        family_col = "r.family_id" if "family_id" in cols else "NULL AS family_id"
+        lattice_src_run_col = (
+            "r.lattice_source_run_id" if "lattice_source_run_id" in cols else "NULL AS lattice_source_run_id"
+        )
+        lattice_src_bench_col = (
+            "r.lattice_source_benchmark_id"
+            if "lattice_source_benchmark_id" in cols
+            else "NULL AS lattice_source_benchmark_id"
+        )
         runs = rows_to_dicts(
             conn.execute(
                 f"""
@@ -1198,6 +1207,9 @@ def fetch_runs_list(db_path: Path, transcripts_dir: Path | None = None) -> list[
                     {batch_col},
                     {owner_col},
                     {heartbeat_col},
+                    {family_col},
+                    {lattice_src_run_col},
+                    {lattice_src_bench_col},
                     r.benchmark_id,
                     r.commit_hash,
                     r.sample_index,

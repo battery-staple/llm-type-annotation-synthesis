@@ -38,6 +38,7 @@
       // different facets are ANDed. Empty sets mean "no constraint".
       facets: {
         batch: new Set(),
+        family: new Set(),
         triageStatus: new Set(),
         outcome: new Set(),
         lifecycle: new Set(),
@@ -796,6 +797,14 @@
       noSelect: true,
     },
     {
+      key: "family",
+      label: "Lattice family",
+      shortLabel: "family",
+      placeholder: "+ family",
+      values: (r) => (r.family_id ? [r.family_id] : []),
+      display: (r, value) => String(value),
+    },
+    {
       key: "triageStatus",
       label: "Triage status",
       shortLabel: "triage",
@@ -1024,6 +1033,8 @@
     const hay = [
       run.run_id,
       run.benchmark_id,
+      run.family_id,
+      run.lattice_source_benchmark_id,
       run.commit_hash,
       run.pr_title,
       run.pr_number ? `pr#${run.pr_number}` : "",
@@ -1570,6 +1581,14 @@
       triageMeta && !reasonShowsTriage
         ? facetBadge("triageStatus", triageStatus, triageMeta.cls, triageMeta.label, triageMeta.tooltip, false)
         : "";
+    const familyBadge = r.family_id
+      ? facetBadge("family", r.family_id, "badge-blue", r.family_id, `Lattice family: ${r.family_id}`, false)
+      : "";
+    const transferBadge = r.lattice_source_benchmark_id
+      ? `<span class="badge badge-yellow" title="Evaluated using lattice transferred from ${esc(r.lattice_source_benchmark_id)}">lattice &larr; ${esc(r.lattice_source_benchmark_id)}</span>`
+      : r.family_id
+        ? `<span class="badge badge-muted" title="Synthesis source benchmark for family ${esc(r.family_id)}">family source</span>`
+        : "";
     return `
       <div class="run-card ${isChild ? "batch-child" : ""} ${active}" data-run-id="${esc(r.run_id)}" tabindex="-1">
         <div class="run-card-top">
@@ -1579,6 +1598,8 @@
         ${outcome.reasonLabel ? `<div class="run-card-outcome-reason">${outcomeReasonControl(r, outcome, "badge-muted", false)}</div>` : ""}
         <div class="run-card-id" title="Started: ${esc(fmtTs(r.started_at))}">${esc(r.run_id.slice(0, 8))} &middot; ${esc(fmtTs(r.started_at))}</div>
         <div class="run-card-meta">
+          ${familyBadge}
+          ${transferBadge}
           ${triageStatusBadge}
           ${facetBadge("triageMode", triageMode, "badge-muted", triageMode, `Triage mode: ${triageMode}`, false)}
           ${facetBadge("guardrails", effectiveGuardrails(r), "badge-muted", effectiveGuardrails(r), `Guardrails mode: ${effectiveGuardrails(r)}`, false)}
@@ -1644,7 +1665,11 @@
       }
       const runs = item.runs;
       const first = runs[0];
-      const repoLabel = (first.benchmark_id || "").replace(/-[0-9a-f]{6,}$/i, "") || first.repo_name || "crawl";
+      const batchFamilies = new Set(runs.map((r) => r.family_id).filter(Boolean));
+      const repoLabel =
+        batchFamilies.size === 1
+          ? `family: ${[...batchFamilies][0]}`
+          : (first.benchmark_id || "").replace(/-[0-9a-f]{6,}$/i, "") || first.repo_name || "crawl";
       const batchTokens = runs.reduce((acc, r) => {
         const t = tokenAccounting(r);
         acc.total += t.total;
@@ -1818,7 +1843,20 @@
     const runDuration = durationHtml(r.started_at, r.completed_at, r.status === "running" && !r.completed_at);
     const retries = retryTotals(r);
 
+    const familyHeaderHtml = r.family_id
+      ? `<span>Family: ${facetBadge("family", r.family_id, "badge-blue", r.family_id, `Filter by lattice family ${r.family_id}`)}</span>`
+      : "";
+    const latticeSourceHtml = r.lattice_source_benchmark_id
+      ? r.lattice_source_run_id
+        ? `<span>Lattice: <button type="button" class="link-btn lattice-source-btn" data-source-run="${esc(r.lattice_source_run_id)}" title="Jump to synthesis source run ${esc(r.lattice_source_run_id)} (${esc(r.lattice_source_benchmark_id)})">${esc(r.lattice_source_benchmark_id)} (${esc(String(r.lattice_source_run_id).slice(0, 8))})</button></span>`
+        : `<span>Lattice from: <strong>${esc(r.lattice_source_benchmark_id)}</strong></span>`
+      : r.family_id
+        ? `<span>Lattice: <span class="badge badge-muted">family source</span></span>`
+        : "";
+
     $("hdrMetrics").innerHTML = `
+      ${familyHeaderHtml}
+      ${latticeSourceHtml}
       <span>Duration: <strong>${runDuration}</strong></span>
       <span title="${esc(tokensTooltip(runTokens))}">Tokens: <strong>${tokensHtml(runTokens)}</strong> <span class="muted">(${esc(fmtNum(runTokens.prompt))} + ${esc(fmtNum(runTokens.completion))} + ${esc(fmtNum(runTokens.reasoning))} reasoning)</span></span>
       ${unmeteredBadge(runTokens)}
@@ -1827,6 +1865,15 @@
       ${(r.retry_events || []).length ? `<span title="Orchestrator retries of a whole stage (retry_events): a failed attempt that was followed by another.">Stage retries: <strong>${retries.stageRetries}</strong> · final stage failures: <strong>${retries.finalStageFailures}</strong></span>` : ""}
       ${retries.known ? `<span title="Agent sessions are runAgent() calls inside a stage attempt; sessions after the first are feedback retries, not stage retries.">Agent sessions: <strong>${retries.sessions}</strong> · session retries: <strong>${retries.sessionRetries}</strong></span>` : ""}
     `;
+    $("hdrMetrics").querySelector(".lattice-source-btn")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const srcRunId = e.currentTarget.dataset.sourceRun;
+      if (srcRunId) {
+        state.selectedStepName = "synthesis";
+        state.selectedStepId = null;
+        selectRun(srcRunId, true);
+      }
+    });
 
     const subprocess = r.subprocess_metrics || [];
     const subprocessPanel = $("hdrSubprocessPanel");

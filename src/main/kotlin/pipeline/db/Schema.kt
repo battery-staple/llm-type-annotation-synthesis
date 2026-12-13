@@ -111,11 +111,15 @@ CREATE TABLE IF NOT EXISTS evaluation_runs (
     completed_at TIMESTAMP,
     batch_id TEXT,
     owner_pid INTEGER,
-    last_heartbeat_at TIMESTAMP
+    last_heartbeat_at TIMESTAMP,
+    family_id TEXT,
+    lattice_source_run_id TEXT,
+    lattice_source_benchmark_id TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_evaluation_runs_benchmark ON evaluation_runs(benchmark_id);
 CREATE INDEX IF NOT EXISTS idx_evaluation_runs_batch ON evaluation_runs(batch_id);
+CREATE INDEX IF NOT EXISTS idx_evaluation_runs_family ON evaluation_runs(family_id);
 CREATE INDEX IF NOT EXISTS idx_evaluation_runs_status ON evaluation_runs(status);
 CREATE INDEX IF NOT EXISTS idx_evaluation_runs_started_at ON evaluation_runs(started_at DESC, run_id DESC);
 
@@ -625,6 +629,9 @@ SELECT
     r.run_id,
     r.benchmark_id,
     r.commit_hash,
+    r.family_id,
+    r.lattice_source_run_id,
+    r.lattice_source_benchmark_id,
     r.guardrails_mode,
     r.verification_scope,
     r.sample_index,

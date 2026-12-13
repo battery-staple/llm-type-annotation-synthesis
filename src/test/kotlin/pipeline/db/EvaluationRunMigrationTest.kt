@@ -52,6 +52,19 @@ class EvaluationRunMigrationTest {
                     }
                 }
                 assertTrue("batch_id" in columns, "expected batch_id migration, got: $columns")
+                assertTrue("family_id" in columns, "expected family_id migration, got: $columns")
+                assertTrue("lattice_source_run_id" in columns, "expected lattice_source_run_id migration, got: $columns")
+                assertTrue("lattice_source_benchmark_id" in columns, "expected lattice_source_benchmark_id migration, got: $columns")
+
+                val viewColumns = mutableSetOf<String>()
+                connection.createStatement().use { statement ->
+                    statement.executeQuery("PRAGMA table_info(v_evaluation_verdicts)").use { rs ->
+                        while (rs.next()) viewColumns += rs.getString("name")
+                    }
+                }
+                assertTrue("family_id" in viewColumns, "expected family_id in v_evaluation_verdicts, got: $viewColumns")
+                assertTrue("lattice_source_run_id" in viewColumns, "expected lattice_source_run_id in v_evaluation_verdicts, got: $viewColumns")
+                assertTrue("lattice_source_benchmark_id" in viewColumns, "expected lattice_source_benchmark_id in v_evaluation_verdicts, got: $viewColumns")
             }
         } finally {
             file.delete()

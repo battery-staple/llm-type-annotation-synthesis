@@ -156,6 +156,21 @@ open class DatabaseManager(
                 statement.execute("ALTER TABLE evaluation_runs ADD COLUMN last_heartbeat_at TIMESTAMP")
             }
         }
+        if ("family_id" !in columns) {
+            connection.createStatement().use { statement ->
+                statement.execute("ALTER TABLE evaluation_runs ADD COLUMN family_id TEXT")
+            }
+        }
+        if ("lattice_source_run_id" !in columns) {
+            connection.createStatement().use { statement ->
+                statement.execute("ALTER TABLE evaluation_runs ADD COLUMN lattice_source_run_id TEXT")
+            }
+        }
+        if ("lattice_source_benchmark_id" !in columns) {
+            connection.createStatement().use { statement ->
+                statement.execute("ALTER TABLE evaluation_runs ADD COLUMN lattice_source_benchmark_id TEXT")
+            }
+        }
     }
 
     private fun migrateCheckerRunColumns() {

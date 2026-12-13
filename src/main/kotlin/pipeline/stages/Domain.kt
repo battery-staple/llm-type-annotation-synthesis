@@ -7,6 +7,7 @@ import kotlinx.serialization.json.JsonElement
 import pipeline.config.BuildSection
 import pipeline.config.ProjectConfig
 import pipeline.db.TelemetryProjection
+import pipeline.ports.CheckerDiagnostic
 import pipeline.ports.DatabasePort
 import pipeline.util.CommitMetadata
 import pipeline.validators.SourceRoots
@@ -536,6 +537,21 @@ data class BenchmarkEntry(
         BugContext(benchmarkId, commitHash, parentHash, commitDiff, description)
 }
 
+/**
+ * A named group of similar bugs that may be addressed by a single synthesized
+ * qualifier lattice. [sourceBenchmark] is the benchmark on which synthesis runs;
+ * [targetBenchmarks] are the remaining family members evaluated with that lattice.
+ */
+data class BenchmarkFamily(
+    val id: String,
+    val description: String = "",
+    val sourceBenchmark: BenchmarkEntry,
+    val benchmarks: List<BenchmarkEntry>
+) {
+    val targetBenchmarks: List<BenchmarkEntry>
+        get() = benchmarks.filter { it.benchmarkId.canonical != sourceBenchmark.benchmarkId.canonical }
+}
+
 data class ManifestTriageInput(
     val benchmarkId: BenchmarkId,
     val worktree: IngestionWorktree,
@@ -613,6 +629,17 @@ data class SynthesizedLattice(
     val coverageTargets: List<pipeline.validators.CoverageTarget> = emptyList()
 )
 
+/**
+ * A [SynthesizedLattice] produced on [sourceBenchmarkId] (during [sourceRunId])
+ * that is being transferred to evaluate generalizability on a target benchmark.
+ */
+data class TransferredLattice(
+    val lattice: SynthesizedLattice,
+    val sourceRunId: RunId,
+    val sourceBenchmarkId: BenchmarkId,
+    val sourceSynthesisCasKey: CasKey? = null
+)
+
 data class ApplicationTarget(
     val parentHash: CommitHash,
     val worktreeDir: File,
@@ -662,7 +689,21 @@ data class RepairResult(
     val finalCheckerErrorsLog: File,
     val antiCheatAuditFile: File,
     val guardrailEventsFile: File,
-    val remainingTypeErrors: Int
+    val remainingTypeErrors: Int,
+    // Final-checker evidence for VerificationStage reuse. Defaults describe a
+    // legacy bundle with no carried evidence: verification must run its own
+    // checker (fail closed) whenever these are absent or stale.
+    val finalCheckerDiagnostics: List<CheckerDiagnostic> = emptyList(),
+    val finalCheckerExitCode: Int? = null,
+    val finalCheckerWarningCount: Int? = null,
+    val finalCheckerInvoked: Boolean = false,
+    val finalCheckerSuccess: Boolean = false,
+    val finalCheckerTimedOut: Boolean = false,
+    val finalCheckerOnFinalTree: Boolean = false,
+    val finalCheckerProcessor: String? = null,
+    val finalCheckerCategory: CheckerCategory? = null,
+    val finalCheckerQuals: List<String> = emptyList(),
+    val finalCheckerCustomQualsJarSha: String? = null,
 )
 
 data class VerificationInput(
