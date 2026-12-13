@@ -208,7 +208,9 @@ Your, Paper}
 \maketitle
 
 \section{Introduction}
-Programming languages with strong type systems offer safety guarantees that others cannot, preventing a wide class of errors from ever being raised at runtime. A well-known example is Kotlin's null-safety, a simple type system feature that statically prevents null pointer exceptions, often dubbed "The Billion-Dollar Mistake" for its pervasiveness and destructiveness in Java codebases \cite{Kotlin_Help}. Another example is Rust,
+Programming languages with strong type systems offer safety guarantees that others cannot, preventing a wide class of errors from ever being raised at runtime \cite{10.1145/1390630.1390656}. A well-known example is Kotlin's null-safety, a simple type system feature that statically prevents null pointer exceptions \cite{Kotlin_Help}, often dubbed "The Billion-Dollar Mistake" for its pervasiveness and destructiveness in Java codebases. Another example is Rust, whose type system is designed to enforce memory safety; an improvement from other low-level languages such as C/C++. Languages with well-designed type systems that can prevent bugs from ever being run draw many developers towards them; Google favors Kotlin over Java for android development \cite{Android_Developers} and recently launched an initiative to migrate legacy C/C++ codebases to Rust \cite{Kavukcuoglu_2026}.
+
+However, some developers may find languages with strong type systems difficult or tedious to use \cite{10.1145/3428200,10.1145/3238147.3238173} due to the (perceived) boilerplate that type annotations introduce. Annotating even a single variable by hand can take a long time, and human developers often make mistakes in applying annotations, which is detrimental to code accuracy \cite{10.1145/3238147.3238173}. Given that the gap between the benefits of well-designed type systems and annotation burden places on human developers, automating type annotations is an open line of research \cite{10.1145/3238147.3238173}.
 
 \section{Template Overview}
 As noted in the introduction, the ``\verb|acmart|'' document class can
