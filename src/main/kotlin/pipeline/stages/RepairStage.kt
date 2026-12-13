@@ -1116,14 +1116,14 @@ internal fun repairCastRule(policy: CastPolicy): String = when (policy) {
         "- Casts are a last resort: first change method-body logic so the qualifier\n" +
             "  follows from the code. A diagnostic's `required` type is what the checker\n" +
             "  could not prove, not evidence that the expression satisfies it. Use a cast\n" +
-            "  only to restate a fact established by an earlier check in the same method; a\n" +
-            "  cast that merely changes the qualifier on an already-typed value is an\n" +
-            "  unchecked assertion, not a repair. If you find yourself adding casts at\n" +
-            "  several call sites to clear a batch of diagnostics, stop — casts are not a\n" +
-            "  general repair strategy. If the fact is not established or a `cast.unsafe`\n" +
-            "  warning appears, revert the cast and leave the diagnostic unresolved.\n" +
-            "  Suppressions, `@AssumeAssertion`, and edits to declarations, tests, or\n" +
-            "  build files remain forbidden."
+            "  only to restate a fact established by an earlier check or a trust-boundary\n" +
+            "  invariant in the same method; a cast that merely changes the qualifier on an\n" +
+            "  already-typed value at a call site is an unchecked assertion, not a repair.\n" +
+            "  If you find yourself adding casts at several call sites to clear a batch of\n" +
+            "  diagnostics, stop — casts are not a general repair strategy. If the fact is\n" +
+            "  not established, revert the cast and leave the diagnostic unresolved.\n" +
+            "  Suppressions, `@AssumeAssertion`, and edits to declarations, tests, or build\n" +
+            "  files remain forbidden."
 }
 
 /**

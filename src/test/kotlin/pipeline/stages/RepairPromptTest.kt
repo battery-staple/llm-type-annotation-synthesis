@@ -143,9 +143,10 @@ class RepairPromptTest {
     fun `allowed cast rule requires an established fact and a stop rule`() {
         val prompt = render(LocalAnnotationPolicy.ALLOWED, CastPolicy.ALLOWED)
         assertTrue("not evidence that the expression satisfies it" in prompt.normalized(), prompt)
+        assertTrue("trust-boundary invariant" in prompt.normalized(), prompt)
         assertTrue("unchecked assertion, not a repair" in prompt.normalized(), prompt)
         assertTrue("several call sites" in prompt.normalized(), prompt)
-        assertTrue("`cast.unsafe`" in prompt, prompt)
+        assertFalse("`cast.unsafe`" in prompt, prompt)
     }
 
     @Test
