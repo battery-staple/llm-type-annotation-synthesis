@@ -9,7 +9,15 @@
     runs: [],
     selectedRunId: null,
     runDetail: null,
+    // Run-detail loads are serialized: a generation token and an AbortController
+    // keep a slow response for a previous click from overwriting the current one.
+    selectRunRequest: 0,
+    selectRunAbort: null,
+    detailLoading: false,
+    detailError: null,
     compareRunDetail: null,
+    logRequest: 0,
+    compareRequest: 0,
     activeRunTab: "stages",
     selectedStepName: null,
     selectedStepId: null,
@@ -1212,9 +1220,17 @@
    * final state is known, put the previous URL back on that entry and push the
    * new URL. Back then lands on the exact state that was shown before the click.
    */
+  let navigationSeq = 0;
+
   async function navigate(mutate) {
+    const seq = ++navigationSeq;
     const before = buildUrlHash();
-    await mutate();
+    const result = await mutate();
+    // A run selection that was superseded by a newer click already wrote its
+    // own URL; pushing this one would add a duplicate/history entry for a view
+    // the user never saw. The sequence also collapses rapid repeat clicks on
+    // the same run into a single history entry.
+    if (result === false || seq !== navigationSeq) return;
     const after = buildUrlHash();
     if (after === before) return;
     history.replaceState(null, "", before);
@@ -1342,8 +1358,8 @@
     }
   }
 
-  async function apiGet(url) {
-    const res = await fetch(url);
+  async function apiGet(url, signal) {
+    const res = await fetch(url, signal ? { signal } : undefined);
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
     return data;
@@ -1777,23 +1793,113 @@
       el.addEventListener("click", () => navigate(async () => {
         if (state.viewMode !== "inspector") setViewMode("inspector");
         const runId = el.dataset.runId;
-        await selectRun(runId, false);
+        const selected = await selectRun(runId, false);
         [...listEl.querySelectorAll(".run-card")]
           .find((card) => card.dataset.runId === runId)
           ?.focus();
+        return selected;
       }));
     });
   }
 
   // ---- Run Selection & Header ----
+  const DETAIL_PANES = ["stageStepper", "stageTabContent", "configContent", "logContent"];
+  const DETAIL_LOADING_HTML = `<div class="detail-loading"><span class="spinner" aria-hidden="true"></span> Loading full run details…</div>`;
+
+  function setEmptyStateLoading(loading) {
+    if (!$("emptyStateIdle")) return;
+    $("emptyStateIdle").classList.toggle("hidden", loading);
+    $("emptyStateLoading").classList.toggle("hidden", !loading);
+    $("emptyStateError").classList.add("hidden");
+  }
+
+  function setEmptyStateError(message) {
+    if (!$("emptyStateError")) return;
+    $("emptyStateIdle").classList.add("hidden");
+    $("emptyStateLoading").classList.add("hidden");
+    $("emptyStateErrorText").textContent = message || "Unknown error";
+    $("emptyStateError").classList.remove("hidden");
+  }
+
+  function showDetailPending() {
+    // Never leave the previous run's staged DOM on screen while another run's
+    // detail is in flight.
+    for (const id of DETAIL_PANES) {
+      const el = $(id);
+      if (el) el.innerHTML = DETAIL_LOADING_HTML;
+    }
+  }
+
+  /**
+   * Select a run and load its full detail. Returns false when a newer selection
+   * superseded this one, so navigate() can avoid pushing a stale history entry.
+   */
   async function selectRun(runId, preserveStageAndTab = false) {
+    // One selection owns the detail pane at a time. Abort the previous fetch and
+    // invalidate its result so a slow response cannot overwrite this selection.
+    const requestId = ++state.selectRunRequest;
+    if (state.selectRunAbort) state.selectRunAbort.abort();
+    const controller = new AbortController();
+    state.selectRunAbort = controller;
+
+    const sameRun = state.selectedRunId === runId;
     state.selectedRunId = runId;
     state.highlightedBatchId = null;
-    renderRunsList();
+    if (!sameRun) {
+      // A live refresh re-selects the *current* run; keep its log and config
+      // comparison instead of silently dropping them.
+      state.logText = null;
+      state.compareRunDetail = null;
+      state.logRequest++;
+      state.compareRequest++;
+    }
+    state.detailError = null;
 
-    const detail = await apiGet(`/api/runs/${encodeURIComponent(runId)}`);
+    // The sidebar already holds the run's summary row. Render the header from it
+    // immediately (token/outcome helpers tolerate the smaller shape), then fill
+    // in the heavier detail — artifacts, transcripts, git diff — when it arrives.
+    const listRow = state.runs.find((r) => r.run_id === runId) || null;
+    state.runDetail = listRow;
+    state.detailLoading = true;
+    renderRunsList();
+    syncViewVisibility();
+    if (listRow) {
+      renderRunHeader();
+      const badge = document.createElement("span");
+      badge.className = "badge badge-blue detail-loading-badge";
+      badge.textContent = "Loading full details…";
+      $("hdrMetrics").prepend(badge);
+    } else {
+      // A run reached by direct URL may not be in the list yet.
+      setEmptyStateLoading(true);
+    }
+    showDetailPending();
+    updateHiddenRunBanner(getFilteredRuns());
+
+    let detail;
+    try {
+      detail = await apiGet(`/api/runs/${encodeURIComponent(runId)}`, controller.signal);
+    } catch (err) {
+      if (err?.name === "AbortError" || requestId !== state.selectRunRequest) {
+        // A live refresh may re-select the *same* run while its first load is
+        // in flight; that click still changed the URL and must be recorded.
+        return state.selectedRunId === runId;
+      }
+      state.detailLoading = false;
+      state.detailError = err?.message || "Unknown error";
+      // Drop the provisional row too: rendering the full stage view from a
+      // summary-only row would be wrong, and the failure must be visible.
+      state.runDetail = null;
+      syncViewVisibility();
+      setEmptyStateError(state.detailError);
+      return true;
+    }
+    if (requestId !== state.selectRunRequest) {
+      return state.selectedRunId === runId; // stale response
+    }
+    state.selectRunAbort = null;
+    state.detailLoading = false;
     state.runDetail = detail;
-    state.logText = null;
 
     if (!preserveStageAndTab) {
       state.activeRunTab = "stages";
@@ -1813,11 +1919,14 @@
     // Do not unhide the inspector unconditionally: Live refreshes re-select the
     // current run while the Matrix tab is active, which used to reveal both panes.
     syncViewVisibility();
+    setEmptyStateLoading(false);
 
     renderRunHeader();
     populateCompareDropdown();
+    if (!sameRun) $("configCompareSelect").value = "";
     switchRunTab(state.activeRunTab);
     updateHiddenRunBanner(getFilteredRuns());
+    return true;
   }
 
   function renderRunHeader() {
@@ -1964,6 +2073,14 @@
     $("runTabStages").classList.toggle("hidden", tabName !== "stages");
     $("runTabConfig").classList.toggle("hidden", tabName !== "config");
     $("runTabLog").classList.toggle("hidden", tabName !== "log");
+
+    // Tab clicks during a pending detail load must not render the provisional
+    // sidebar row through the full stage renderer (its steps are only summaries).
+    if (state.detailLoading || !state.runDetail) {
+      showDetailPending();
+      updateCompactChrome();
+      return;
+    }
 
     if (tabName === "stages") {
       renderStageStepper();
@@ -3895,13 +4012,24 @@
   // ---- Run Log Tab ----
   async function loadAndRenderLog() {
     const r = state.runDetail;
-    if (!r) return;
+    if (!r || state.detailLoading) return;
     if (!r.log_available) {
       $("logContent").textContent = "No per-run log file found on disk for this run.";
       return;
     }
     if (state.logText === null) {
-      const data = await apiGet(`/api/runs/${encodeURIComponent(r.run_id)}/log`);
+      const runId = r.run_id;
+      const requestId = ++state.logRequest;
+      let data;
+      try {
+        data = await apiGet(`/api/runs/${encodeURIComponent(runId)}/log`);
+      } catch (err) {
+        if (requestId !== state.logRequest) return;
+        $("logContent").textContent = `Failed to load log: ${err.message}`;
+        return;
+      }
+      // A different run may have been selected while the log was in flight.
+      if (requestId !== state.logRequest || state.selectedRunId !== runId) return;
       state.logText = data.content || "";
     }
     renderLogLines();
@@ -4195,7 +4323,8 @@
     setViewMode("inspector");
     state.activeRunTab = "stages";
     state.activeStageTab = "overview";
-    await selectRun(runId, true);
+    const selected = await selectRun(runId, true);
+    if (selected === false) return false;
     if (stageName && state.runDetail) {
       const matching = (state.runDetail.steps || []).filter((s) => s.step_name === stageName);
       const latest = matching[matching.length - 1];
@@ -4207,6 +4336,7 @@
       }
     }
     saveUrlState();
+    return true;
   }
 
   function renderMatrixCell(run, stageName) {
@@ -4767,7 +4897,21 @@
 
     $("configCompareSelect").addEventListener("change", async (e) => {
       const otherId = e.target.value;
-      state.compareRunDetail = otherId ? await apiGet(`/api/runs/${encodeURIComponent(otherId)}`) : null;
+      const requestId = ++state.compareRequest;
+      if (!otherId) {
+        state.compareRunDetail = null;
+        renderConfigTab();
+        return;
+      }
+      try {
+        const detail = await apiGet(`/api/runs/${encodeURIComponent(otherId)}`);
+        // A newer selection (or "None") may have invalidated this comparison.
+        if (requestId !== state.compareRequest) return;
+        state.compareRunDetail = detail;
+      } catch (err) {
+        if (requestId !== state.compareRequest) return;
+        state.compareRunDetail = null;
+      }
       renderConfigTab();
     });
 

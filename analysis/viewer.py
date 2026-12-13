@@ -966,30 +966,80 @@ def base_commit_for_run(run_row: dict[str, Any], repo: Path | None) -> str | Non
     return str(commit) if commit else None
 
 
+class _CommitDiffUnavailable(Exception):
+    """Transient git failure; must not be memoized as "no diff available"."""
+
+
+@lru_cache(maxsize=128)
+def _commit_diff_for_run_cached(
+    commit: str,
+    parent: str,
+    git_url: str,
+    repo_name: str,
+    config_snapshot_json: str,
+) -> str | None:
+    """Hashable-argument core of ``commit_diff_for_run``.
+
+    The key carries the commit, its parent and everything that identifies the
+    repository (git URL, repo name, and the serialized config snapshot holding
+    ``paths.eval_repos_dir``), so a diff is never reused across different
+    repos/configs. The git diff (up to a 60s subprocess) runs at most once per
+    combination.
+    """
+    config_snapshot = safe_json_loads(config_snapshot_json, {}) or {}
+    paths_config = config_snapshot.get("paths") or {}
+    eval_repos_dir = Path(paths_config.get("eval_repos_dir") or REPO_ROOT / "eval-repos")
+    if not eval_repos_dir.is_dir():
+        eval_repos_dir = REPO_ROOT / "eval-repos"
+    # Only the identifying fields are needed by find_repo_for_commit /
+    # base_commit_for_run. commit_hash is required for the empty-parent path,
+    # where C-1 is derived from git via `git rev-parse <commit>^`.
+    run_row = {
+        "commit_hash": commit,
+        "git_url": git_url,
+        "repo_name": repo_name,
+        "parent_commit": parent,
+    }
+    repo = find_repo_for_commit(run_row, eval_repos_dir, commit)
+    if repo is None:
+        return None
+    base = base_commit_for_run(run_row, repo)
+    if not base or base == commit:
+        return None
+    code, output = run_git(
+        ["git", "-C", str(repo), "diff", "--no-color", "--binary", f"{base}..{commit}"],
+        timeout=60,
+    )
+    if code != 0 or not output.strip():
+        # A timeout or a busy git process is not a permanent "no diff"; raising
+        # keeps lru_cache from freezing that failure for the server's lifetime.
+        raise _CommitDiffUnavailable()
+    return output
+
+
 def commit_diff_for_run(run_row: dict[str, Any]) -> str | None:
     """Full C-1..C diff computed on demand for older triage bundles.
 
     Bundles published before `commit.diff` was recorded only carry the test-only
     patch. The commit hashes and source repository are in the DB, so the viewer
-    can reconstruct the complete diff without re-running the pipeline.
+    can reconstruct the complete diff without re-running the pipeline. Results
+    are memoized by the cached helper below (see ``_commit_diff_for_run_cached``).
     """
     config_snapshot = safe_json_loads(run_row.get("config_snapshot"), {}) or {}
-    paths_config = config_snapshot.get("paths") or {}
-    eval_repos_dir = Path(paths_config.get("eval_repos_dir") or REPO_ROOT / "eval-repos")
-    if not eval_repos_dir.is_dir():
-        eval_repos_dir = REPO_ROOT / "eval-repos"
-    commit = str(run_row.get("commit_hash") or "")
-    repo = find_repo_for_commit(run_row, eval_repos_dir, commit)
-    if repo is None:
+    try:
+        config_key = json.dumps(config_snapshot, sort_keys=True, separators=(",", ":"), default=str)
+    except (TypeError, ValueError):
+        config_key = repr(config_snapshot)  # unusual dict keys must not break the request
+    try:
+        return _commit_diff_for_run_cached(
+            str(run_row.get("commit_hash") or ""),
+            str(run_row.get("parent_commit") or ""),
+            str(run_row.get("git_url") or ""),
+            str(run_row.get("repo_name") or ""),
+            config_key,
+        )
+    except _CommitDiffUnavailable:
         return None
-    parent = base_commit_for_run(run_row, repo)
-    if not parent or parent == commit:
-        return None
-    code, output = run_git(
-        ["git", "-C", str(repo), "diff", "--no-color", "--binary", f"{parent}..{commit}"],
-        timeout=60,
-    )
-    return output if code == 0 and output.strip() else None
 
 
 def worktree_source_file(run_id: str, step_name: str, file_path: str) -> Path | None:
@@ -1714,6 +1764,86 @@ def fetch_run_detail(
         return run
 
 
+# Short-lived cache for complete run-detail payloads. Repeated clicks on the
+# same run used to re-run dozens of SQLite queries plus per-step file reads and
+# a potentially 60s retroactive git diff; this keeps that work to once per key.
+RUN_DETAIL_CACHE_TTL_SECONDS = 2.0
+RUN_DETAIL_CACHE_MAXSIZE = 32
+
+
+class _RunDetailNotFound(Exception):
+    """Internal signal that no payload was produced (never cached by lru_cache)."""
+
+
+def _run_detail_fingerprint(db_path: Path) -> tuple[int, int, int]:
+    """Build the DB-change part of the run-detail cache key.
+
+    The pipeline DB runs in WAL mode: writes land in the ``-wal`` file and do
+    not bump the main DB file's mtime until a checkpoint (the /api/health
+    handler above uses the same two-file check). Both mtimes must be in the
+    key, otherwise newly committed steps/status changes would keep serving a
+    stale payload. The coarse monotonic bucket bounds staleness to ~2s for
+    changes that do not touch either mtime (e.g. live log/transcript files).
+    """
+    mtimes: list[int] = []
+    for candidate in (db_path, Path(f"{db_path}-wal")):
+        try:
+            mtimes.append(candidate.stat().st_mtime_ns)
+        except OSError:
+            mtimes.append(0)
+    bucket = int(time.monotonic() / RUN_DETAIL_CACHE_TTL_SECONDS)
+    return (mtimes[0], mtimes[1], bucket)
+
+
+@lru_cache(maxsize=RUN_DETAIL_CACHE_MAXSIZE)
+def _fetch_run_detail_cached(
+    db_path: str,
+    cache_dir: str,
+    logs_dir: str,
+    transcripts_dir: str,
+    run_id: str,
+    fingerprint: tuple[int, int, int],
+) -> dict[str, Any]:
+    """lru_cache is thread-safe and bounded; it does not cache exceptions, so
+    raising on a miss keeps 404/error results out of the cache."""
+    detail = fetch_run_detail(
+        Path(db_path),
+        Path(cache_dir),
+        Path(logs_dir),
+        run_id,
+        Path(transcripts_dir) if transcripts_dir else None,
+    )
+    if detail is None:
+        raise _RunDetailNotFound()
+    return detail
+
+
+def run_detail_for_request(
+    db_path: Path,
+    cache_dir: Path,
+    logs_dir: Path,
+    run_id: str,
+    transcripts_dir: Path | None = None,
+) -> dict[str, Any] | None:
+    """Cached entry point used by ``/api/runs/<id>``.
+
+    Keyed by all path inputs, the run id, and the DB/WAL fingerprint plus a
+    short time bucket. The payload can never be older than the bucket (~2s),
+    which keeps actively-running runs and newly added steps fresh.
+    """
+    try:
+        return _fetch_run_detail_cached(
+            str(db_path),
+            str(cache_dir),
+            str(logs_dir),
+            str(transcripts_dir) if transcripts_dir is not None else "",
+            run_id,
+            _run_detail_fingerprint(db_path),
+        )
+    except _RunDetailNotFound:
+        return None
+
+
 def pid_alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
@@ -2045,7 +2175,7 @@ class ViewerHandler(BaseHTTPRequestHandler):
                 parts = [unquote(p) for p in path[len("/api/runs/"):].split("/") if p]
                 if len(parts) == 1:
                     run_id = parts[0]
-                    detail = fetch_run_detail(
+                    detail = run_detail_for_request(
                         self.db_path, self.cache_dir, self.logs_dir, run_id, self.transcripts_dir
                     )
                     if detail is None:

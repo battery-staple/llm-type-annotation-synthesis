@@ -48,9 +48,16 @@
       <section id="matrixView" class="matrix-view hidden"></section>
 
       <div id="emptyState" class="empty-state">
-        <div class="empty-card">
+        <div id="emptyStateIdle" class="empty-card">
           <h2>Select a pipeline run</h2>
           <p>Choose an evaluation run from the sidebar to inspect its stages, patches, agent transcripts, diagnostics, tests, and configuration.</p>
+        </div>
+        <div id="emptyStateLoading" class="empty-card hidden">
+          <div class="detail-loading"><span class="spinner" aria-hidden="true"></span> Loading run details…</div>
+        </div>
+        <div id="emptyStateError" class="empty-card hidden">
+          <h2>Could not load run</h2>
+          <p id="emptyStateErrorText" class="detail-error"></p>
         </div>
       </div>
 

@@ -569,6 +569,35 @@ code, pre {
   margin-bottom: 0;
 }
 
+/* Shown while a run's full detail is being fetched. The sidebar row already
+   renders the header, so only the heavy panes need a pending state. */
+.detail-loading,
+.detail-error {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 18px;
+  color: var(--text-muted);
+}
+
+.detail-error {
+  color: var(--red, #f85149);
+}
+
+.spinner {
+  width: 14px;
+  height: 14px;
+  flex: 0 0 auto;
+  border: 2px solid var(--border);
+  border-top-color: var(--accent, #58a6ff);
+  border-radius: 50%;
+  animation: detail-spin 0.8s linear infinite;
+}
+
+@keyframes detail-spin {
+  to { transform: rotate(360deg); }
+}
+
 .run-view {
   display: flex;
   flex-direction: column;
