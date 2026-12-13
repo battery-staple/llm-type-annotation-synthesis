@@ -344,7 +344,7 @@ class GradleBuildRunner(
             "--no-build-cache" in args || "--build-cache" in args
         ) emptyList() else listOf("--build-cache")
         val spec = ExecSpec(
-            command = args + cacheArgs + extraGradleArgs + backendArgs,
+            command = args + cacheArgs + "-Dorg.gradle.daemon.idletimeout=180000" + extraGradleArgs + backendArgs,
             cwd = worktreeDir.absoluteFile,
             environment = env,
             mounts = buildMounts(worktreeDir, args, env, writableDirs),

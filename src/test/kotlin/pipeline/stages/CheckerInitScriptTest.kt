@@ -205,8 +205,8 @@ class CheckerInitScriptTest {
             assertContains(checkerScript, "COUNT_DIR=\"\$SCRIPT_DIR/../.checker-invocations\"")
             assertContains(checkerScript, "exec > >(python3 \"\$SCRIPT_DIR/../.pipeline-init/redact-checker-output.py\" --token '[REDACTED]') 2>&1")
             assertFalse("flock" in checkerScript || "@@" in checkerScript, checkerScript)
-            assertTrue(checkerScript.trimEnd().endsWith("--init-script \"\$SCRIPT_DIR/../.pipeline-init/checker.init.gradle\" --build-cache"), checkerScript)
-            assertTrue(compileScript.trimEnd().endsWith("--init-script \"\$SCRIPT_DIR/../.pipeline-init/checker.init.gradle\" --console=plain --build-cache"), compileScript)
+            assertTrue(checkerScript.trimEnd().endsWith("--init-script \"\$SCRIPT_DIR/../.pipeline-init/checker.init.gradle\" --build-cache -Dorg.gradle.daemon.idletimeout=180000"), checkerScript)
+            assertTrue(compileScript.trimEnd().endsWith("--init-script \"\$SCRIPT_DIR/../.pipeline-init/checker.init.gradle\" --console=plain --build-cache -Dorg.gradle.daemon.idletimeout=180000"), compileScript)
             listOf(checkerScript, compileScript).forEach { script ->
                 assertFalse("JAVA_HOME" in script || "--offline" in script || "/gradle-ro" in script, script)
                 assertContains(script, "export CHECKERFRAMEWORK_HOME=\"${ctx.config.environment.checkerFrameworkHome}\"")
@@ -240,10 +240,10 @@ class CheckerInitScriptTest {
             assertContains(checkerScript, "COUNT_DIR=\"/state/checker-invocations\"")
             assertContains(
                 checkerScript,
-                "exec \"./gradlew\" :core:checkerPass --init-script \"/harness/checker.init.gradle\" --build-cache '--offline' " +
+                "exec \"./gradlew\" :core:checkerPass --init-script \"/harness/checker.init.gradle\" --build-cache -Dorg.gradle.daemon.idletimeout=180000 '--offline' " +
                     "'-Porg.gradle.java.installations.paths=/opt/java/17,/opt/java/21'"
             )
-            assertContains(compileScript, "--init-script \"/harness/checker.init.gradle\" --console=plain --build-cache '--offline'")
+            assertContains(compileScript, "--init-script \"/harness/checker.init.gradle\" --console=plain --build-cache -Dorg.gradle.daemon.idletimeout=180000 '--offline'")
             assertContains(checkerScript, "exec > >(/usr/bin/python3 -I /harness/redact-checker-output.py --token '[REDACTED]') 2>&1")
             assertFalse("../" in checkerScript || "../" in compileScript, "a container helper has nothing beside its workspace")
             // Waiting for a slot comes after the budget check and before the run is counted.

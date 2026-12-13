@@ -1015,7 +1015,7 @@ internal fun writeRunCheckerScript(
         echo $((${'$'}COUNT + 1)) > "${'$'}COUNT_FILE"
         $HARNESS_ENV_PLACEHOLDER
         exec > >(${layout.redactCommand} --token '[REDACTED]') 2>&1
-        exec "${ctx.build.wrapperExecutable}" ${qualifiedTask(ctx.build, ctx.build.checkerTask)} --init-script "${layout.initScript}" --build-cache${agentGradleArgs(layout)}
+        exec "${ctx.build.wrapperExecutable}" ${qualifiedTask(ctx.build, ctx.build.checkerTask)} --init-script "${layout.initScript}" --build-cache -Dorg.gradle.daemon.idletimeout=180000${agentGradleArgs(layout)}
         """.trimIndent()
             .replace("$CHECKER_SLOT_PLACEHOLDER\n", layout.checkerSlotPrelude.ifBlank { null }?.plus("\n").orEmpty())
             .replace(HARNESS_ENV_PLACEHOLDER, harnessEnvExports(checker, ctx, layout)),

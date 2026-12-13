@@ -281,7 +281,7 @@ class RepairStageTest {
             writeRunCheckerScript(workspace, checker(root), ctx)
 
             val script = workspace.resolve("run-checker.sh").readText()
-            val execLine = "exec \"./gradlew\" :core:checkerPass --init-script \"\$SCRIPT_DIR/../.pipeline-init/checker.init.gradle\" --build-cache"
+            val execLine = "exec \"./gradlew\" :core:checkerPass --init-script \"\$SCRIPT_DIR/../.pipeline-init/checker.init.gradle\" --build-cache -Dorg.gradle.daemon.idletimeout=180000"
             assertTrue(script.contains(execLine), script)
             assertTrue(script.trimEnd().endsWith(execLine), script)
             val redirect = "exec > >(python3 \"\$SCRIPT_DIR/../.pipeline-init/redact-checker-output.py\" --token '[REDACTED]') 2>&1"
