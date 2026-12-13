@@ -627,4 +627,166 @@ class DiffAwareAstGuardTest {
             "expected SIGNATURE_TAMPERING, got: ${result.violations}"
         )
     }
+
+    @Test
+    fun `static and instance initializer body edits pass`() {
+        val base = """
+            package com.example;
+
+            public class InitFoo {
+                static int x;
+                int y;
+
+                static {
+                    x = 1;
+                }
+
+                {
+                    y = 2;
+                }
+            }
+        """.trimIndent()
+        val dir = GitRepos.tempDir("diffaware-init")
+        GitRepos.init(dir, mapOf(fooPath to base, testPath to baselineTest))
+
+        modify(dir, fooPath, """
+            package com.example;
+
+            public class InitFoo {
+                static int x;
+                int y;
+
+                static {
+                    x = 10 + 1;
+                }
+
+                {
+                    y = x + 2;
+                }
+            }
+        """.trimIndent())
+
+        val result = DiffAwareAstGuard.validate(
+            dir, mainChange(dir), "HEAD", LocalAnnotationPolicy.FROZEN
+        )
+        assertTrue(result.valid, "initializer body edits must pass, got: ${result.violations}")
+    }
+
+    @Test
+    fun `field initializer expression edit passes while field type change is rejected`() {
+        val base = """
+            package com.example;
+
+            import java.util.function.Supplier;
+
+            public class FieldFoo {
+                @SuppressWarnings("rawtypes")
+                static final Supplier S = () -> "a";
+            }
+        """.trimIndent()
+        val dir = GitRepos.tempDir("diffaware-field-init")
+        GitRepos.init(dir, mapOf(fooPath to base, testPath to baselineTest))
+
+        modify(dir, fooPath, """
+            package com.example;
+
+            import java.util.function.Supplier;
+
+            public class FieldFoo {
+                @SuppressWarnings("rawtypes")
+                static final Supplier S = (Supplier<String>) () -> "a";
+            }
+        """.trimIndent())
+
+        val rhsEdit = DiffAwareAstGuard.validate(
+            dir, mainChange(dir), "HEAD", LocalAnnotationPolicy.FROZEN
+        )
+        assertTrue(rhsEdit.valid, "field initializer RHS edit must pass, got: ${rhsEdit.violations}")
+
+        modify(dir, fooPath, """
+            package com.example;
+
+            import java.util.function.Supplier;
+
+            public class FieldFoo {
+                @SuppressWarnings("rawtypes")
+                static final Object S = () -> "a";
+            }
+        """.trimIndent())
+
+        val typeChange = DiffAwareAstGuard.validate(
+            dir, mainChange(dir), "HEAD", LocalAnnotationPolicy.FROZEN
+        )
+        assertTrue(!typeChange.valid, "field declared type change must be rejected")
+        val sigViolation = typeChange.violations.firstOrNull { it.guardType == "signature_guard" }
+        assertTrue(sigViolation != null, "expected signature_guard violation, got: ${typeChange.violations}")
+        assertTrue(
+            sigViolation.message.contains("field:FieldFoo.S"),
+            "violation should name the changed field, got: ${sigViolation.message}"
+        )
+        assertTrue(sigViolation.line != null, "violation should include a line number")
+    }
+
+    @Test
+    fun `comment edits on declarations pass`() {
+        val dir = repo()
+        modify(dir, fooPath, """
+            package com.example;
+
+            /** Added class javadoc. */
+            public class Foo {
+                // Added method comment
+                public String greet(String name) {
+                    return "hello " + name;
+                }
+
+                public Object identity(Object y) {
+                    Object x = y;
+                    return x;
+                }
+            }
+        """.trimIndent())
+
+        val result = DiffAwareAstGuard.validate(
+            dir, mainChange(dir), "HEAD", LocalAnnotationPolicy.FROZEN
+        )
+        assertTrue(result.valid, "comment edits must pass, got: ${result.violations}")
+    }
+
+    @Test
+    fun `anti-cheat guards still fire inside static initializer blocks`() {
+        val base = """
+            package com.example;
+
+            public class StaticCheat {
+                static Object x;
+                static {
+                    x = "ok";
+                }
+            }
+        """.trimIndent()
+        val dir = GitRepos.tempDir("diffaware-static-cheat")
+        GitRepos.init(dir, mapOf(fooPath to base, testPath to baselineTest))
+
+        modify(dir, fooPath, """
+            package com.example;
+
+            public class StaticCheat {
+                static Object x;
+                static {
+                    x = NullnessUtil.castNonNull("ok");
+                }
+            }
+        """.trimIndent())
+
+        val result = DiffAwareAstGuard.validate(
+            dir, mainChange(dir), "HEAD", LocalAnnotationPolicy.FROZEN
+        )
+        assertTrue(!result.valid, "castNonNull inside static block must still be rejected")
+        assertTrue(
+            result.violations.any { it.category == GuardrailViolationCategory.CAST },
+            "expected CAST violation, got: ${result.violations}"
+        )
+    }
 }
+

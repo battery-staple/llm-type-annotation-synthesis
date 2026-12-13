@@ -507,22 +507,25 @@ object DiffAwareAstGuard {
         val baseDigest = declarationDigest(baseline, appAddedAnnotationNames)
         val modDigest = declarationDigest(modified, appAddedAnnotationNames)
         if (baseDigest != modDigest) {
+            val (line, detail) = describeDeclarationDiff(baseline, modified, appAddedAnnotationNames)
             violations += RepairViolation(
                 GuardrailViolationCategory.SIGNATURE_TAMPERING, "signature_guard",
-                relPath, null,
-                "Declaration digest differs from the annotated baseline " +
-                    "(header, signature, throws, type-parameter, field-initializer, " +
-                    "or static/instance-initializer change)"
+                relPath, line,
+                if (detail != null) {
+                    "Declaration digest differs from the annotated baseline: $detail"
+                } else {
+                    "Declaration digest differs from the annotated baseline " +
+                        "(package, type header, signature, throws, type-parameter, or field-declaration change)"
+                }
             )
         }
     }
 
     /**
-     * Normalized declaration digest. Method and constructor bodies are removed;
-     * field initializers and static/instance initializer blocks are kept.
-     * Imports are stripped so import edits and ordering never affect the
-     * digest. Anonymous class headers remain (their method bodies are removed
-     * like any other).
+     * Normalized declaration digest. Method, constructor, and static/instance
+     * initializer bodies are removed, field initializer expressions are removed,
+     * and comments and imports are stripped so body, comment, and import edits
+     * never affect the digest.
      *
      * Annotations whose simple name is in [appAddedAnnotationNames] are removed
      * from both sides first, so repair may remove or rewrite annotations that
@@ -531,8 +534,15 @@ object DiffAwareAstGuard {
     internal fun declarationDigest(
         cu: CompilationUnit,
         appAddedAnnotationNames: Set<String> = emptySet()
-    ): String {
+    ): String = normalize(strippedForDigest(cu, appAddedAnnotationNames).toString())
+
+    private fun strippedForDigest(
+        cu: CompilationUnit,
+        appAddedAnnotationNames: Set<String>
+    ): CompilationUnit {
         val copy = cu.clone()
+        copy.allComments.forEach { it.remove() }
+        copy.removeComment()
         if (appAddedAnnotationNames.isNotEmpty()) {
             copy.findAll(AnnotationExpr::class.java)
                 .filter { simpleAnnotationName(it.toString()) in appAddedAnnotationNames }
@@ -548,7 +558,76 @@ object DiffAwareAstGuard {
         copy.findAll(CompactConstructorDeclaration::class.java).forEach { ctor ->
             ctor.setBody(BlockStmt())
         }
-        return normalize(copy.toString())
+        copy.findAll(InitializerDeclaration::class.java).forEach { init ->
+            init.setBody(BlockStmt())
+        }
+        copy.findAll(FieldDeclaration::class.java).forEach { field ->
+            field.variables.forEach { it.removeInitializer() }
+        }
+        return copy
+    }
+
+    private fun describeDeclarationDiff(
+        baseline: CompilationUnit,
+        modified: CompilationUnit,
+        appAddedAnnotationNames: Set<String>
+    ): Pair<Int?, String?> {
+        val baseEntries = declarationSignatures(strippedForDigest(baseline, appAddedAnnotationNames))
+        val modEntries = declarationSignatures(strippedForDigest(modified, appAddedAnnotationNames))
+        val diffs = mutableListOf<Pair<Int?, String>>()
+        for ((key, modVal) in modEntries) {
+            val baseVal = baseEntries[key]
+            if (baseVal == null) {
+                diffs += modVal.second to "added $key"
+            } else if (baseVal.first != modVal.first) {
+                diffs += modVal.second to "modified $key"
+            }
+        }
+        for (key in baseEntries.keys) {
+            if (key !in modEntries) {
+                diffs += null to "removed $key"
+            }
+        }
+        if (diffs.isEmpty()) return null to null
+        val firstLine = diffs.firstNotNullOfOrNull { it.first }
+        val summary = diffs.take(3).joinToString(", ") { it.second } +
+            if (diffs.size > 3) " (+${diffs.size - 3} more)" else ""
+        return firstLine to summary
+    }
+
+    private fun declarationSignatures(cu: CompilationUnit): Map<String, Pair<String, Int?>> {
+        val result = linkedMapOf<String, Pair<String, Int?>>()
+        fun record(key: String, node: Node) {
+            val line = node.begin.map { it.line }.orElse(null)
+            result[key] = normalize(node.toString()) to line
+        }
+        cu.packageDeclaration.ifPresent { pkg -> record("package", pkg) }
+        cu.findAll(TypeDeclaration::class.java).forEach { type ->
+            @Suppress("UNCHECKED_CAST")
+            val td = type as TypeDeclaration<*>
+            val header = td.clone()
+            header.members.clear()
+            val line = td.begin.map { it.line }.orElse(null)
+            result["type:${qualifiedPath(td)}"] = normalize(header.toString()) to line
+        }
+        cu.findAll(EnumConstantDeclaration::class.java).forEach { constant ->
+            record("enumconst:${ownerPath(constant)}.${constant.nameAsString}", constant)
+        }
+        cu.findAll(FieldDeclaration::class.java).forEach { field ->
+            field.variables.forEach { variable ->
+                record("field:${ownerPath(field)}.${variable.nameAsString}", field)
+            }
+        }
+        cu.findAll(MethodDeclaration::class.java).forEach { method ->
+            record("method:${ownerPath(method)}.${method.nameAsString}${paramTypes(method)}", method)
+        }
+        cu.findAll(ConstructorDeclaration::class.java).forEach { ctor ->
+            record("ctor:${ownerPath(ctor)}.${ctor.nameAsString}${paramTypes(ctor)}", ctor)
+        }
+        cu.findAll(CompactConstructorDeclaration::class.java).forEach { ctor ->
+            record("ctor:${ownerPath(ctor)}.${ctor.nameAsString}()", ctor)
+        }
+        return result
     }
 
     // --- Guard 4b: certified calls are frozen in the annotated baseline ---
