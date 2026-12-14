@@ -122,17 +122,29 @@ signature edit and is not permitted even if the checker qual jar contains it.
 - Run `./run-checker.sh` before finishing. It invokes the selected checker with
   the project build and is budget-limited to {{max_checker_invocations}}
   invocations.
-- Fix every diagnostic the annotation itself causes (a malformed declaration or
-  a contract the method does not establish). Do not add code, casts,
-  suppressions, or helpers to silence them. Do not weaken a field's semantic
-  type to clear a flow diagnostic: such a diagnostic is expected and useful.
+- Distinguish expected policy diagnostics from malformed annotations:
+  - **Flow/type errors** (`assignment`, `argument`, `return`,
+    `contracts.precondition`, etc.) on existing code that violates the policy
+    are **expected and required** — NEVER remove or weaken annotations on
+    fields, parameters, locals, or sinks to make `./run-checker.sh` pass with 0
+    errors. Do not weaken a field's semantic type to clear a flow diagnostic,
+    and do not add code, casts, suppressions, or helpers to silence them.
+  - Only **malformed-declaration / syntax / override-compatibility errors**
+    (`flowexpr.parse.error`, `override.*`,
+    `contracts.conditional.postcondition.returntype`, etc.) must be fixed.
 - `@RequiresQualifier`, `@EnsuresQualifier`, and `@EnsuresQualifierIf` refer to
-  parameters as `#1`, `#2`, ... and to fields as `this.field`. `result` is valid
-  only in a non-void method's postcondition.
+  parameters as `#1`, `#2`, ... and to fields as `this.field`. `result`/`#result`
+  is NOT a valid Checker Framework contract expression (`flowexpr.parse.error`)
+  — to qualify a return value, place the type-use annotation directly on the
+  method's return type.
 - `@EnsuresQualifier` is a proof obligation, not a cast: the method must
-  establish the qualifier on that expression. If it does not, remove the
-  contract.
-- `@EnsuresQualifierIf` must hold on every path that returns the stated result.
+  establish the qualifier on that field or parameter expression. If it does
+  not, remove the contract.
+- `@EnsuresQualifierIf` is valid ONLY on `boolean`-returning methods (never
+  constructors or non-boolean methods), where `result = true|false` is the
+  method's boolean return value and `expression` is a field or parameter (`#1`,
+  `this.field`; never the return value). It must hold on every path that
+  returns the stated result.
 
 ## Verification
 

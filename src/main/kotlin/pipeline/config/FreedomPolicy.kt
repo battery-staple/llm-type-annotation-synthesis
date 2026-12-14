@@ -152,11 +152,15 @@ object FeatureCatalog {
             ruleText = "- @EnsuresQualifier postconditions are declarative: do not emit application source or " +
                 "attach contracts to qualifier declarations during synthesis. In `placement_guide.md`, record " +
                 "the target with a generic description (no repository symbols) together with the target method " +
-                "or constructor signature and that the contract applies to the return value. " +
-                "The application stage applies the recorded contract to that declaration.",
+                "or constructor signature and the exact field or parameter expression (`this.field`, `#1`, ...) " +
+                "the postcondition establishes — NEVER the return value (`result`/`#result` is invalid and causes " +
+                "`flowexpr.parse.error`; return-value qualifiers must be placed directly as type-use annotations on " +
+                "the return type). The application stage applies the recorded contract to that declaration.",
             applicationRuleText = "- @EnsuresQualifier postconditions: the placement policy gives each target " +
-                "method or constructor signature, with the contract applying to the return value. " +
-                "Add the contract to that declaration.",
+                "method or constructor signature and the field or parameter expression (`this.field`, `#1`, ...) " +
+                "that the method establishes on exit — NEVER the return value (`result`/`#result` causes " +
+                "`flowexpr.parse.error`; return-value qualifiers must be placed directly as type-use annotations on " +
+                "the return type). Add the contract to that declaration.",
             validatorRuleId = "contract.ensures_qualifier",
             nameHints = listOf("org.checkerframework.framework.qual.EnsuresQualifier")
         ),
@@ -169,12 +173,17 @@ object FeatureCatalog {
             ruleText = "- @EnsuresQualifierIf conditional postconditions are declarative: do not emit application " +
                 "source or attach contracts to qualifier declarations during synthesis. In `placement_guide.md`, " +
                 "record the target with a generic description (no repository symbols) together with the target " +
-                "method or constructor signature, the return-value position, and the boolean condition and result " +
-                "that determine the conditional outcome. The application stage applies the recorded contract to " +
-                "that declaration.",
-            applicationRuleText = "- @EnsuresQualifierIf conditional postconditions: the placement policy gives " +
-                "each target method or constructor signature, the return-value position, and the boolean result " +
-                "that establishes the qualifier. Add the contract to that declaration.",
+                "`boolean`-returning method signature (valid ONLY on `boolean`-returning methods — NEVER on " +
+                "constructors or non-boolean methods), the `result` (`true` or `false`, representing the method's " +
+                "boolean return value), and the field or parameter `expression` (`this.field`, `#1`, ...; never " +
+                "the return value) that holds when that boolean result is returned. The application stage applies " +
+                "the recorded contract to that declaration.",
+            applicationRuleText = "- @EnsuresQualifierIf conditional postconditions: valid ONLY on " +
+                "`boolean`-returning methods (never constructors or non-boolean methods). The placement policy " +
+                "gives each target `boolean`-returning method signature, the boolean `result` (`true` or `false`, " +
+                "the method's boolean return value), and the field or parameter `expression` (`this.field`, `#1`, " +
+                "...; never the return value) that holds when that result is returned. Add " +
+                "`@EnsuresQualifierIf(result = ..., expression = ..., qualifier = ...)` to that declaration.",
             validatorRuleId = "contract.ensures_qualifier_if",
             nameHints = listOf("org.checkerframework.framework.qual.EnsuresQualifierIf")
         ),

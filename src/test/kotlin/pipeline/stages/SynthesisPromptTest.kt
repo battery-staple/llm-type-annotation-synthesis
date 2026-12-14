@@ -268,6 +268,9 @@ class SynthesisPromptTest {
         assertTrue(level1.contains("In `placement_guide.md`"), level1)
         assertTrue(level1.contains("do not emit application source"), level1)
         assertTrue(level1.contains("The application stage applies"), level1)
+        assertTrue(level1.contains("NEVER the return value"), level1)
+        assertTrue(level1.contains("valid ONLY on `boolean`-returning methods"), level1)
+        assertFalse("return-value position" in level1, level1)
         assertFalse("Declare them as TYPE_USE" in level1, level1)
 
         assertTrue(level2.contains("Declare them as TYPE_USE"), level2)

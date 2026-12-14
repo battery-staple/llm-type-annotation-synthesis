@@ -511,11 +511,24 @@ class FreedomPolicyTest {
             assertTrue(rule.contains("signature"), "$id: $rule")
         }
         assertTrue(FeatureCatalog.require("requires_qualifier").ruleText.contains("parameter position"))
-        assertTrue(FeatureCatalog.require("ensures_qualifier").ruleText.contains("return value"))
-        val conditional = FeatureCatalog.require("ensures_qualifier_if").ruleText
-        assertTrue(conditional.contains("return-value position"), conditional)
-        assertTrue(conditional.contains("conditional outcome"), conditional)
-        assertTrue(conditional.contains("boolean condition"), conditional)
+
+        val ensuresSpec = FeatureCatalog.require("ensures_qualifier")
+        listOf(ensuresSpec.ruleText, checkNotNull(ensuresSpec.applicationRuleText)).forEach { text ->
+            assertTrue(text.contains("field or parameter expression"), text)
+            assertTrue(text.contains("NEVER the return value"), text)
+            assertTrue(text.contains("flowexpr.parse.error"), text)
+            assertTrue(text.contains("type-use annotations on the return type"), text)
+        }
+
+        val conditionalSpec = FeatureCatalog.require("ensures_qualifier_if")
+        listOf(conditionalSpec.ruleText, checkNotNull(conditionalSpec.applicationRuleText)).forEach { text ->
+            assertTrue(text.contains("valid ONLY on `boolean`-returning methods"), text)
+            assertTrue(text.contains("constructors or non-boolean methods"), text)
+            assertTrue(text.contains("field or parameter `expression`"), text)
+            assertTrue(text.contains("never the return value"), text)
+            assertFalse(text.contains("method or constructor signature"), text)
+            assertFalse(text.contains("return-value position"), text)
+        }
     }
 
     @Test
