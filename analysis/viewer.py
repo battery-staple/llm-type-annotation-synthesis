@@ -35,6 +35,7 @@ STAGE_ORDER = [
     "ingestion",
     "preflight",
     "triage",
+    "abstraction",
     "synthesis",
     "application",
     "repair",

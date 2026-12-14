@@ -1,7 +1,7 @@
 (() => {
   "use strict";
 
-  const STAGE_ORDER = ["ingestion", "preflight", "triage", "synthesis", "application", "repair", "verification"];
+  const STAGE_ORDER = ["ingestion", "preflight", "triage", "abstraction", "synthesis", "application", "repair", "verification"];
   const RUN_TABS = ["stages", "config", "log"];
   const STAGE_TABS = ["overview", "patch", "transcript", "diagnostics", "tests", "guardrails"];
   const RUN_DETAIL_CACHE_LIMIT = 16;
