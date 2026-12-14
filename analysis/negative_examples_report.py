@@ -131,7 +131,8 @@ PRE_SYNTHESIS_STAGES = ("ingestion", "preflight", "triage")
 # flaky-test absorption and agent startup retries. They are never the stage's terminal cause; the
 # orchestrator writes its own row when the stage fails. An exhausted startup retry is used only as
 # provider evidence (see classify).
-IN_STAGE_RETRY_CLASSES = ("FlakyTestAbsorbed", "FlakyTestRetryFailed", "AgentStartupTransientFailure")
+IN_STAGE_RETRY_CLASSES = ("FlakyTestAbsorbed", "FlakyTestRetryFailed", "FlakyTestRetryPassedAfterCrash",
+                          "AgentStartupTransientFailure")
 # AbstractionStage's own failure messages (agentStartupFailure, and the no-artifact session failure).
 ABSTRACTION_STARTUP_RE = re.compile(r"^agent exited with code -?\d+", re.IGNORECASE)
 

@@ -516,6 +516,8 @@ class ClassifyTest(unittest.TestCase):
         # A flake absorbed in application, then a crash of repair with no retry or summary: still a crash.
         self.fx.run("a", "x-b1", "failed", failed_stage="repair")
         self.fx.retry("a", "application", "com.example.FlakyTest.flaky", will_retry=1, error_class="FlakyTestAbsorbed")
+        self.fx.retry("a", "application", "com.example.FlakyTest.flaky", will_retry=1,
+                      error_class="FlakyTestRetryPassedAfterCrash")
         self.assertEqual(self.cls("a").bucket, ner.IND_CRASH)
         # A recovered startup blip before a substantive halt does not make the halt a provider failure.
         self.fx.run("b", "x-b2", "failed", failed_stage="application")
