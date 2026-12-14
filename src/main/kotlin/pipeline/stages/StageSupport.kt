@@ -571,7 +571,11 @@ internal suspend fun resolvePreExistingSuiteWithFlakeRetry(
                 maxAttempts = 2,
                 willRetry = true,
                 delayMs = 0L,
-                errorClass = if (allRetriedPassed) "FlakyTestAbsorbed" else "FlakyTestRetryFailed",
+                errorClass = when {
+                    !allRetriedPassed -> "FlakyTestRetryFailed"
+                    executorCrashed -> "FlakyTestRetryPassedAfterCrash"
+                    else -> "FlakyTestAbsorbed"
+                },
                 errorMessage = failing.joinToString("; ") { "${it.testClass.value}.${it.testMethod}" }.take(1000),
             )
         )
@@ -584,12 +588,14 @@ internal suspend fun resolvePreExistingSuiteWithFlakeRetry(
             xmlPaths = survivingXmls.ifEmpty { initial.xmlPaths },
         )
     }
-    stageSupportLogger.info {
-        "$stageLabel pre-existing suite absorbed ${failing.size} flaky failure(s) across ${failingClasses.size} class(es) on retry"
-    }
     if (executorCrashed) {
         stageSupportLogger.warn {
-            "$stageLabel pre-existing suite: a test worker crashed, so the run stays unsuccessful despite the passing retry"
+            "$stageLabel pre-existing suite: ${failing.size} failure(s) across ${failingClasses.size} class(es) passed on retry, " +
+                "but a test worker crashed, so the run stays unsuccessful"
+        }
+    } else {
+        stageSupportLogger.info {
+            "$stageLabel pre-existing suite absorbed ${failing.size} flaky failure(s) across ${failingClasses.size} class(es) on retry"
         }
     }
     val merged = buildList {

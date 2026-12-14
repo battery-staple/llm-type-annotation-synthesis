@@ -556,7 +556,10 @@ class PreExistingSuiteRetryTest {
     fun `passing flake retry after a crashed test worker leaves missing evidence, not success`() {
         // The retry clears the recorded failure, but the crash left classes
         // unrun: no failing outcome remains and the run stays unsuccessful.
-        val resolved = resolveDirect(crashedWithFlake, flakyRetry(TestStatus.PASSED)) { false }
+        val retried = mutableListOf<TestCoordinate?>()
+        val retry = flakyRetry(TestStatus.PASSED)
+        val resolved = resolveDirect(crashedWithFlake, { filter -> retried += filter; retry(filter) }) { false }
+        assertEquals(listOf<TestCoordinate?>(TestCoordinate(flakyClass, "*")), retried)
         assertEquals(false, resolved.success)
         assertEquals(1, resolved.exitCode)
         assertTrue(resolved.outcomes.none { it.status == TestStatus.FAILED || it.status == TestStatus.ERROR })
@@ -564,7 +567,10 @@ class PreExistingSuiteRetryTest {
 
     @Test
     fun `failing flake retry after a crashed test worker keeps the confirmed failure`() {
-        val resolved = resolveDirect(crashedWithFlake, flakyRetry(TestStatus.FAILED)) { false }
+        val retried = mutableListOf<TestCoordinate?>()
+        val retry = flakyRetry(TestStatus.FAILED)
+        val resolved = resolveDirect(crashedWithFlake, { filter -> retried += filter; retry(filter) }) { false }
+        assertEquals(listOf<TestCoordinate?>(TestCoordinate(flakyClass, "*")), retried)
         assertEquals(false, resolved.success)
         assertEquals(1, resolved.exitCode)
         assertEquals(1, resolved.outcomes.count { it.status == TestStatus.ERROR })
