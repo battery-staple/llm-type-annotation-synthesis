@@ -351,7 +351,8 @@ object FileOps {
      * True for build output compiled or copied from test sources, at any depth:
      * `<sub>/build/classes/<lang>/<testSet>`, `build/resources/<testSet>`,
      * `build/test-results`, `build/reports`, `build/tmp/<compileTest...>`,
-     * `build/kotlin/<compileTest...>`, `build/generated/sources/<kind>/<lang>/<testSet>`
+     * `build/kotlin/<compileTest...>`, test sets in `build/generated/...` (sources/<kind>/<lang>/<set>,
+     * source/kapt/<set>, src/<set>)
      * and Maven's `target/test-classes`, `target/surefire-reports`,
      * `target/generated-test-sources`. The harness compiles the unredacted C-1
      * tests in the worktree (the repair compile gate runs `testClasses`), so
@@ -372,7 +373,7 @@ object FileOps {
                     "classes" -> if (testish(i + 3)) return true
                     "resources", "tmp", "kotlin" -> if (testish(i + 2)) return true
                     "test-results", "reports" -> return true
-                    "generated" -> if (testish(i + 5)) return true
+                    "generated" -> if ((i + 2..i + 5).any { testish(it) }) return true
                 }
                 "target" -> if (next in setOf("test-classes", "surefire-reports", "generated-test-sources")) return true
             }

@@ -62,6 +62,8 @@ class WorkspaceExportTest {
                 "agrona/build/tmp/compileTestJava/previous-compilation-data.bin",
                 "agrona/build/kotlin/compileTestKotlin/cacheable/caches.bin",
                 "agrona/build/generated/sources/annotationProcessor/java/test/Gen.java",
+                "agrona/build/generated/source/kapt/test/Gen.java",
+                "agrona/build/generated/src/test/java/Gen.java",
                 "module/target/test-classes/HiddenTest.class",
                 "module/target/surefire-reports/TEST-HiddenTest.xml",
             )
@@ -72,6 +74,7 @@ class WorkspaceExportTest {
                 "agrona/build/classes/java/generated/org/agrona/collections/IntArrayList.class",
                 "agrona/build/checker-cache/diagnostics.txt",
                 "agrona/build/generated-src/org/agrona/collections/IntArrayList.java",
+                "agrona/build/generated/sources/annotationProcessor/java/main/Gen.java",
                 "agrona/src/main/java/org/agrona/build/reports/Report.java",
                 "buildSrc/src/main/java/org/agrona/build/test-results/Gen.java",
             )
