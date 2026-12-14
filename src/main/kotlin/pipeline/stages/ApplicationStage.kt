@@ -62,6 +62,7 @@ private val logger = KotlinLogging.logger {}
 class ApplicationStage(
     private val agentRunner: AgentRunner,
     private val buildRunner: BuildRunner,
+    private val startupRetryConfig: AgentStartupRetryConfig = AgentStartupRetryConfig(),
 ) : PipelineStage<ApplicationInput, AnnotatedRepo> {
 
     override val stageName: StageName = StageName.APPLICATION
@@ -123,6 +124,10 @@ class ApplicationStage(
             emptyMap()
         } else {
             mapOf("coverage_gate" to coverageMode.name.lowercase())
+        } + if (ctx.build.excludedTests.isNotEmpty()) {
+            mapOf("excluded_tests" to ctx.build.excludedTests)
+        } else {
+            emptyMap()
         }
         return CacheKeys.compute(ctx, stageName, stageInput, emptyList(), configSlice, template, includeSampleIdentity = !isDeterministic)
     }
@@ -245,27 +250,39 @@ class ApplicationStage(
             } else {
                 basePrompt + "\n\n## Feedback from previous attempt (the tree was reset to clean C-1; re-apply annotations from scratch):\n$feedback"
             }
-            val runResult = agentRunner.runAgent(
-                effectivePrompt,
-                workspace,
-                "application-agent",
-                ctx.config.model.applicationModel,
-                ctx.config.agent.steps.application,
-                timeoutSeconds,
-                ctx.sampleIndex.toLong(),
-                ctx.sampleTemperature,
-                emptyMap(),
+            val startupOutcome = runAgentWithStartupRetry(
+                ctx = ctx,
+                stage = StageName.APPLICATION,
+                agentRunner = agentRunner,
+                prompt = effectivePrompt,
+                cwd = workspace,
+                agentRole = "application-agent",
+                model = ctx.config.model.applicationModel,
+                maxSteps = ctx.config.agent.steps.application,
+                timeoutSeconds = timeoutSeconds,
+                seed = ctx.sampleIndex.toLong(),
+                temperature = ctx.sampleTemperature,
+                environment = emptyMap(),
+                retryConfig = startupRetryConfig,
             )
+            val runResult = startupOutcome.result
             stepsTaken += runResult.stepsCounted
-            state.unmeteredSteps += runResult.unmeteredSteps
-            fullTranscript += runResult.transcript
-            agentStartupFailure(runResult)?.let { failure ->
+            state.unmeteredSteps += startupOutcome.unmeteredSteps
+            fullTranscript += startupOutcome.transcript
+            startupOutcome.startupFailure?.let { failure ->
                 DiscardedAttemptRecorder.record(
                     ctx, StageName.APPLICATION, attempt, attemptStartedMs, effectivePrompt,
-                    runResult.transcript, runResult, ctx.config.agent.steps.application,
+                    startupOutcome.transcript, runResult, ctx.config.agent.steps.application,
                     DiscardCheck.OTHER, failure,
                     patchOmittedReason = "agent failed to start; no edits were produced",
                 )
+                if (startupOutcome.transientExhausted) {
+                    return StageResult.TransientFailure(
+                        RuntimeException(failure),
+                        stepsTaken,
+                        fullTranscript.toList(),
+                    )
+                }
                 throw StageHaltException(failure)
             }
             try {
@@ -372,7 +389,16 @@ class ApplicationStage(
                 redactedSnapshots = prepareWorkspace(worktree, workspace, lattice, ctx, agentRunner.layout, redactions)
                 continue
             }
-            val tests = metrics.tests("pre-existing suite", worktree, null, lattice.toCheckerConfig())
+            val rawTests = metrics.tests("pre-existing suite", worktree, null, lattice.toCheckerConfig())
+            val tests = resolvePreExistingSuiteWithFlakeRetry(
+                ctx = ctx,
+                metrics = metrics,
+                worktree = worktree,
+                checker = lattice.toCheckerConfig(),
+                initial = rawTests,
+                stageLabel = "application",
+                isExcluded = { isTestExcludedByConfig(it, ctx.build.excludedTests) },
+            )
             val runId = TelemetryIds.id()
             state.testRun = TestRunRecord(
                 runId,
@@ -410,7 +436,8 @@ class ApplicationStage(
                     outcome.failureMessage,
                 )
             }
-            if (tests.success && tests.outcomes.any { it.status == TestStatus.FAILED || it.status == TestStatus.ERROR }) {
+            val failingTests = tests.outcomes.filter { it.status == TestStatus.FAILED || it.status == TestStatus.ERROR }
+            if (!tests.timedOut && !tests.compileFailed && failingTests.isNotEmpty()) {
                 val haltMessage = "existing tests fail on annotated tree"
                 DiscardedAttemptRecorder.record(
                     ctx, StageName.APPLICATION, attempt, attemptStartedMs, effectivePrompt,
@@ -419,11 +446,10 @@ class ApplicationStage(
                     patch = DiscardedAttemptRecorder.patchOrNull(worktree),
                     diagnostics = buildString {
                         append(tests.output)
-                        tests.outcomes.filter { it.status == TestStatus.FAILED || it.status == TestStatus.ERROR }
-                            .forEach { outcome ->
-                                append("\n${outcome.testClass.value}.${outcome.testMethod}: ")
-                                append(outcome.failureMessage ?: outcome.status)
-                            }
+                        failingTests.forEach { outcome ->
+                            append("\n${outcome.testClass.value}.${outcome.testMethod}: ")
+                            append(outcome.failureMessage ?: outcome.status)
+                        }
                     },
                 )
                 throw StageHaltException(haltMessage)

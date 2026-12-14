@@ -134,6 +134,8 @@ class GradleBuildRunner(
         if (testFilter != null) {
             args += "--tests"
             args += testFilter.gradleFilter
+        } else {
+            env.putAll(excludedTestsEnv(build.excludedTests))
         }
         // Test execution must never restore FROM-CACHE (see
         // buildcache-guard.init.gradle); compile tasks feeding it still can.
@@ -386,6 +388,13 @@ internal fun buildMounts(
     env["CF_ASTUBS"]?.split(File.pathSeparator)?.filter { it.isNotBlank() }
         ?.forEach { add(Mount(File(it).absoluteFile, readOnly = true)) }
     writableDirs.forEach { add(Mount(it.absoluteFile, readOnly = false)) }
+}
+
+internal fun excludedTestsEnv(excludedTests: List<String>): Map<String, String> {
+    val patterns = excludedTests
+        .map { it.trim().replace('#', '.') }
+        .filter { it.isNotEmpty() }
+    return if (patterns.isEmpty()) emptyMap() else mapOf("LLTAS_EXCLUDED_TESTS" to patterns.joinToString("\n"))
 }
 
 private val checkerCrashPattern =

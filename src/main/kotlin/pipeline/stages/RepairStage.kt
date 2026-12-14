@@ -53,6 +53,7 @@ private val logger = KotlinLogging.logger {}
 class RepairStage(
     private val agentRunner: AgentRunner,
     private val buildRunner: BuildRunner,
+    private val startupRetryConfig: AgentStartupRetryConfig = AgentStartupRetryConfig(),
 ) : PipelineStage<RepairInput, RepairResult> {
 
     override val stageName: StageName = StageName.REPAIR
@@ -212,30 +213,42 @@ class RepairStage(
             lastSessionRecorded = false
             val attemptStartedMs = System.currentTimeMillis()
             val effectivePrompt = if (feedback.isEmpty()) prompt else "$prompt\n\n## Feedback (fix the workspace in place):\n$feedback"
-            val runResult = agentRunner.runAgent(
-                effectivePrompt,
-                workspace,
-                "repair-agent",
-                ctx.config.model.repairModel,
-                ctx.config.agent.steps.repair,
-                timeoutSeconds,
-                ctx.sampleIndex.toLong() + turn,
-                ctx.sampleTemperature,
-                emptyMap(),
+            val startupOutcome = runAgentWithStartupRetry(
+                ctx = ctx,
+                stage = StageName.REPAIR,
+                agentRunner = agentRunner,
+                prompt = effectivePrompt,
+                cwd = workspace,
+                agentRole = "repair-agent",
+                model = ctx.config.model.repairModel,
+                maxSteps = ctx.config.agent.steps.repair,
+                timeoutSeconds = timeoutSeconds,
+                seed = ctx.sampleIndex.toLong() + turn,
+                temperature = ctx.sampleTemperature,
+                environment = emptyMap(),
+                retryConfig = startupRetryConfig,
             )
+            val runResult = startupOutcome.result
             stepsTaken += runResult.stepsCounted
-            state.unmeteredSteps += runResult.unmeteredSteps
-            fullTranscript += runResult.transcript
+            state.unmeteredSteps += startupOutcome.unmeteredSteps
+            fullTranscript += startupOutcome.transcript
             lastRunResult = runResult
             lastPrompt = effectivePrompt
             lastAttemptStartedMs = attemptStartedMs
-            agentStartupFailure(runResult)?.let { failure ->
+            startupOutcome.startupFailure?.let { failure ->
                 DiscardedAttemptRecorder.record(
                     ctx, StageName.REPAIR, turn, attemptStartedMs, effectivePrompt,
-                    runResult.transcript, runResult, ctx.config.agent.steps.repair,
+                    startupOutcome.transcript, runResult, ctx.config.agent.steps.repair,
                     DiscardCheck.OTHER, failure,
                     patchOmittedReason = "agent failed to start; no edits were produced",
                 )
+                if (startupOutcome.transientExhausted) {
+                    return StageResult.TransientFailure(
+                        RuntimeException(failure),
+                        stepsTaken,
+                        fullTranscript.toList(),
+                    )
+                }
                 throw StageHaltException(failure)
             }
             try {

@@ -305,12 +305,11 @@ class VerificationStage(private val buildRunner: BuildRunner) : PipelineStage<Ve
         var suiteXmlName: String? = null
         if (input.verificationScope == VerificationScope.FULL_SUITE) {
             log.info { "Verification: running pre-existing suite" }
-            val suiteResult = metrics.tests("full suite", worktree, testFilter = null, checker = input.lattice.toCheckerConfig())
-            if (suiteResult.timedOut) {
-                recordTestTelemetry(ctx, input, suiteResult, "pre_existing_suite", null)
+            val rawSuiteResult = metrics.tests("full suite", worktree, testFilter = null, checker = input.lattice.toCheckerConfig())
+            if (rawSuiteResult.timedOut) {
+                recordTestTelemetry(ctx, input, rawSuiteResult, "pre_existing_suite", null)
                 return StageResult.TransientFailure(RuntimeException("Verification suite timed out"), 0, emptyList())
             }
-            suiteCompileFailed = suiteResult.compileFailed
             // JUnit XML reports the display name, not the Java method name. The
             // filtered regression run above tells us which display name belongs
             // to the regression test, so exclude that exact outcome from the
@@ -324,12 +323,27 @@ class VerificationStage(private val buildRunner: BuildRunner) : PipelineStage<Ve
             // a failing one must not turn TYPE_SUCCESS_RUNTIME_FAIL into
             // SUITE_FAILURE.
             val patchTests = testsAddedByPatch(input.sample.testPatchFile)
-            val excludedSuiteOutcomes = suiteResult.outcomes.filter {
-                isSuiteExcluded(it, input.sample.regressionTest, regressionDisplayName, patchTests)
+            val isExcluded: (TestOutcome) -> Boolean = {
+                isSuiteExcluded(it, input.sample.regressionTest, regressionDisplayName, patchTests) ||
+                    isTestExcludedByConfig(it, ctx.build.excludedTests)
             }
-            val filtered = suiteResult.outcomes.filterNot {
-                isSuiteExcluded(it, input.sample.regressionTest, regressionDisplayName, patchTests)
-            }
+            var presnapshottedXmlName: String? = null
+            val suiteResult = resolvePreExistingSuiteWithFlakeRetry(
+                ctx = ctx,
+                metrics = metrics,
+                worktree = worktree,
+                checker = input.lattice.toCheckerConfig(),
+                initial = rawSuiteResult,
+                stageLabel = "verification",
+                isExcluded = isExcluded,
+                beforeRetry = {
+                    presnapshottedXmlName = snapshotXmls(writer, rawSuiteResult, ArtifactNames.SUITE_RESULTS_XML)
+                    stagingDir.resolve(presnapshottedXmlName!!)
+                },
+            )
+            suiteCompileFailed = suiteResult.compileFailed
+            val excludedSuiteOutcomes = rawSuiteResult.outcomes.filter(isExcluded)
+            val filtered = suiteResult.outcomes
             suiteFailedOutcomes = filtered.filter {
                 it.status == TestStatus.FAILED || it.status == TestStatus.ERROR
             }
@@ -337,7 +351,7 @@ class VerificationStage(private val buildRunner: BuildRunner) : PipelineStage<Ve
                 it.status == TestStatus.FAILED || it.status == TestStatus.ERROR
             }
             suiteExecuted = filtered.count { it.status != TestStatus.SKIPPED }
-            suiteFailed = filtered.count { it.status == TestStatus.FAILED || it.status == TestStatus.ERROR }
+            suiteFailed = suiteFailedOutcomes.size
             // Apply the same evidence rule as T_reg, but only to the filtered
             // outcomes: patch-added tests are excluded from the pre-existing
             // suite by design (requirement 7), so a marker in one of them must
@@ -349,13 +363,12 @@ class VerificationStage(private val buildRunner: BuildRunner) : PipelineStage<Ve
                 regressionTestFailed = !regPassed
             ) || suiteLinkageError
             suitePassed = if (suiteReportMissing || suiteExecuted == 0) null else suiteFailed == 0
-            suiteXmlName = snapshotXmls(writer, suiteResult, ArtifactNames.SUITE_RESULTS_XML)
+            suiteXmlName = presnapshottedXmlName ?: snapshotXmls(writer, suiteResult, ArtifactNames.SUITE_RESULTS_XML)
             // Record telemetry on the filtered (non-regression) outcomes; T_reg
             // is excluded from the pre-existing-suite counts entirely.
-            val removedRegression = suiteResult.outcomes.size - filtered.size
             val adjusted = suiteResult.copy(
                 outcomes = filtered,
-                testsFound = (suiteResult.testsFound - removedRegression).coerceAtLeast(0)
+                testsFound = filtered.size
             )
             recordTestTelemetry(
                 ctx,
@@ -363,7 +376,7 @@ class VerificationStage(private val buildRunner: BuildRunner) : PipelineStage<Ve
                 adjusted,
                 suiteKind = "pre_existing_suite",
                 xmlArtifactName = suiteXmlName,
-                reportedFailedCount = suiteResult.outcomes.count {
+                reportedFailedCount = rawSuiteResult.outcomes.count {
                     it.status == TestStatus.FAILED || it.status == TestStatus.ERROR
                 },
                 linkageFailure = suiteLinkageError
@@ -735,16 +748,8 @@ class VerificationStage(private val buildRunner: BuildRunner) : PipelineStage<Ve
          * benchmark test from being counted as a pre-existing suite failure
          * (cmsx-00b0d381: `rowsByStudent_returnsRowsOrderedByNetId()`).
          */
-        internal fun normalizeTestMethodName(raw: String): String {
-            val trimmed = raw.trim()
-            // JUnit's default display name is `method()` or `method(args)[n]`.
-            // Only strip that shape: a custom @DisplayName such as
-            // "rows grouped by (netid)" must survive unchanged.
-            val invocation = Regex("""^([A-Za-z_$][\w$]*)\(.*\)(?:\[\d+])?$""").find(trimmed)
-            if (invocation != null) return invocation.groupValues[1]
-            val indexed = Regex("""^([A-Za-z_$][\w$]*)\[\d+]$""").find(trimmed)
-            return indexed?.groupValues?.get(1) ?: trimmed
-        }
+        internal fun normalizeTestMethodName(raw: String): String =
+            normalizeSuiteTestMethodName(raw)
 
         internal fun isSuiteExcluded(
             outcome: TestOutcome,

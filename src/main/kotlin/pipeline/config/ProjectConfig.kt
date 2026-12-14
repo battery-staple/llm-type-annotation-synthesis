@@ -231,7 +231,12 @@ data class BuildSection(
      * build plugins need a newer one. The local backend ignores it and uses
      * `environment.java_home` or the inherited `JAVA_HOME`.
      */
-    @SerialName("runtime_jdk") val runtimeJdk: String = "21"
+    @SerialName("runtime_jdk") val runtimeJdk: String = "21",
+    /**
+     * Test patterns excluded when running the full pre-existing suite
+     * (e.g., `com.pkg.TestClass.brokenMethod` or `ClassName#method`).
+     */
+    @SerialName("excluded_tests") val excludedTests: List<String> = emptyList()
 )
 
 @Serializable

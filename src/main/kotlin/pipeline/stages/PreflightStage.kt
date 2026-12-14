@@ -488,13 +488,19 @@ class PreflightStage(
 
         private suspend fun p7(checker: CheckerConfig, env: Map<String, String>): Boolean {
             clearTestResults()
+            val excludedEnv = pipeline.runners.excludedTestsEnv(ctx.build.excludedTests)
+            val initScripts = if (excludedEnv.isEmpty()) {
+                emptyList()
+            } else {
+                listOf(pipeline.runners.CheckerInitScript.writeGuardTo(harnessDir()))
+            }
             val (result, duration) = gradle(
                 "P7-suite",
                 listOf(task("clean" + ctx.build.testTask.replaceFirstChar { it.uppercaseChar() }), task(ctx.build.testTask)),
-                checker, env = env,
+                checker, initScripts = initScripts, env = env + excludedEnv,
             )
             val outcomes = findTestXml(worktree).flatMap { parseTestXml(it) }
-            val failing = failing(outcomes)
+            val failing = failing(outcomes).filterNot { isTestExcludedByConfig(it, ctx.build.excludedTests) }
             report = report.copy(
                 suiteDurationMs = duration,
                 suiteTests = outcomes.size,

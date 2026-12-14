@@ -108,6 +108,7 @@ internal object StageUnmeteredSteps {
 class SynthesisStage(
     private val agentRunner: AgentRunner,
     private val javac: JavacCompiler,
+    private val startupRetryConfig: AgentStartupRetryConfig = AgentStartupRetryConfig(),
 ) : PipelineStage<SynthesisInput, SynthesizedLattice> {
 
     override val stageName: StageName = StageName.SYNTHESIS
@@ -264,27 +265,39 @@ class SynthesisStage(
         while (attempt < ctx.config.synthesis.retrySessions && !accepted) {
             attempt++
             val attemptStartedMs = System.currentTimeMillis()
-            val runResult = agentRunner.runAgent(
-                prompt,
-                workspace,
-                "synthesis-agent",
-                ctx.config.model.synthesisModel,
-                ctx.config.agent.steps.synthesis,
-                timeoutSeconds,
-                ctx.sampleIndex.toLong(),
-                ctx.sampleTemperature,
-                environment,
+            val startupOutcome = runAgentWithStartupRetry(
+                ctx = ctx,
+                stage = StageName.SYNTHESIS,
+                agentRunner = agentRunner,
+                prompt = prompt,
+                cwd = workspace,
+                agentRole = "synthesis-agent",
+                model = ctx.config.model.synthesisModel,
+                maxSteps = ctx.config.agent.steps.synthesis,
+                timeoutSeconds = timeoutSeconds,
+                seed = ctx.sampleIndex.toLong(),
+                temperature = ctx.sampleTemperature,
+                environment = environment,
+                retryConfig = startupRetryConfig,
             )
+            val runResult = startupOutcome.result
             stepsTaken += runResult.stepsCounted
-            state.unmeteredSteps += runResult.unmeteredSteps
-            fullTranscript += runResult.transcript
-            agentStartupFailure(runResult)?.let { failure ->
+            state.unmeteredSteps += startupOutcome.unmeteredSteps
+            fullTranscript += startupOutcome.transcript
+            startupOutcome.startupFailure?.let { failure ->
                 DiscardedAttemptRecorder.record(
                     ctx, StageName.SYNTHESIS, attempt, attemptStartedMs, prompt,
-                    runResult.transcript, runResult, ctx.config.agent.steps.synthesis,
+                    startupOutcome.transcript, runResult, ctx.config.agent.steps.synthesis,
                     DiscardCheck.OTHER, failure,
                     patchOmittedReason = "agent failed to start; no workspace artifacts were produced",
                 )
+                if (startupOutcome.transientExhausted) {
+                    return StageResult.TransientFailure(
+                        RuntimeException(failure),
+                        stepsTaken,
+                        fullTranscript.toList(),
+                    )
+                }
                 throw StageHaltException(failure)
             }
             try {

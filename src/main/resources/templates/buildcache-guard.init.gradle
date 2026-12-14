@@ -14,6 +14,13 @@ gradle.beforeProject { project ->
         project.tasks.withType(Test).configureEach { testTask ->
             testTask.outputs.cacheIf { false }
             testTask.outputs.upToDateWhen { false }
+            def rawExcluded = System.getenv('LLTAS_EXCLUDED_TESTS')
+            if (rawExcluded != null && !rawExcluded.trim().isEmpty()) {
+                def patterns = rawExcluded.split(/\r?\n/).collect { it.trim() }.findAll { !it.isEmpty() }
+                patterns.each { pattern ->
+                    testTask.filter.excludeTestsMatching(pattern)
+                }
+            }
         }
     }
 }
