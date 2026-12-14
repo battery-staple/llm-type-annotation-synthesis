@@ -1,0 +1,442 @@
+{
+ "agrona-asciiencoding-nonascii-digits": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "agrona-asciisequenceview-latin1": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "agrona-biint-foreach-unmap": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "agrona-biint-remove-unmap": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "agrona-biint-tostring-unmap": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "agrona-bounds-check": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "agrona-counters-label-length-clamp": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "agrona-countersmanager-label-leak": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "agrona-distincterrorlog-offset-overflow": {
+  "in_frame": false,
+  "reason": "triage discarded the sample (triage: T_reg does not fail on C-1 (status=test_passes_unpatched))"
+ },
+ "agrona-expandableringbuffer-resize-failure": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "agrona-formatduration-suffix": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "agrona-int2inthashmap-replace-missingvalue": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "agrona-int2obj-setvalue-unmap": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "agrona-int2objectcache-remove-miss": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "agrona-intarraylist-nullvalue": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "agrona-inthashset-retainall": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "agrona-ioutil-delete-symlinks": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "agrona-markfile-subregion-offsets": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "agrona-readline-unsigned": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "agrona-readstringascii-position": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "agrona-readstringutf8-byteorder": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "agrona-readstringutf8-position": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "agrona-readutf-unsigned-length": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "agrona-unsafebuffer-wrap-address-adjustment": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "cmsx-31291407": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "cmsx-3e06102a": {
+  "in_frame": false,
+  "reason": "preflight P7 suite_fails_at_baseline: 1 of 521 tests fail at clean C-1"
+ },
+ "cmsx-addadmin-null-param": {
+  "in_frame": false,
+  "reason": "preflight P6 test_xml_missing: running cms.command.authentication.AuthenticationCommandTest produced no JUnit XML (exit 1)"
+ },
+ "cmsx-assignment-extension": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "cmsx-authorized-user-admin-check": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "cmsx-cli-token-authenticated-user": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "cmsx-grading-unassigned-parts": {
+  "in_frame": false,
+  "reason": "preflight P7 suite_fails_at_baseline: 1 of 724 tests fail at clean C-1"
+ },
+ "cmsx-import-null-choice-id": {
+  "in_frame": false,
+  "reason": "preflight P6 test_xml_missing: running cms.command.authentication.AuthenticationCommandTest produced no JUnit XML (exit 1)"
+ },
+ "cmsx-privilege-level-viewas": {
+  "in_frame": false,
+  "reason": "deterministic failure at triage, before a triage verdict: registry defect: test_patch benchmarks/cmsx-privilege-level-viewas.diff was never committed; triage (TriageVerifier.verify) throws FileNotFoundException"
+ },
+ "cmsx-stringutil-netid-list": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "jobrunr-cron-dst-overlap": {
+  "in_frame": false,
+  "reason": "preflight P5 checker_prerequisite_failed: task :core:npmInstall failed before checkerPass ran"
+ },
+ "jobrunr-schedule-duration-validation": {
+  "in_frame": false,
+  "reason": "triage preconditions failed during ingestion (ingestion: [class=DETERMINISTIC_COMPILE signature=\"unsupported class file major version\"] Unpatched parent 9a20480ece6120f7118e71fd47da8cdca080eace does not compile: Starting a Gradle Daemon, 1 incompatible and 1 stopped Daemons could not be reused, u...)"
+ },
+ "jobrunr-scheduleat-vs-schedulein": {
+  "in_frame": false,
+  "reason": "preflight P5 checker_prerequisite_failed: task :core:npmInstall failed before checkerPass ran"
+ },
+ "jsonpath-jackson-unwrap-mapvalue": {
+  "in_frame": false,
+  "reason": "preflight P1 gradle_too_old: Gradle 6.9.2 is older than 7.0"
+ },
+ "jsqlparser-alter-index-name-roles": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "jsqlparser-alter-rename-qualified": {
+  "in_frame": false,
+  "reason": "preflight P8 test_xml_missing: T_reg net.sf.jsqlparser.statement.alter.MySqlQualifiedRenameTest.preservesQualifiedTargetsAndRenameKeywords produced no JUnit XML (exit 1)"
+ },
+ "jsqlparser-ast-helper-serializable": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "jsqlparser-cast-single-field-row": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "jsqlparser-cleared-keys-editable": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "jsqlparser-column-quoted-parts": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "jsqlparser-deparser-context": {
+  "in_frame": false,
+  "reason": "preflight P8 test_xml_missing: T_reg net.sf.jsqlparser.util.deparser.ExpressionContextTest.preservesCallerContextThroughNestedExpressions produced no JUnit XML (exit 1)"
+ },
+ "jsqlparser-dialect-preset-mutation": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "jsqlparser-index-kind": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "jsqlparser-json-operator-spacing": {
+  "in_frame": false,
+  "reason": "preflight P7 suite_fails_at_baseline: 18 of 4860 tests fail at clean C-1"
+ },
+ "jsqlparser-json-table-exists-order": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "jsqlparser-parse-statements-failure": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "jsqlparser-partition-key-kind": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "jsqlparser-pipe-visitor-dispatch": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "jsqlparser-rows-from-functions": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "jsqlparser-select-without-from-clauses": {
+  "in_frame": false,
+  "reason": "preflight P7 suite_fails_at_baseline: 18 of 4857 tests fail at clean C-1"
+ },
+ "jsqlparser-set-statement-tables": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "jsqlparser-setop-case-insensitive": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "jsqlparser-tablestmt-qualified": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "jsqlparser-values-deparse-clauses": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "picocli-autocomplete-quoted-space": {
+  "in_frame": false,
+  "reason": "triage preconditions failed during ingestion (ingestion: [class=DETERMINISTIC_COMPILE signature=\"unsupported class file major version\"] Unpatched parent 0207de4b440ee0aec21c7f9dcfe24bb5217c172a does not compile: Starting a Gradle Daemon, 1 incompatible and 1 stopped Daemons could not be reused, u...)"
+ },
+ "picocli-bool-arity0-default-false": {
+  "in_frame": false,
+  "reason": "triage preconditions failed during ingestion (ingestion: [class=DETERMINISTIC_COMPILE signature=\"unsupported class file major version\"] Unpatched parent a99045eb54dadaacdba32eee9df810887de90eb5 does not compile: Starting a Gradle Daemon, 1 incompatible and 1 stopped Daemons could not be reused, u...)"
+ },
+ "picocli-cjk-codepoints": {
+  "in_frame": false,
+  "reason": "triage preconditions failed during ingestion (ingestion: [class=DETERMINISTIC_COMPILE signature=\"unsupported class file major version\"] Unpatched parent 2158dcb92c89fe3d3e6ec28b22f6da5640ed3448 does not compile: Starting a Gradle Daemon, 1 incompatible and 1 stopped Daemons could not be reused, u...)"
+ },
+ "picocli-fallback-null-value-collection": {
+  "in_frame": false,
+  "reason": "triage preconditions failed during ingestion (ingestion: [class=DETERMINISTIC_COMPILE signature=\"unsupported class file major version\"] Unpatched parent 692efe836105528e683d7998a0d1741b46dfefb7 does not compile: Starting a Gradle Daemon, 1 incompatible and 1 stopped Daemons could not be reused, u...)"
+ },
+ "reactor-retrybackoff-fractional": {
+  "in_frame": false,
+  "reason": "preflight P5 diagnostics_unparsed: checkerPass reports compiler errors outside the checker: cannot find symbol"
+ },
+ "reactor-windowtimeout-index-wrap": {
+  "in_frame": false,
+  "reason": "preflight P5 diagnostics_unparsed: checkerPass reports compiler errors outside the checker: cannot find symbol"
+ },
+ "resilience4j-bulkhead-from-mutation": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "resilience4j-circuitbreaker-cancel-auto-transition": {
+  "in_frame": false,
+  "reason": "deterministic failure at ingestion, before a triage verdict: ingestion pre-warm cannot resolve build plugin org.ysb33r.gradle:grolifant:0.10 (required by org.asciidoctor.convert 1.6.0 at this commit; absent from plugins.gradle.org), reproduced with the cache disabled; the pipeline's TRANSIENT_NETWORK class is a misclassification"
+ },
+ "resilience4j-circuitbreaker-permit-leak": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "resilience4j-core-randomization-factor-bound": {
+  "in_frame": false,
+  "reason": "deterministic failure at ingestion, before a triage verdict: ingestion pre-warm cannot resolve build plugin org.ysb33r.gradle:grolifant:0.10 (required by org.asciidoctor.convert 1.6.0 at this commit; absent from plugins.gradle.org), reproduced with the cache disabled; the pipeline's TRANSIENT_NETWORK class is a misclassification"
+ },
+ "resilience4j-hedge-duration-supplier-copy": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "resilience4j-ratelimiter-refresh-survives": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "resilience4j-retry-async-predicate-throws": {
+  "in_frame": false,
+  "reason": "flake-rule drop, plan section 4 (screening: passed)"
+ },
+ "resilience4j-retry-async-result-consumer": {
+  "in_frame": false,
+  "reason": "flake-rule drop, plan section 4 (screening: undecided)"
+ },
+ "resilience4j-retry-async-retry-event": {
+  "in_frame": false,
+  "reason": "deterministic failure at ingestion, before a triage verdict: ingestion pre-warm cannot resolve build plugin org.ysb33r.gradle:grolifant:0.10 (required by org.asciidoctor.convert 1.6.0 at this commit; absent from plugins.gradle.org), reproduced with the cache disabled; the pipeline's TRANSIENT_NETWORK class is a misclassification"
+ },
+ "resilience4j-retry-checked-sleep-failure": {
+  "in_frame": false,
+  "reason": "deterministic failure at ingestion, before a triage verdict: ingestion pre-warm cannot resolve build plugin org.ysb33r.gradle:grolifant:0.10 (required by org.asciidoctor.convert 1.6.0 at this commit; absent from plugins.gradle.org), reproduced with the cache disabled; the pipeline's TRANSIENT_NETWORK class is a misclassification"
+ },
+ "resilience4j-retry-interrupt-flag": {
+  "in_frame": false,
+  "reason": "deterministic failure at ingestion, before a triage verdict: ingestion pre-warm cannot resolve build plugin org.ysb33r.gradle:grolifant:0.10 (required by org.asciidoctor.convert 1.6.0 at this commit; absent from plugins.gradle.org), reproduced with the cache disabled; the pipeline's TRANSIENT_NETWORK class is a misclassification"
+ },
+ "resilience4j-retry-interrupt-npe": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "resilience4j-retry-zero-interval-async": {
+  "in_frame": false,
+  "reason": "deterministic failure at ingestion, before a triage verdict: ingestion pre-warm cannot resolve build plugin org.ysb33r.gradle:grolifant:0.10 (required by org.asciidoctor.convert 1.6.0 at this commit; absent from plugins.gradle.org), reproduced with the cache disabled; the pipeline's TRANSIENT_NETWORK class is a misclassification"
+ },
+ "roaringbitmap-64-remove-container-type": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "roaringbitmap-64-runoptimize-convert": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "roaringbitmap-64-xor-empty-container": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "roaringbitmap-absent-values": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "roaringbitmap-addoffset-mult65536": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "roaringbitmap-appender-reset-dirty": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "roaringbitmap-bitmap-contains-run-end": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "roaringbitmap-buffer-array-equals": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "roaringbitmap-contains-range-end": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "roaringbitmap-cow-shared-write": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "roaringbitmap-fastrank-stale-cache": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "roaringbitmap-flip-overflow": {
+  "in_frame": false,
+  "reason": "preflight P1 gradle_too_old: Gradle 6.9.4 is older than 7.0"
+ },
+ "roaringbitmap-limit-overflow": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "roaringbitmap-navigablemap-portable-strict": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "roaringbitmap-ornot-mutate-input": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "roaringbitmap-ornot-rangeend": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "roaringbitmap-reverse-iter-short": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "roaringbitmap-run-iterator-advance-rewind": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "roaringbitmap-runcontainer-foreach": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "roaringbitmap-skipbytes-short": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "roaringbitmap-tobytearray-length": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "roaringbitmap-tolongarray-trailing-word": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "roaringbitmap-xor-shared-containers": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "synthetic-id-swap": {
+  "in_frame": false,
+  "reason": "toy benchmark, reported separately (screening: passed)"
+ },
+ "wiremock-array-remove-bounds": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "wiremock-diff-url-slash-hint": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "wiremock-gzip-mislabelled-body": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "wiremock-multipart-name-filename": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "wiremock-parameters-null-one": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "wiremock-recording-invalid-json-body": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "wiremock-scenario-remove-missing": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ },
+ "wiremock-scenario-remove-order": {
+  "in_frame": false,
+  "reason": "flake-rule drop, plan section 4 (screening: passed)"
+ },
+ "wiremock-scenario-replace-stub-version": {
+  "in_frame": true,
+  "reason": "passed screening (preflight P1-P8 and triage)"
+ }
+}

@@ -1,0 +1,552 @@
+{
+ "agrona-b162": {
+  "commit": "8758c757db5df5475f78975050d7dcf2e6c4a441",
+  "id": "agrona-readutf-unsigned-length",
+  "kind": "original"
+ },
+ "agrona-b227": {
+  "commit": "89d95c0f8627acb4c2961e68e7d99e71158f4cb2",
+  "id": "agrona-unsafebuffer-wrap-address-adjustment",
+  "kind": "candidate"
+ },
+ "agrona-b244": {
+  "commit": "9776323cc312830c797c26c9e57275b4bc0a10ae",
+  "id": "agrona-formatduration-suffix",
+  "kind": "candidate"
+ },
+ "agrona-b290": {
+  "commit": "314c0c80462b1c6b622465b3d1f9833a73e76df9",
+  "id": "agrona-intarraylist-nullvalue",
+  "kind": "original"
+ },
+ "agrona-b320": {
+  "commit": "597ef122be39d6198e5123251e7cf3e071b6b373",
+  "id": "agrona-readstringutf8-position",
+  "kind": "original"
+ },
+ "agrona-b368": {
+  "commit": "771c8a9f0b243bcba3e11be16852517420b8f34f",
+  "id": "agrona-counters-label-length-clamp",
+  "kind": "candidate"
+ },
+ "agrona-b468": {
+  "commit": "b4858542512fef2d52402ce454df679d97aaf414",
+  "id": "agrona-expandableringbuffer-resize-failure",
+  "kind": "candidate"
+ },
+ "agrona-b513": {
+  "commit": "c006bc94088e34354861d3f66b561aa8ebae8d69",
+  "id": "agrona-markfile-subregion-offsets",
+  "kind": "candidate"
+ },
+ "agrona-b563": {
+  "commit": "338a3a4a5fbc523fbf0da0b691bd0ff93efc971a",
+  "id": "agrona-biint-foreach-unmap",
+  "kind": "original"
+ },
+ "agrona-b654": {
+  "commit": "205f1a26c37a712aeb488bb5b6694126301f38d8",
+  "id": "agrona-countersmanager-label-leak",
+  "kind": "candidate"
+ },
+ "agrona-b667": {
+  "commit": "6ea35db9479a30d6b36d4544d2ca7e51ccb00f45",
+  "id": "agrona-readline-unsigned",
+  "kind": "original"
+ },
+ "agrona-b685": {
+  "commit": "bc601e9beb52413eec892f749564d5e4156c574f",
+  "id": "agrona-readstringascii-position",
+  "kind": "original"
+ },
+ "agrona-b726": {
+  "commit": "cb4d4779173231221a26ba903c0f1f39b0e9cd3c",
+  "id": "agrona-biint-tostring-unmap",
+  "kind": "original"
+ },
+ "agrona-b728": {
+  "commit": "dba3c7ab09d2cfc2dbecde8bcfff601654a86276",
+  "id": "agrona-distincterrorlog-offset-overflow",
+  "kind": "original"
+ },
+ "agrona-b731": {
+  "commit": "98ab680c81ba706d1be5e7e9c073a7e73d76b2e3",
+  "id": "agrona-readstringutf8-byteorder",
+  "kind": "original"
+ },
+ "agrona-b763": {
+  "commit": "45e572bdac7fa0d1624ef451a0be6805b3d39be3",
+  "id": "agrona-inthashset-retainall",
+  "kind": "original"
+ },
+ "agrona-b808": {
+  "commit": "bf1fe9d1ace030e386d153bca9665ffcf70496f2",
+  "id": "agrona-biint-remove-unmap",
+  "kind": "original"
+ },
+ "agrona-b829": {
+  "commit": "318c80e6a70b35ccefdaa65d5ad169ebca874477",
+  "id": "agrona-asciisequenceview-latin1",
+  "kind": "candidate"
+ },
+ "agrona-b840": {
+  "commit": "59187fa4c9d76865755839e6e039cd3233ac532c",
+  "id": "agrona-asciiencoding-nonascii-digits",
+  "kind": "original"
+ },
+ "agrona-b852": {
+  "commit": "a443a4cc7a7f713487c45ac21baa1d748019cd2b",
+  "id": "agrona-int2obj-setvalue-unmap",
+  "kind": "original"
+ },
+ "agrona-b878": {
+  "commit": "2d384db5d137c39ae600390ceed60e90fb0e956c",
+  "id": "agrona-int2inthashmap-replace-missingvalue",
+  "kind": "candidate"
+ },
+ "agrona-b910": {
+  "commit": "08b5cab17d70beecc91ac4d892fcd168d244d9d5",
+  "id": "agrona-int2objectcache-remove-miss",
+  "kind": "candidate"
+ },
+ "agrona-b935": {
+  "commit": "2af8867dd59a0313ccd810f176e583c0a925eb5d",
+  "id": "agrona-bounds-check",
+  "kind": "original"
+ },
+ "agrona-b950": {
+  "commit": "d001aad20e49bc5d21b0dc0e37a20a2aaa7468b0",
+  "id": "agrona-ioutil-delete-symlinks",
+  "kind": "candidate"
+ },
+ "cmsx-b131": {
+  "commit": "60753cc62b8c4baf410a903fdc0356a9c3424265",
+  "id": "cmsx-grading-unassigned-parts",
+  "kind": "original"
+ },
+ "cmsx-b138": {
+  "commit": "3e06102ad40dcfc9443b434895b26343c25d0e24",
+  "id": "cmsx-3e06102a",
+  "kind": "original"
+ },
+ "cmsx-b174": {
+  "commit": "3098c5d3d977c8bc7ec1fb28e8ad24d313e35a7d",
+  "id": "cmsx-cli-token-authenticated-user",
+  "kind": "original"
+ },
+ "cmsx-b208": {
+  "commit": "d438e13d0f524f8ae87cc33ef680fcc64f1faa49",
+  "id": "cmsx-import-null-choice-id",
+  "kind": "original"
+ },
+ "cmsx-b291": {
+  "commit": "9664aa7eef03b0a19b5f47c659313011a6faa2b4",
+  "id": "cmsx-addadmin-null-param",
+  "kind": "original"
+ },
+ "cmsx-b344": {
+  "commit": "31291407f443a67624e673b10b37a6cbc424b2ff",
+  "id": "cmsx-31291407",
+  "kind": "original"
+ },
+ "cmsx-b412": {
+  "commit": "be6f19da0008342cf559b66175fdf1acd3a02b0e",
+  "id": "cmsx-assignment-extension",
+  "kind": "original"
+ },
+ "cmsx-b450": {
+  "commit": "41c074e64c2051b6e915f91d83df60eb98bb2943",
+  "id": "cmsx-authorized-user-admin-check",
+  "kind": "original"
+ },
+ "cmsx-b788": {
+  "commit": "ad7d29cf724bcc9f612348fab4a6219b6a923a67",
+  "id": "cmsx-stringutil-netid-list",
+  "kind": "original"
+ },
+ "cmsx-b818": {
+  "commit": "3d9ff87e10215b9624c41ab9f08b049ffe9a0232",
+  "id": "cmsx-privilege-level-viewas",
+  "kind": "original"
+ },
+ "jobrunr-b304": {
+  "commit": "2033fa687c3726aedd4256e0cbedf4f9ab50970f",
+  "id": "jobrunr-scheduleat-vs-schedulein",
+  "kind": "original"
+ },
+ "jobrunr-b681": {
+  "commit": "498aaff72c345df4198bbd86e6648f0db76e0761",
+  "id": "jobrunr-cron-dst-overlap",
+  "kind": "original"
+ },
+ "jobrunr-b778": {
+  "commit": "61c48de80b5d51dc4b4bd6b88e46760c850b7306",
+  "id": "jobrunr-schedule-duration-validation",
+  "kind": "original"
+ },
+ "jsonpath-b421": {
+  "commit": "66c54c36ab23a722bf41b600b21f70add14120ce",
+  "id": "jsonpath-jackson-unwrap-mapvalue",
+  "kind": "original"
+ },
+ "jsqlparser-b107": {
+  "commit": "26d3e02a78e061f5fecf2eb2e783bf0482e10840",
+  "id": "jsqlparser-ast-helper-serializable",
+  "kind": "candidate"
+ },
+ "jsqlparser-b134": {
+  "commit": "42d4670e5c11e3a753ebd360fc87e5c07e6554e0",
+  "id": "jsqlparser-partition-key-kind",
+  "kind": "original"
+ },
+ "jsqlparser-b192": {
+  "commit": "70139091d9d78f2ddf84aa487004921d78eef936",
+  "id": "jsqlparser-select-without-from-clauses",
+  "kind": "candidate"
+ },
+ "jsqlparser-b268": {
+  "commit": "d1dbca1776b9f19849b456b40ad21b1c2e6690d5",
+  "id": "jsqlparser-index-kind",
+  "kind": "original"
+ },
+ "jsqlparser-b277": {
+  "commit": "da969af357c2179cdab6b777f6bbf601ea0645a3",
+  "id": "jsqlparser-tablestmt-qualified",
+  "kind": "original"
+ },
+ "jsqlparser-b278": {
+  "commit": "b3b208489a19e7c55d613868085879277f20e443",
+  "id": "jsqlparser-dialect-preset-mutation",
+  "kind": "candidate"
+ },
+ "jsqlparser-b287": {
+  "commit": "4dff61a27c00f9733e91a11da947b3f4764788a6",
+  "id": "jsqlparser-set-statement-tables",
+  "kind": "candidate"
+ },
+ "jsqlparser-b305": {
+  "commit": "bb55bb9de8377de9880b14e4fe3b3cc94bf63498",
+  "id": "jsqlparser-column-quoted-parts",
+  "kind": "original"
+ },
+ "jsqlparser-b444": {
+  "commit": "0fa2a7fce6e51a6fffd311046ad7f681e5cdcbf1",
+  "id": "jsqlparser-deparser-context",
+  "kind": "original"
+ },
+ "jsqlparser-b447": {
+  "commit": "13a9dda8050752d1c6c8c9626bdc61fc7790d4b3",
+  "id": "jsqlparser-rows-from-functions",
+  "kind": "candidate"
+ },
+ "jsqlparser-b471": {
+  "commit": "00319436b1cd9c23accf0d5d204c670bedf5dc35",
+  "id": "jsqlparser-json-table-exists-order",
+  "kind": "candidate"
+ },
+ "jsqlparser-b516": {
+  "commit": "eae8eb190c88870826d2ddf2be0585b28927d1b9",
+  "id": "jsqlparser-values-deparse-clauses",
+  "kind": "original"
+ },
+ "jsqlparser-b629": {
+  "commit": "166f0a27a82e3c57477a3408c523aa815aa92639",
+  "id": "jsqlparser-cleared-keys-editable",
+  "kind": "original"
+ },
+ "jsqlparser-b649": {
+  "commit": "d9109134703cb117aa97d83e69292fb21c37f349",
+  "id": "jsqlparser-parse-statements-failure",
+  "kind": "candidate"
+ },
+ "jsqlparser-b735": {
+  "commit": "537f3a6dd1e35e7cf69999d4e7af895d9a827598",
+  "id": "jsqlparser-pipe-visitor-dispatch",
+  "kind": "original"
+ },
+ "jsqlparser-b838": {
+  "commit": "ef9dc086ac633c7a2c586206bad3eca505207af9",
+  "id": "jsqlparser-alter-index-name-roles",
+  "kind": "candidate"
+ },
+ "jsqlparser-b843": {
+  "commit": "537c8c1bee169071c2bc3260381cd38ef5199082",
+  "id": "jsqlparser-setop-case-insensitive",
+  "kind": "original"
+ },
+ "jsqlparser-b936": {
+  "commit": "834d95896d170fc4d101581505be5acb22f23d3a",
+  "id": "jsqlparser-alter-rename-qualified",
+  "kind": "original"
+ },
+ "jsqlparser-b952": {
+  "commit": "a34cfacd7f9bb51617e64a6f0708be1978ddb00f",
+  "id": "jsqlparser-cast-single-field-row",
+  "kind": "candidate"
+ },
+ "jsqlparser-b986": {
+  "commit": "55b23637604ea249e673140a4a7331e389d2d0ad",
+  "id": "jsqlparser-json-operator-spacing",
+  "kind": "candidate"
+ },
+ "picocli-b635": {
+  "commit": "d567eff4d36bf08d456949187e02b24cbc5d3925",
+  "id": "picocli-cjk-codepoints",
+  "kind": "original"
+ },
+ "picocli-b743": {
+  "commit": "2944addb8ba34d2ee6f97564bd43128bb62ec382",
+  "id": "picocli-fallback-null-value-collection",
+  "kind": "original"
+ },
+ "picocli-b903": {
+  "commit": "6aa90af41bce2420e0e6672e471e2fde5435972e",
+  "id": "picocli-bool-arity0-default-false",
+  "kind": "original"
+ },
+ "picocli-b921": {
+  "commit": "8c471fef95baff43d05dc4e4813455ee349c2d9c",
+  "id": "picocli-autocomplete-quoted-space",
+  "kind": "original"
+ },
+ "reactor-b212": {
+  "commit": "cd881ce4a27c401d7d3eb2d84c473334d509daa0",
+  "id": "reactor-retrybackoff-fractional",
+  "kind": "original"
+ },
+ "reactor-b751": {
+  "commit": "c1d508641751d8439f49d6bcbbb555ca0abea195",
+  "id": "reactor-windowtimeout-index-wrap",
+  "kind": "original"
+ },
+ "resilience4j-b167": {
+  "commit": "2f3d998c85f10b8ff88a3dca9f24bacf11c3a250",
+  "id": "resilience4j-circuitbreaker-permit-leak",
+  "kind": "original"
+ },
+ "resilience4j-b274": {
+  "commit": "41544fc1b014ac49f5417ac53c5a51f027ff9a69",
+  "id": "resilience4j-hedge-duration-supplier-copy",
+  "kind": "original"
+ },
+ "resilience4j-b288": {
+  "commit": "cec580d01b3fc33dcb501043463f18ca881b9779",
+  "id": "resilience4j-bulkhead-from-mutation",
+  "kind": "original"
+ },
+ "resilience4j-b370": {
+  "commit": "6c47dfbd440bfc62fe6f3ad3ce4ed683bf6a7de6",
+  "id": "resilience4j-circuitbreaker-cancel-auto-transition",
+  "kind": "candidate"
+ },
+ "resilience4j-b432": {
+  "commit": "a1a4acb85c83dbd1b1a67cd97dac994fb8bb034c",
+  "id": "resilience4j-retry-zero-interval-async",
+  "kind": "candidate"
+ },
+ "resilience4j-b473": {
+  "commit": "01be4a16a8dc599737699bfb8c005be1b807cde8",
+  "id": "resilience4j-core-randomization-factor-bound",
+  "kind": "candidate"
+ },
+ "resilience4j-b620": {
+  "commit": "09e450264277cb1387d68903041416818d691864",
+  "id": "resilience4j-retry-interrupt-npe",
+  "kind": "original"
+ },
+ "resilience4j-b622": {
+  "commit": "bb639b7d231ea6cf7e5a7a598c5749dddb3a30fc",
+  "id": "resilience4j-retry-checked-sleep-failure",
+  "kind": "candidate"
+ },
+ "resilience4j-b704": {
+  "commit": "758810132202876e93241583e14d660484cbfe05",
+  "id": "resilience4j-retry-async-result-consumer",
+  "kind": "candidate"
+ },
+ "resilience4j-b770": {
+  "commit": "1d0d303c59fe4d4fb562ee14e9851e5531f0f3fd",
+  "id": "resilience4j-retry-interrupt-flag",
+  "kind": "candidate"
+ },
+ "resilience4j-b897": {
+  "commit": "bdae34ae66a4f2d5d548b8e1c03d52358ce05f34",
+  "id": "resilience4j-ratelimiter-refresh-survives",
+  "kind": "original"
+ },
+ "resilience4j-b924": {
+  "commit": "a662dad254fd310c88de980f357d815f8650ef88",
+  "id": "resilience4j-retry-async-predicate-throws",
+  "kind": "candidate"
+ },
+ "resilience4j-b956": {
+  "commit": "302df7553749e71081b26b73cdb3b52fd0817eda",
+  "id": "resilience4j-retry-async-retry-event",
+  "kind": "candidate"
+ },
+ "roaringbitmap-b125": {
+  "commit": "db7112deead76b92563dab4af5776e65f972e338",
+  "id": "roaringbitmap-addoffset-mult65536",
+  "kind": "original"
+ },
+ "roaringbitmap-b155": {
+  "commit": "b20370a0e440fbd771c1b6a1ebdeee1d8da33ea2",
+  "id": "roaringbitmap-xor-shared-containers",
+  "kind": "original"
+ },
+ "roaringbitmap-b159": {
+  "commit": "b0a2e3649a1e7702d6cf154211dac1b3f9133870",
+  "id": "roaringbitmap-tobytearray-length",
+  "kind": "candidate"
+ },
+ "roaringbitmap-b183": {
+  "commit": "2242bc0e92386fb5630d7edd22f350ac7be268b9",
+  "id": "roaringbitmap-absent-values",
+  "kind": "original"
+ },
+ "roaringbitmap-b216": {
+  "commit": "38d06e4955ea983fba6f46d30fb1b9cf5d9c02dc",
+  "id": "roaringbitmap-flip-overflow",
+  "kind": "original"
+ },
+ "roaringbitmap-b220": {
+  "commit": "cdf71a3a2b965bedf04342f728eb066b7387342b",
+  "id": "roaringbitmap-ornot-rangeend",
+  "kind": "original"
+ },
+ "roaringbitmap-b311": {
+  "commit": "210b69bf298202058f1bc1f57226f4a5acf9a61c",
+  "id": "roaringbitmap-navigablemap-portable-strict",
+  "kind": "candidate"
+ },
+ "roaringbitmap-b312": {
+  "commit": "e0ede57176aa0dee72dc1cd5fc9a721c3f414f1e",
+  "id": "roaringbitmap-fastrank-stale-cache",
+  "kind": "original"
+ },
+ "roaringbitmap-b400": {
+  "commit": "593d65a18e05540a95be3ae6f739b1a233a2ad03",
+  "id": "roaringbitmap-ornot-mutate-input",
+  "kind": "original"
+ },
+ "roaringbitmap-b406": {
+  "commit": "0b422495a18f1c003d50bd9f2aff705436d137b8",
+  "id": "roaringbitmap-runcontainer-foreach",
+  "kind": "original"
+ },
+ "roaringbitmap-b411": {
+  "commit": "aacb84f5c3f7177084849c6d8dcfefb4cf630d72",
+  "id": "roaringbitmap-cow-shared-write",
+  "kind": "original"
+ },
+ "roaringbitmap-b458": {
+  "commit": "5268d7178913d3a9137fd3400736dd1b93309b62",
+  "id": "roaringbitmap-run-iterator-advance-rewind",
+  "kind": "candidate"
+ },
+ "roaringbitmap-b487": {
+  "commit": "c314373183f79a3dd2c75e6fc23d9502c8162b04",
+  "id": "roaringbitmap-64-xor-empty-container",
+  "kind": "original"
+ },
+ "roaringbitmap-b661": {
+  "commit": "baea79f84f78a8b697b10af5e3e0de034d6c66e8",
+  "id": "roaringbitmap-contains-range-end",
+  "kind": "original"
+ },
+ "roaringbitmap-b724": {
+  "commit": "de84fdbd5fac25e6bcbe4dbc74f7a4bfd33b47c4",
+  "id": "roaringbitmap-skipbytes-short",
+  "kind": "original"
+ },
+ "roaringbitmap-b752": {
+  "commit": "4b39aecb5004de98d95d7a42240ec42b0e11b21f",
+  "id": "roaringbitmap-buffer-array-equals",
+  "kind": "candidate"
+ },
+ "roaringbitmap-b767": {
+  "commit": "51fa3d6d2ca2e7b250b11e73f5c7c502b2e68069",
+  "id": "roaringbitmap-limit-overflow",
+  "kind": "original"
+ },
+ "roaringbitmap-b791": {
+  "commit": "08a78d395187c25ec798cab84ed3cfbf9d6d96ba",
+  "id": "roaringbitmap-appender-reset-dirty",
+  "kind": "original"
+ },
+ "roaringbitmap-b801": {
+  "commit": "c7bd6849f58418b69b8f47ea5667a252b3758a01",
+  "id": "roaringbitmap-reverse-iter-short",
+  "kind": "original"
+ },
+ "roaringbitmap-b804": {
+  "commit": "7d480025ce026c1fa2e4f0c45d858d0178822eba",
+  "id": "roaringbitmap-bitmap-contains-run-end",
+  "kind": "original"
+ },
+ "roaringbitmap-b855": {
+  "commit": "c037cc6eaa9d0cbea7bbca3bd044b80c79ab524b",
+  "id": "roaringbitmap-64-remove-container-type",
+  "kind": "candidate"
+ },
+ "roaringbitmap-b951": {
+  "commit": "eaa61caff211f10becbcb487b4e92284c68f1da2",
+  "id": "roaringbitmap-tolongarray-trailing-word",
+  "kind": "candidate"
+ },
+ "roaringbitmap-b963": {
+  "commit": "3046d3a953b799595a100aa2f6b093ad5a323dd6",
+  "id": "roaringbitmap-64-runoptimize-convert",
+  "kind": "candidate"
+ },
+ "synthetic-b194": {
+  "commit": "4d49e20bb284ba1aabfd68bde775aa55bfb7c401",
+  "id": "synthetic-id-swap",
+  "kind": "original"
+ },
+ "wiremock-b163": {
+  "commit": "d774636cd490e0f81ae7ada01414d8ddf0b20eda",
+  "id": "wiremock-scenario-replace-stub-version",
+  "kind": "original"
+ },
+ "wiremock-b321": {
+  "commit": "e08dd98d90d48a13e549de39b9e626785f17d819",
+  "id": "wiremock-multipart-name-filename",
+  "kind": "original"
+ },
+ "wiremock-b334": {
+  "commit": "bacd7165ee20d3c4e3d8d36866ccfdfe1c5db902",
+  "id": "wiremock-recording-invalid-json-body",
+  "kind": "candidate"
+ },
+ "wiremock-b409": {
+  "commit": "44957fe945a8a4eb2bd24e91738892be573833e6",
+  "id": "wiremock-scenario-remove-missing",
+  "kind": "candidate"
+ },
+ "wiremock-b509": {
+  "commit": "1770b9f22b39e2e8164042d22af66f3fd09dd5be",
+  "id": "wiremock-gzip-mislabelled-body",
+  "kind": "candidate"
+ },
+ "wiremock-b700": {
+  "commit": "12d552a6f7f0ba8744e62c00f81980a17bf4d8d0",
+  "id": "wiremock-scenario-remove-order",
+  "kind": "candidate"
+ },
+ "wiremock-b862": {
+  "commit": "268453e463416362035da460054fb93d87e2b1a9",
+  "id": "wiremock-array-remove-bounds",
+  "kind": "candidate"
+ },
+ "wiremock-b863": {
+  "commit": "c32982271d4c12b8b3d82dd1be18542294d7b875",
+  "id": "wiremock-diff-url-slash-hint",
+  "kind": "candidate"
+ },
+ "wiremock-b875": {
+  "commit": "c434a85f0bff99dfa0d68a5eb47c25b1f4d22ea6",
+  "id": "wiremock-parameters-null-one",
+  "kind": "original"
+ }
+}

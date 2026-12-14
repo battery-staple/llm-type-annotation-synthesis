@@ -1,0 +1,189 @@
+# Negative-examples study batch config (docs/negative_examples_plan.md).
+# Identical to project_config.yaml except: manifest_file, concurrency (1/1),
+# model (deepseek-v4.1-flash: hy4-flash is not in image lltas-runtime:0.3's catalog),
+# and execution.backend docker. Used unchanged for screening and for the batch.
+# Global pipeline policy. Per-benchmark settings (repository, build tool,
+# Java compatibility) live in benchmarks.yaml; machine-specific values come
+# from the environment (JAVA_HOME, GRADLE_USER_HOME, CHECKERFRAMEWORK).
+# Relative paths are resolved against this file's directory.
+
+triage:
+  mode: "manifest"
+  manifest_file: "benchmarks.negatives-rescreen.yaml"
+  # Commit scan depth per repository; default 20. Raise explicitly for large crawls.
+  depth: 20
+  # Maximum verified samples admitted downstream (not a scan cap): all non-root
+  # crawled commits are still ingested and triaged.
+  # limit: 1000
+  # Concurrent whole per-commit crawler runners; default 1, crawler mode only.
+  # Nested agent and build limits below are independent resource semaphores.
+  # jobs: 1
+  bugfix_threshold: 0.75
+
+# Global process limits: nested independent semaphores within each commit
+# pipeline. Agents are concurrent LLM calls (default 8); builds covers Gradle
+# compile/test/Checker invocations (default 2). triage.jobs bounds whole runners.
+concurrency:
+  agents: 1
+  builds: 1
+
+# Whole-stage transient retries, applied to every stage by the orchestrator.
+# `backoff_ms` is the exponential base: base << attempt gives 2s, 4s, 8s...
+# `attempts: 1` disables retries (one execution per stage).
+stage:
+  attempts: 1
+  backoff_ms: 1000
+
+paths:
+  eval_repos_dir: "eval-repos"
+  database: "data/pipeline.db"
+
+environment:
+  # Blank means: inherit JAVA_HOME / GRADLE_USER_HOME from the process.
+  java_home: ""
+  gradle_user_home: ""
+  # Blank means: use $CHECKERFRAMEWORK, else vendor/checker-framework-3.42.0.
+  checker_framework_home: ""
+  # Global defaults; a benchmark entry may override either value.
+  source_compatibility: "17"
+  target_compatibility: "17"
+
+guardrails:
+  mode: "lenient"
+
+model:
+  # The pipeline seeds its isolated OpenCode DB with the global account and
+  # credential rows, so opencode-go/* routes resolve normally.
+  default: "opencode-go/deepseek-v4.1-flash"
+  triage: "opencode-go/deepseek-v4.1-flash"
+  synthesis: "opencode-go/deepseek-v4.1-flash"
+  application: "opencode-go/deepseek-v4.1-flash"
+  repair: "opencode-go/deepseek-v4.1-flash"
+
+agent:
+  # Experiment profile: these are overrides of the code defaults (25/20/50).
+  steps:
+    synthesis: 100
+    application: 500
+    repair: 500
+  timeout_ms: 1200000
+  max_checker_invocations: 1000
+
+sample:
+  temperature: 0.0
+
+synthesis:
+  # Ceiling preset: capabilities switch on at this level or below it, while
+  # restrictions apply while the ceiling is at or under their threshold.
+  freedom_level: "level2"
+  # Per-feature levels override that preset. Defaults:
+  #   marker_lattice=level0 (required), default_qualifier=level0 (required),
+  #   default_qualifier_must_be_root=level0,
+  #   annotation_only_sources=level2 (required),
+  #   requires_qualifier=level1, ensures_qualifier=level1,
+  #   ensures_qualifier_if=level1, value_range_qualifiers=level2,
+  #   regex_qualifiers=level2, key_for_qualifiers=level2.
+  # Maximum freedom at this ceiling: every capability is available at every
+  # ceiling, and the only non-required restriction is disabled. This is
+  # behaviorally identical to the catalog defaults at level2, but makes the
+  # intent explicit and keeps it if the ceiling is lowered.
+  feature_levels:
+    marker_lattice: "level0"             # required; catalog default
+    default_qualifier: "level0"          # required; catalog default
+    default_qualifier_must_be_root: "disabled"
+    requires_qualifier: "level0"
+    ensures_qualifier: "level0"
+    ensures_qualifier_if: "level0"
+    value_range_qualifiers: "level0"
+    regex_qualifiers: "level0"
+    key_for_qualifiers: "level0"
+    # annotation_only_sources is a required restriction and cannot be disabled.
+  allowed_checkers: "all"
+  # The single built-in processor an agent may choose when allowed_checkers is
+  # "all" or "builtin_only". Never used as a silent fallback.
+  builtin_checker: "org.checkerframework.checker.nullness.NullnessChecker"
+  # Agent sessions (feedback rounds) per stage execution. Each failed session
+  # gets the validation problems appended to the next session's prompt.
+  retry_sessions: 2
+
+# Agent sessions (feedback rounds) per application stage execution. Rejected
+# edits are reset and the next session re-applies annotations from clean C-1.
+application:
+  retry_sessions: 2
+  # Coverage gate over the members the defect-fix production diff modified.
+  # "enforce" reveals the targets and rejects a placement that reaches none of
+  # them (the failure mode behind cmsx-00b0d381); "warn" reveals the targets
+  # and records a miss while keeping the tree; "off" performs no derivation,
+  # hides the targets, writes no audit, and imposes no constraint — the
+  # application prompt and cache key match the pre-coverage pipeline.
+  coverage_gate: "enforce"
+  # When true, application may only add imports from lattice qualifier packages
+  # and org.checkerframework.*. Default false so agents can import types needed
+  # when expanding `var` declarations to attach type annotations.
+  restrict_imports: false
+
+checker:
+  processor: "org.checkerframework.common.subtyping.SubtypingChecker"
+  category: "custom_qualifier_hierarchy"
+
+repair:
+  local_variable_annotations: "allowed"
+  # "frozen" (default) bans casts and coercions; "allowed" permits narrow cast
+  # use in the repair stage only, with every other guard left in force.
+  cast_policy: "allowed"
+  # Declaration annotations added by application. "frozen" (default) locks all
+  # of them; "application_added" lets repair remove or rewrite only annotations
+  # absent from clean C-1 (annotations already in C-1 stay frozen).
+  declaration_annotations: "application_added"
+  internet_access: false
+  # Feedback turns per repair execution. The effective bound is
+  # min(retry_turns, agent.max_checker_invocations).
+  retry_turns: 2
+
+prompt:
+  tell_non_triviality_error: false
+
+cache:
+  stages_dir: ".cache/stages-flake"
+  enabled: false
+
+# Build-integration preflight between ingestion and triage (no LLM calls).
+# Enabled by default so P1-P8 screen the build and the regression environment
+# before any LLM stage. A repository outside the supported envelope ends with
+# lifecycle status `unsupported` and a reason code (docs/dockerization_plan.md,
+# section 7.3). Set enabled: false to skip it; `pipeline preflight` always runs.
+preflight:
+  enabled: false
+  # P7: run the full test task at clean C-1 under the build timeout.
+  suite_check: true
+
+# Where harness Gradle builds and agent sessions run
+# (docs/dockerization_plan.md, Phases 1-3). "local": on the host, as before.
+# "docker": one container per Gradle invocation and per agent session from
+# `image` (build it with
+# `docker build -f docker/runtime.Dockerfile -t lltas-runtime:0.3 docker`);
+# `--backend` overrides this for one command.
+execution:
+  backend: "docker"
+  image: "lltas-runtime:0.3"
+  # Blank: resolved from `image` at startup and recorded in the run's config
+  # snapshot. Set it to refuse any other image.
+  image_id: ""
+  # Per build container. The checker fork alone requests a 4 GB heap; keep
+  # concurrency.builds x build_memory within the Docker VM's memory.
+  build_memory: "6g"
+  cpus: 4
+  # Per agent container, including the checker runs started by its helpers.
+  # concurrency.agents x agent_memory may exceed the Docker VM's memory (startup
+  # warns): only as many run-checker.sh calls run at once, across all pipeline
+  # processes, as agent_memory fits into the VM. The others wait, which counts
+  # against their agent's session timeout (agent.timeout_ms).
+  agent_memory: "6g"
+  # The only hosts agent containers can reach (HTTPS, through a proxy on an
+  # internal network), unless repair.internet_access is true. opencode-go
+  # models are served by opencode.ai.
+  agent_egress_hosts: ["opencode.ai"]
+
+verification:
+  scope: "full_suite"
+  baseline: "none"

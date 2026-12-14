@@ -1,0 +1,47 @@
+{
+ "adjudicated": 42,
+ "krippendorff_alpha_ordinal_labels": 0.4706855399117771,
+ "label_by_stratum": {
+  "negative_near_miss": {
+   "low": 26
+  },
+  "negative_obvious": {
+   "low": 12
+  },
+  "original": {
+   "high": 2,
+   "low": 61,
+   "medium": 6
+  }
+ },
+ "label_counts": {
+  "high": 2,
+  "low": 99,
+  "medium": 6
+ },
+ "n_pairs": 107,
+ "per_criterion": {
+  "F1": {
+   "agreement": 0.8037383177570093,
+   "cohen_kappa": 0.5403027823240589
+  },
+  "F2": {
+   "agreement": 0.5607476635514018,
+   "cohen_kappa": 0.2676569098587446
+  },
+  "F3": {
+   "agreement": 0.7757009345794392,
+   "cohen_kappa": 0.5862068965517241
+  },
+  "F4": {
+   "agreement": 0.4485981308411215,
+   "cohen_kappa": 0.20149253731343283
+  },
+  "localized_fix": {
+   "agreement": 0.5233644859813084,
+   "cohen_kappa": 0.27606792252586887
+  }
+ },
+ "spearman_p_findable": 0.591627964904325,
+ "spearman_p_fit": 0.7712603479622469
+}

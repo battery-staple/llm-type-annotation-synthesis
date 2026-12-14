@@ -1,0 +1,51 @@
+{
+ "cmsx-privilege-level-viewas": {
+  "deterministic_by_construction": true,
+  "evidence_runs": [
+   "d3ea5f59-63b7-4a58-b68a-931de01ca202"
+  ],
+  "reason": "registry defect: test_patch benchmarks/cmsx-privilege-level-viewas.diff was never committed; triage (TriageVerifier.verify) throws FileNotFoundException"
+ },
+ "resilience4j-circuitbreaker-cancel-auto-transition": {
+  "evidence_runs": [
+   "62a36f9e-b4e8-4ae7-a6df-3144c91ba3ec",
+   "e491b728-3f90-4df8-9e78-78d77db1f1d0"
+  ],
+  "reason": "ingestion pre-warm cannot resolve build plugin org.ysb33r.gradle:grolifant:0.10 (required by org.asciidoctor.convert 1.6.0 at this commit; absent from plugins.gradle.org), reproduced with the cache disabled; the pipeline's TRANSIENT_NETWORK class is a misclassification"
+ },
+ "resilience4j-core-randomization-factor-bound": {
+  "evidence_runs": [
+   "83cac4a5-f3a7-4211-8b5e-6e54deb73605",
+   "65773bf0-13cf-4b9b-804a-8c18f3dba4b6"
+  ],
+  "reason": "ingestion pre-warm cannot resolve build plugin org.ysb33r.gradle:grolifant:0.10 (required by org.asciidoctor.convert 1.6.0 at this commit; absent from plugins.gradle.org), reproduced with the cache disabled; the pipeline's TRANSIENT_NETWORK class is a misclassification"
+ },
+ "resilience4j-retry-async-retry-event": {
+  "evidence_runs": [
+   "5613963c-ac2d-4f92-8169-eddf0f7b9cd6",
+   "0e40a3a2-48be-4d5c-8cd0-c252c4698888"
+  ],
+  "reason": "ingestion pre-warm cannot resolve build plugin org.ysb33r.gradle:grolifant:0.10 (required by org.asciidoctor.convert 1.6.0 at this commit; absent from plugins.gradle.org), reproduced with the cache disabled; the pipeline's TRANSIENT_NETWORK class is a misclassification"
+ },
+ "resilience4j-retry-checked-sleep-failure": {
+  "evidence_runs": [
+   "0d5d8838-343e-4c5a-9e7e-31d114dce959",
+   "9eb20e0c-c82c-4c6d-a0a5-5f1cbe6a0159"
+  ],
+  "reason": "ingestion pre-warm cannot resolve build plugin org.ysb33r.gradle:grolifant:0.10 (required by org.asciidoctor.convert 1.6.0 at this commit; absent from plugins.gradle.org), reproduced with the cache disabled; the pipeline's TRANSIENT_NETWORK class is a misclassification"
+ },
+ "resilience4j-retry-interrupt-flag": {
+  "evidence_runs": [
+   "c39ebd07-8171-49d8-8b2b-5b877b68c70e",
+   "e74d8226-8fe4-4027-abf1-5f83356a42ef"
+  ],
+  "reason": "ingestion pre-warm cannot resolve build plugin org.ysb33r.gradle:grolifant:0.10 (required by org.asciidoctor.convert 1.6.0 at this commit; absent from plugins.gradle.org), reproduced with the cache disabled; the pipeline's TRANSIENT_NETWORK class is a misclassification"
+ },
+ "resilience4j-retry-zero-interval-async": {
+  "evidence_runs": [
+   "2778ea84-6222-4e5c-825e-4537c77d9f01",
+   "8763ba8d-5fcc-4173-b280-8fd5220b7784"
+  ],
+  "reason": "ingestion pre-warm cannot resolve build plugin org.ysb33r.gradle:grolifant:0.10 (required by org.asciidoctor.convert 1.6.0 at this commit; absent from plugins.gradle.org), reproduced with the cache disabled; the pipeline's TRANSIENT_NETWORK class is a misclassification"
+ }
+}
