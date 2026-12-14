@@ -791,16 +791,23 @@ code, pre {
 .stage-stepper {
   flex: 0 0 auto;
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(105px, 1fr));
   gap: 8px;
   margin-bottom: 16px;
+}
+
+/* Avoid an orphaned last stage card on narrower panes: use two even rows. */
+@media (max-width: 1265px) {
+  .stage-stepper {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
 }
 
 .step-card {
   background: var(--bg-elev);
   border: 1px solid var(--border);
   border-radius: 8px;
-  padding: 10px 12px;
+  padding: 10px;
   cursor: pointer;
   transition: border-color 0.15s, background 0.15s;
   text-align: left;
@@ -834,9 +841,13 @@ code, pre {
 }
 
 .step-name {
+  min-width: 0;
   font-weight: 600;
   text-transform: capitalize;
   font-size: 13px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .stage-dot {

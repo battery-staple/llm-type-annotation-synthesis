@@ -2580,13 +2580,29 @@
     const compact = stagesVisible && (wasCompact ? y > COMPACT_EXIT_PX : y > COMPACT_ENTER_PX);
     if (compact === wasCompact) return;
 
+    if (!compact) {
+      // Expanding the chrome moves the scroll container's top edge down. Do not
+      // compensate here: at the top of the content, keeping the same visual
+      // position would increase scrollTop and hide the first rows above the
+      // viewport (and could re-trigger compact mode in a feedback loop).
+      view.classList.remove("chrome-compact");
+      return;
+    }
+
     // Shrinking the chrome moves the scroll container's top edge up, so the
     // same scroll offset would make the content jump. Move scrollTop by the
     // opposite amount to keep the text under the cursor visually stationary.
     const beforeHeight = container.clientHeight;
-    view.classList.toggle("chrome-compact", compact);
+    view.classList.add("chrome-compact");
     const heightDelta = container.clientHeight - beforeHeight;
-    container.scrollTop -= heightDelta;
+    const anchoredTop = container.scrollTop - heightDelta;
+    // If shrinking the chrome leaves too little scroll offset, the next scroll
+    // event would immediately expand it again. Wait until there is enough room.
+    if (anchoredTop <= COMPACT_EXIT_PX) {
+      view.classList.remove("chrome-compact");
+      return;
+    }
+    container.scrollTop = anchoredTop;
   }
 
   function scheduleCompactChrome() {
