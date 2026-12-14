@@ -35,6 +35,17 @@ class CheckerInitScriptTest {
     }
 
     @Test
+    fun `bundled template injects harness classpath into all source sets via configureEach`() {
+        val template = resourceText("/templates/checker.init.gradle")
+        assertContains(template, "project.sourceSets.configureEach { ss ->")
+        assertContains(template, "ss.compileClasspath += project.files(checkerQualJar, customQualJar, extraFiles)")
+        assertContains(template, "ss.runtimeClasspath += project.files(checkerQualJar, customQualJar, extraFiles)")
+        assertFalse(template.contains("project.sourceSets.main.compileClasspath +="))
+        assertFalse(template.contains("project.sourceSets.test.compileClasspath +="))
+        assertFalse(template.contains("project.sourceSets.test.runtimeClasspath +="))
+    }
+
+    @Test
     fun `bundled template accepts harness-owned astubs without inlining them`() {
         val template = resourceText("/templates/checker.init.gradle")
         assertContains(template, "CF_ASTUBS")

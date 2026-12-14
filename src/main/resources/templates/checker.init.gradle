@@ -492,9 +492,12 @@ gradle.beforeProject { project ->
             // annotation method 'value()' in type 'SubtypeOf'", which -Werror builds
             // turn into a failure. The processor is never attached to normal
             // compileJava/test tasks; only the dedicated checkerPass above runs it.
-            project.sourceSets.main.compileClasspath += project.files(checkerQualJar, customQualJar, extraFiles)
-            project.sourceSets.test.compileClasspath += project.files(checkerQualJar, customQualJar, extraFiles)
-            project.sourceSets.test.runtimeClasspath += project.files(checkerQualJar, customQualJar, extraFiles)
+            // Configure every source set (not only main/test) so extra source sets
+            // such as generated sources also resolve qualifier imports.
+            project.sourceSets.configureEach { ss ->
+                ss.compileClasspath += project.files(checkerQualJar, customQualJar, extraFiles)
+                ss.runtimeClasspath += project.files(checkerQualJar, customQualJar, extraFiles)
+            }
 
             // Tests receive the checker/custom qualifier classes but never the processor.
             project.tasks.withType(Test).configureEach { testTask ->
