@@ -240,6 +240,15 @@ data class BuildSection(
     @SerialName("test_compile_task") val testCompileTask: String = "testClasses",
     @SerialName("checker_task") val checkerTask: String = "checkerPass",
     /**
+     * Extra Gradle compile tasks the agent's `run-checker.sh` runs before the
+     * checker whenever it falls back to Gradle (for example a project-specific
+     * generated-source compile task). This keeps the agent's own feedback loop
+     * aligned with sources the harness compile gate builds, without pulling the
+     * full test-compilation task into every checker invocation.
+     */
+    @SerialName("pre_checker_compile_tasks")
+    val preCheckerCompileTasks: List<String> = emptyList(),
+    /**
      * Feature version of the JDK that runs Gradle in the runtime image (set as
      * `JAVA_HOME` there). Old Gradle wrappers cannot run on JDK 21, and some
      * build plugins need a newer one. The local backend ignores it and uses

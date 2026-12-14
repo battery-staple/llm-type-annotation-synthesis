@@ -339,6 +339,127 @@ class CheckerInitScriptFixtureTest {
         assertFalse(":checkerPass" in output, output)
     }
 
+    // --- Generated-source staleness --------------------------------------------
+
+    /**
+     * Agrona's generatePrimitiveSpecialisations declares outputs.dir but no
+     * inputs, so Gradle marks it UP-TO-DATE and keeps stale generated sources
+     * after a generator main source edit. The init script adds main sources as
+     * inputs for JavaExec source generators (by generate* name or generated
+     * source output), while unrelated JavaExec tasks stay UP-TO-DATE.
+     */
+    @Test
+    fun `editing a main source regenerates JavaExec source generators instead of staying up to date`() = fixture { p ->
+        p.groovyBuild(
+            """
+            def generatedDir = layout.buildDirectory.dir('generated-src')
+            def specialisedDir = layout.buildDirectory.dir('generated-specialised')
+            sourceSets {
+                generated {
+                    java.srcDir generatedDir
+                    compileClasspath += sourceSets.main.runtimeClasspath
+                }
+                specialised {
+                    java.srcDir specialisedDir
+                    compileClasspath += sourceSets.main.runtimeClasspath
+                }
+                tools {
+                    java.srcDir 'src/tools/java'
+                }
+            }
+            tasks.register('generateDemo', JavaExec) {
+                mainClass = 'demo.gen.Generator'
+                classpath = sourceSets.main.runtimeClasspath
+                outputs.dir generatedDir
+                args 'src/main/java/demo/app/Input.java',
+                    'build/generated-src/demo/app/Generated.java',
+                    'Generated'
+            }
+            tasks.register('specialiseSources', JavaExec) {
+                mainClass = 'demo.gen.Generator'
+                classpath = sourceSets.main.runtimeClasspath
+                outputs.dir specialisedDir
+                args 'src/main/java/demo/app/Input.java',
+                    'build/generated-specialised/demo/app/Specialised.java',
+                    'Specialised'
+            }
+            tasks.register('writeOther', JavaExec) {
+                mainClass = 'demo.gen.Other'
+                classpath = sourceSets.tools.runtimeClasspath
+                outputs.file layout.buildDirectory.file('other.txt')
+            }
+            """
+        )
+        p.source(
+            "src/main/java/demo/gen/Generator.java",
+            """
+            package demo.gen;
+
+            import java.nio.file.Files;
+            import java.nio.file.Path;
+            import java.nio.file.Paths;
+
+            public final class Generator {
+                public static void main(String[] args) throws Exception {
+                    Path input = Paths.get(args[0]);
+                    Path output = Paths.get(args[1]);
+                    Files.createDirectories(output.getParent());
+                    java.util.regex.Matcher matcher = java.util.regex.Pattern
+                        .compile("VERSION_[A-Z]+").matcher(Files.readString(input));
+                    if (!matcher.find()) throw new IllegalStateException("missing marker");
+                    String marker = matcher.group();
+                    Files.writeString(output,
+                        "package demo.app;\npublic final class " + args[2] +
+                            " { public static final String MARKER = \"" + marker + "\"; }\n");
+                }
+            }
+            """.trimIndent() + "\n",
+        )
+        p.source(
+            "src/tools/java/demo/gen/Other.java",
+            """
+            package demo.gen;
+
+            import java.nio.file.Files;
+            import java.nio.file.Paths;
+
+            public final class Other {
+                public static void main(String[] args) throws Exception {
+                    Files.writeString(Paths.get("build/other.txt"), "other\n");
+                }
+            }
+            """.trimIndent() + "\n",
+        )
+        val input = p.dir.resolve("src/main/java/demo/app/Input.java")
+        input.parentFile.mkdirs()
+        input.writeText("package demo.app;\nfinal class Input { static final String VERSION = \"VERSION_ONE\"; }\n")
+        val generated = p.dir.resolve("build/generated-src/demo/app/Generated.java")
+        val specialised = p.dir.resolve("build/generated-specialised/demo/app/Specialised.java")
+
+        assertSucceeded(p.run("generateDemo", "specialiseSources", "writeOther"),
+            ":generateDemo", ":specialiseSources", ":writeOther")
+        assertTrue("VERSION_ONE" in generated.readText(), generated.readText())
+        assertTrue("VERSION_ONE" in specialised.readText(), specialised.readText())
+
+        val second = p.run("generateDemo", "specialiseSources", "writeOther")
+        assertEquals(TaskOutcome.UP_TO_DATE, second.task(":generateDemo")?.outcome, second.output)
+        assertEquals(TaskOutcome.UP_TO_DATE, second.task(":specialiseSources")?.outcome, second.output)
+        assertEquals(TaskOutcome.UP_TO_DATE, second.task(":writeOther")?.outcome, second.output)
+
+        input.writeText("package demo.app;\nfinal class Input { static final String VERSION = \"VERSION_TWO\"; }\n")
+
+        val afterEdit = p.run("generateDemo", "specialiseSources", "writeOther")
+        assertEquals(TaskOutcome.SUCCESS, afterEdit.task(":generateDemo")?.outcome, afterEdit.output)
+        assertEquals(TaskOutcome.SUCCESS, afterEdit.task(":specialiseSources")?.outcome, afterEdit.output)
+        assertTrue("VERSION_TWO" in generated.readText(), "stale generated source:\n${generated.readText()}")
+        assertTrue("VERSION_TWO" in specialised.readText(), "stale generated source:\n${specialised.readText()}")
+        assertEquals(
+            TaskOutcome.UP_TO_DATE,
+            afterEdit.task(":writeOther")?.outcome,
+            "unrelated JavaExec tasks must not gain main sources as inputs:\n${afterEdit.output}",
+        )
+    }
+
     // --- Build cache -----------------------------------------------------------
 
     /**

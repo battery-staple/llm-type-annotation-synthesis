@@ -153,5 +153,29 @@ class BenchmarkFamilyManifestTest {
         families.forEach { fam ->
             assertTrue(fam.targetBenchmarks.isNotEmpty(), "Family ${fam.id} must have at least one target benchmark")
         }
+
+        val sourceIds = families.map { it.sourceBenchmark.benchmarkId.canonical }
+        assertEquals(
+            sourceIds.size,
+            sourceIds.toSet().size,
+            "Expected no duplicate source_benchmark among families: $sourceIds"
+        )
+
+        val combined = BenchmarkManifestLoader.resolveFamily(families, "owned-vs-shared-mutation")
+        assertNotNull(combined, "Expected combined owned-vs-shared-mutation family")
+        assertEquals("roaringbitmap-ornot-mutate-input", combined.sourceBenchmark.benchmarkId.canonical)
+        assertEquals(
+            setOf(
+                "roaringbitmap-ornot-mutate-input",
+                "resilience4j-bulkhead-from-mutation",
+                "roaringbitmap-xor-shared-containers",
+                "roaringbitmap-cow-shared-write"
+            ),
+            (listOf(combined.sourceBenchmark) + combined.targetBenchmarks)
+                .map { it.benchmarkId.canonical }
+                .toSet()
+        )
+        assertEquals(3, combined.targetBenchmarks.size)
+        assertNull(BenchmarkManifestLoader.resolveFamily(families, "roaringbitmap-owned-vs-shared-container"))
     }
 }

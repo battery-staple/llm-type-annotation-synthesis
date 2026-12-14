@@ -35,6 +35,21 @@ class CheckerInitScriptTest {
     }
 
     @Test
+    fun `bundled template wires main sources into JavaExec source generators only`() {
+        val template = resourceText("/templates/checker.init.gradle")
+        assertContains(template, "class SourceGeneratorTasks")
+        assertContains(template, "task.name.toLowerCase(java.util.Locale.ROOT).startsWith('generate')")
+        assertContains(template, "project.tasks.withType(org.gradle.api.tasks.JavaExec).configureEach { execTask ->")
+        assertContains(template, "mainSourceSet.allSource.minus(execTask.outputs.files)")
+        assertContains(template, "withPropertyName('harnessMainSources')")
+        assertContains(template, "org.gradle.api.tasks.PathSensitivity.RELATIVE")
+        assertContains(template, "it.name != 'main'")
+        // Source generators gain inputs; unrelated tasks are never forced to rerun.
+        assertFalse("execTask.outputs.upToDateWhen" in template)
+        assertFalse("execTask.inputs.files(mainSourceSet.allSource)" in template)
+    }
+
+    @Test
     fun `bundled template injects harness classpath into all source sets via configureEach`() {
         val template = resourceText("/templates/checker.init.gradle")
         assertContains(template, "project.sourceSets.configureEach { ss ->")

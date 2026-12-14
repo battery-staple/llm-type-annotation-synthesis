@@ -83,6 +83,7 @@ class RepairStage(
             "checker_category" to checkerCategoryName(checker.checkerCategory),
             "quals" to checker.qualifierClassNames.map { it.value }.sorted(),
         )
+        val preCheckerCompileTasks = ctx.build.preCheckerCompileTasks
         val configSlice = buildStageRetryConfig(ctx) + mapOf(
             "model_repair" to ctx.config.model.repairModel,
             "agent_steps_repair" to ctx.config.agent.steps.repair,
@@ -107,7 +108,11 @@ class RepairStage(
             "dependent_qualifiers" to BuiltinCheckerCatalog.enabledDependentQualifierNames(
                 ctx.config.effectiveFreedomPolicy()
             ).sorted(),
-        )
+        ) + if (preCheckerCompileTasks.isNotEmpty()) {
+            mapOf("pre_checker_compile_tasks" to preCheckerCompileTasks)
+        } else {
+            emptyMap()
+        }
         return CacheKeys.compute(ctx, stageName, stageInput, emptyList(), configSlice, promptContent, includeSampleIdentity = !isDeterministic)
     }
 
@@ -743,7 +748,7 @@ class RepairStage(
         // The pipeline-owned Gradle settings stub is git-ignored and must not
         // be copied into agent workspaces. Name-based exclusion also hides a
         // real settings.gradle, which is acceptable: agents only edit source.
-        val MIRROR_EXCLUDES = setOf(".agent-libs", "run-checker.sh", Git.GRADLE_SETTINGS_STUB)
+        val MIRROR_EXCLUDES = setOf(".agent-libs", "run-checker.sh", "run-compile.sh", Git.GRADLE_SETTINGS_STUB)
     }
 }
 
@@ -864,6 +869,11 @@ internal fun prepareRepairWorkspace(
         )
     }
     writeCheckerInitScript(workspace)
+    writeRunCompileScript(
+        workspace, checker, ctx, layout,
+        tasks = listOf(ctx.build.testCompileTask),
+        role = "Repair",
+    )
     writeRunCheckerScript(
         workspace, checker, ctx, layout,
         redactDiagnostics = ctx.config.repair.redactDiagnostics,
@@ -1021,6 +1031,14 @@ internal fun writeRunCheckerScript(
     // invocation repair is allowed to make.
     val counterDir = if (counterSubdir.isBlank()) layout.counterDir else "${layout.counterDir}/$counterSubdir"
     val script = workspace.resolve("run-checker.sh")
+    val gradleTasks = (
+        ctx.build.preCheckerCompileTasks +
+            listOf(ctx.build.checkerTask)
+        )
+        .map { qualifiedTask(ctx.build, it) }
+        .distinct()
+        .joinToString(" ")
+    val forceGradleForPrecompile = if (ctx.build.preCheckerCompileTasks.isNotEmpty()) "1" else "0"
     val cacheRelDir = ctx.build.subproject
         .trim()
         .trim(':')
@@ -1065,8 +1083,10 @@ internal fun writeRunCheckerScript(
         fi
         $CHECKER_REDACT_PLACEHOLDER
         CACHE_DIR="${'$'}SCRIPT_DIR/$cacheRelDir"
+        FORCE_GRADLE_FOR_PRECOMPILE=$forceGradleForPrecompile
         FAST_PATH=0
-        if [ -z "${'$'}{CF_FORCE_GRADLE:-}" ] \
+        if [ "${'$'}FORCE_GRADLE_FOR_PRECOMPILE" = "0" ] \
+          && [ -z "${'$'}{CF_FORCE_GRADLE:-}" ] \
           && [ -s "${'$'}CACHE_DIR/javac.args" ] \
           && [ -s "${'$'}CACHE_DIR/javac.jvm-args" ] \
           && [ -s "${'$'}CACHE_DIR/javac.bin" ] \
@@ -1132,7 +1152,7 @@ internal fun writeRunCheckerScript(
             exec "${'$'}JAVAC_BIN" "${'$'}{JVM_FLAGS[@]}" "@${'$'}CACHE_DIR/javac.args" "${'$'}{EXTRA_ARGS[@]}"
           fi
         fi
-        exec "${ctx.build.wrapperExecutable}" ${qualifiedTask(ctx.build, ctx.build.checkerTask)} --init-script "${layout.initScript}" --build-cache -Dorg.gradle.daemon.idletimeout=180000${agentGradleArgs(layout)}
+        exec "${ctx.build.wrapperExecutable}" $gradleTasks --init-script "${layout.initScript}" --build-cache -Dorg.gradle.daemon.idletimeout=180000${agentGradleArgs(layout)}
         """.trimIndent()
             .replace("$CHECKER_SLOT_PLACEHOLDER\n", layout.checkerSlotPrelude.ifBlank { null }?.plus("\n").orEmpty())
             .replace(
@@ -1231,15 +1251,15 @@ internal fun repairLocalVariableRule(policy: LocalAnnotationPolicy): String = wh
     LocalAnnotationPolicy.FROZEN ->
         "- NEVER add, remove, move, or rewrite a type-use qualifier annotation on a\n" +
             "  declaration or its parts: fields, parameters, return types, local-variable\n" +
-            "  types, and the type arguments or nested types of a declaration. Qualifiers\n" +
-            "  on cast expressions inside method bodies are governed by the cast rule below."
+            "  types, and the type arguments or nested types of a declaration. Casts inside\n" +
+            "  any editable body or initializer expression are governed by the cast rule below."
     LocalAnnotationPolicy.ALLOWED ->
         "- NEVER add, remove, move, or rewrite a type-use qualifier annotation on a\n" +
             "  declaration or its parts: fields, parameters, return types, and the type\n" +
             "  arguments or nested types of a declaration. You MAY add, remove, move, or\n" +
             "  rewrite type-use qualifiers on local-variable types inside method bodies;\n" +
-            "  declarations, signatures, fields, and headers stay frozen. Qualifiers on\n" +
-            "  cast expressions inside method bodies are governed by the cast rule below."
+            "  declarations, signatures, fields, and headers stay frozen. Casts inside any\n" +
+            "  editable body or initializer expression are governed by the cast rule below."
 }
 
 /** Whole clause injected into the repair prompt for the configured declaration-annotation policy. */
@@ -1250,12 +1270,13 @@ internal fun repairDeclarationAnnotationRule(policy: DeclarationAnnotationPolicy
             "  type parameter), including type-use annotations written there."
     DeclarationAnnotationPolicy.APPLICATION_ADDED ->
         """- Declaration annotations drawn from the qualifiers listed above may be
-  removed or rewritten ONLY if they are clearly incorrect and body repair is impossible
-  or clearly incorrect. All other declaration annotations are strictly frozen: do not
-  remove or change them. Do not introduce a declaration-annotation name that
-  is not already used in this tree. Prefer strongly to fix the bodies of methods such
-  that they uphold the contract given by their annotations. However, if a contract clearly
-  does not match the method's intended semantics, you may remove or correct it.
+  removed or rewritten ONLY if they are clearly incorrect and repair without editing
+  the declaration is impossible or clearly incorrect. All other declaration annotations
+  are strictly frozen: do not remove or change them. Do not introduce a declaration-annotation
+  name that is not already used in this tree. Prefer strongly to fix method bodies and
+  editable initializer expressions such that they uphold the contract given by their
+  annotations. However, if a contract clearly does not match the method's intended
+  semantics, you may remove or correct it.
   Never remove or change annotations mechanically or across many sites: evaluate each 
   annotation individually on a case-by-case basis before modifying it. `@SuppressWarnings` 
   and other suppressions remain forbidden."""
@@ -1273,13 +1294,15 @@ internal fun repairCastRule(policy: CastPolicy): String = when (policy) {
             "  follows from the code. A diagnostic's `required` type is what the checker\n" +
             "  could not prove, not evidence that the expression satisfies it. Use a cast\n" +
             "  only to restate a fact established by an earlier check or a trust-boundary\n" +
-            "  invariant in the same method; a cast that merely changes the qualifier on an\n" +
-            "  already-typed value at a call site is an unchecked assertion, not a repair.\n" +
+            "  invariant in the same method or initializer; a cast that merely changes the\n" +
+            "  qualifier on an already-typed value at a call site is an unchecked assertion,\n" +
+            "  not a repair.\n" +
             "  If you find yourself adding casts at several call sites to clear a batch of\n" +
             "  diagnostics, stop — casts are not a general repair strategy. If the fact is\n" +
             "  not established, revert the cast and leave the diagnostic unresolved.\n" +
             "  Suppressions, `@AssumeAssertion`, and edits to declarations, tests, or build\n" +
-            "  files remain forbidden."
+            "  files remain forbidden (other than the editable body statements, field\n" +
+            "  initializer expressions, and policy-allowed annotations described above)."
 }
 
 /**

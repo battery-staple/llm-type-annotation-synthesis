@@ -42,7 +42,7 @@ class RepairPromptTest {
     private val unscopedLocalTypeArgs = "type arguments, or nested types."
     private val blanketQualifierBan = "a type-use qualifier annotation, including"
     private val allowedLocalRule = "type-use qualifiers on local-variable types"
-    private val castRuleOwnsCastQualifiers = "Qualifiers on cast expressions inside method bodies are governed by the cast rule below."
+    private val castRuleOwnsCastQualifiers = "Casts inside any editable body or initializer expression are governed by the cast rule below."
     private val frozenCastRule = "NEVER add a type-annotated cast"
     private val allowedCastRule = "Casts are a last resort: first change method-body logic so the qualifier"
     private val frozenDeclarationRule = "Declaration annotations are frozen"
@@ -80,10 +80,13 @@ class RepairPromptTest {
             CastPolicy.FROZEN,
             DeclarationAnnotationPolicy.APPLICATION_ADDED,
         )
-        assertTrue(latticeDeclarationRule in prompt.normalized(), prompt)
-        assertTrue("All other declaration annotations are frozen: do not remove or change them" in prompt.normalized(), prompt)
-        assertTrue("Do not introduce a declaration-annotation name that is not already used in this tree" in prompt.normalized(), prompt)
-        assertTrue("If a contract does not match the method's intended semantics, remove or correct it rather than adding casts to satisfy it." in prompt.normalized(), prompt)
+        val normalized = prompt.normalized()
+        assertTrue(latticeDeclarationRule in normalized, prompt)
+        assertTrue("All other declaration annotations are" in normalized, prompt)
+        assertTrue("do not remove or change them" in normalized, prompt)
+        assertTrue("Do not introduce a declaration-annotation name that is not already used in this tree" in normalized, prompt)
+        assertTrue("method's intended semantics" in normalized, prompt)
+        assertTrue("remove or correct it" in normalized, prompt)
         assertFalse(frozenDeclarationRule in prompt, prompt)
         // Suppressions stay forbidden under both policies.
         assertTrue("`@SuppressWarnings` and other suppressions remain forbidden" in prompt.normalized(), prompt)
@@ -104,6 +107,50 @@ class RepairPromptTest {
         listOf("harness", "pipeline", "application stage", "original bug").forEach { leak ->
             assertFalse(leak in prompt, "benchmark framing leaked into the prompt: $leak")
         }
+    }
+
+    @Test
+    fun `prompt states editable bodies and initializer expressions`() {
+        val template = PromptTemplates.load("repair.md").normalized()
+        assertTrue(
+            "You may edit **statements and expressions** inside method bodies, constructor bodies, compact constructor bodies, and static/instance initializer bodies, plus field initializer expressions (for example, the right-hand side of `= ...`)." in template,
+            template,
+        )
+        assertTrue(castRuleOwnsCastQualifiers in template, template)
+        assertFalse("only statements and expressions inside method bodies" in template, template)
+        assertFalse("field declarations, field initializers" in template, template)
+        assertFalse("field initializers" in template, template)
+        assertFalse("static/instance initializers" in template, template)
+    }
+
+    @Test
+    fun `prompt freezes declaration structure without freezing initializer expressions`() {
+        val template = PromptTemplates.load("repair.md").normalized()
+        assertTrue(
+            "NEVER change signatures, declarations, or headers: no edits to class/interface/enum headers, method/constructor signatures, `throws` clauses, type parameters, or field declarations (types, names, or modifiers)." in template,
+            template,
+        )
+        assertTrue(
+            "Declaration annotations stay frozen except where the declaration-annotation policy below explicitly allows removing or rewriting added declaration annotations." in template,
+            template,
+        )
+    }
+
+    @Test
+    fun `prompt documents compile and checker helpers and generated sources`() {
+        val prompt = render(LocalAnnotationPolicy.FROZEN, CastPolicy.FROZEN).normalized()
+        assertTrue(
+            "Use `./run-compile.sh` to run the same compile gate (`testCompileTask`) that validates accepted edits." in prompt,
+            prompt,
+        )
+        assertTrue("compiles production, generated, and test sources" in prompt, prompt)
+        assertTrue(
+            "when pre-checker compile tasks are configured, builds production and generated sources before running the checker" in prompt,
+            prompt,
+        )
+        assertTrue("Generated sources under `build/` are not collected from this workspace" in prompt, prompt)
+        assertTrue("edit the real source it was generated from and compile or regenerate it" in prompt, prompt)
+        assertTrue("Plain `./gradlew` does **not** see the synthesised qualifiers" in prompt, prompt)
     }
 
     @Test
@@ -181,11 +228,13 @@ class RepairPromptTest {
         assertFalse("castNonNull" in prompt, prompt)
         assertFalse("NullnessUtil" in prompt, prompt)
 
-        assertTrue("NEVER change signatures, declarations" in prompt, prompt)
-        assertTrue("field declarations, field initializers" in prompt, prompt)
+        assertTrue("NEVER change signatures, declarations, or headers" in prompt.normalized(), prompt)
+        assertTrue("field declarations (types, names, or modifiers)" in prompt.normalized(), prompt)
+        assertTrue("field initializer expressions" in prompt.normalized(), prompt)
+        assertFalse("field declarations, field initializers" in prompt.normalized(), prompt)
         assertTrue("NEVER add `@SuppressWarnings`, `@AssumeAssertion`, or any suppression." in prompt, prompt)
         assertTrue("NEVER modify tests, build scripts" in prompt, prompt)
-        assertTrue("edits to declarations, tests, or build files remain forbidden." in prompt.normalized(), prompt)
+        assertTrue("edits to declarations, tests, or build files remain forbidden" in prompt.normalized(), prompt)
     }
 
     @Test

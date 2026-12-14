@@ -115,10 +115,18 @@ pre-extension form.
 - Annotation and qualifier names — including polymorphic qualifier FQCNs —
   severities, paths, and line/column numbers remain public and are preserved.
 - Qualifier names in the prompt are **public**; the repair stage does not hide
-  them. The annotated baseline is frozen by default: declarations, signatures,
-  type annotations, tests, build scripts, `package-info.java`, and `.astub`
-  files may not change. Any `CertifiedGuards` call in the tree is part of that
-  frozen baseline: never add, remove, rename, or change its literals.
+  them. Editable code is limited to statements and expressions inside method,
+  constructor, compact-constructor, and static/instance-initializer bodies plus
+  field initializer expressions; declarations, signatures, headers, `throws`
+  clauses, type parameters, field declarations, type annotations, tests, build
+  scripts, `package-info.java`, and `.astub` files stay frozen by default. Any
+  `CertifiedGuards` call in the tree is part of that frozen baseline: never
+  add, remove, rename, or change its literals.
+- The repair prompt documents `./run-compile.sh` (the same `testCompileTask`
+  compile gate used for acceptance), `./run-checker.sh` (which also runs
+  configured pre-checker production/generated compile tasks before checking),
+  and that generated sources under `build/` must be changed by editing and
+  regenerating their real source.
 - `repair.declaration_annotations: application_added` is the one exception. It
   lets repair remove or rewrite declaration annotations that application added,
   but never annotations present in clean C-1, and never a new declaration-

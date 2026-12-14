@@ -94,6 +94,7 @@ class ApplicationStage(
         } else {
             mapOf("test_view_redactions_sha" to redactions.fingerprint())
         }
+        val preCheckerCompileTasks = ctx.build.preCheckerCompileTasks
         val configSlice = buildStageRetryConfig(ctx) + mapOf(
             "model_application" to ctx.config.model.applicationModel,
             "agent_steps_application" to ctx.config.agent.steps.application,
@@ -126,6 +127,10 @@ class ApplicationStage(
             mapOf("coverage_gate" to coverageMode.name.lowercase())
         } + if (ctx.build.excludedTests.isNotEmpty()) {
             mapOf("excluded_tests" to ctx.build.excludedTests)
+        } else {
+            emptyMap()
+        } + if (preCheckerCompileTasks.isNotEmpty()) {
+            mapOf("pre_checker_compile_tasks" to preCheckerCompileTasks)
         } else {
             emptyMap()
         }
@@ -972,34 +977,36 @@ internal fun prepareWorkspace(
 }
 
 /**
- * Compile helper for the application agent. It compiles production and test
- * sources through the harness init script, so the qualifier jar and
- * checker-qual are on the classpath exactly as in the harness compile. It never
- * runs the checker or the tests: placement steering through checker output is
- * the ablation measured by `prompt.tell_non_triviality_error`, so the checker is
- * exposed separately and budget-limited through `run-checker.sh` for
- * self-validation only.
+ * Compile helper shared by the application and repair agents. It compiles the
+ * requested Gradle tasks through the harness init script, so the qualifier jar
+ * and checker-qual are on the classpath exactly as in the harness compile. It
+ * never runs the checker or the tests. Application uses it for placement sanity
+ * (checker output is separately budget-limited through `run-checker.sh`);
+ * repair uses the harness compile-gate task so generated/test-source breakage
+ * is visible inside the session instead of only after it ends.
  */
 internal fun writeRunCompileScript(
     workspace: File,
     checker: CheckerConfig,
     ctx: RunContext,
     layout: AgentLayout = AgentLayout.HOST,
+    tasks: List<String> = listOf(ctx.build.compileTask, "compileTestJava"),
+    role: String = "Application",
 ) {
     val helper = workspace.resolve("run-compile.sh")
-    val tasks = listOf(ctx.build.compileTask, "compileTestJava")
+    val qualifiedTasks = tasks
         .distinct()
         .joinToString(" ") { qualifiedTask(ctx.build, it) }
     helper.writeText(
         """
         #!/usr/bin/env bash
-        # Application compile helper: compiles main and test sources with the qualifier
+        # $role compile helper: compiles the configured source set(s) with the qualifier
         # jar on the classpath. Does not run the checker or tests. Not part of the audited diff.
         set -u
         SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
         cd "${'$'}SCRIPT_DIR"
         $HARNESS_ENV_PLACEHOLDER
-        exec "${ctx.build.wrapperExecutable}" $tasks --init-script "${layout.initScript}" --console=plain --build-cache -Dorg.gradle.daemon.idletimeout=180000${agentGradleArgs(layout)}
+        exec "${ctx.build.wrapperExecutable}" $qualifiedTasks --init-script "${layout.initScript}" --console=plain --build-cache -Dorg.gradle.daemon.idletimeout=180000${agentGradleArgs(layout)}
         """.trimIndent().replace(HARNESS_ENV_PLACEHOLDER, harnessEnvExports(checker, ctx, layout)),
     )
     helper.setExecutable(true)

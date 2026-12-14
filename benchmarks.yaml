@@ -254,6 +254,7 @@ benchmarks:
       compile_task: "compileJava"
       test_task: "test"
       checker_task: "checkerPass"
+      pre_checker_compile_tasks: ["compileGeneratedJava"]
   - id: "agrona-readline-unsigned"
     expected_preflight: "pass"
     expected_preflight_basis: "phase0_probes"
@@ -274,6 +275,7 @@ benchmarks:
       compile_task: "compileJava"
       test_task: "test"
       checker_task: "checkerPass"
+      pre_checker_compile_tasks: ["compileGeneratedJava"]
   - id: "agrona-readutf-unsigned-length"
     expected_preflight: "pass"
     expected_preflight_basis: "phase0_probes"
@@ -294,6 +296,7 @@ benchmarks:
       compile_task: "compileJava"
       test_task: "test"
       checker_task: "checkerPass"
+      pre_checker_compile_tasks: ["compileGeneratedJava"]
   # --- Second sweep entries (2026-12-12; see docs/candidate_commits.md,
   # "Second sweep"). expected_preflight_basis is "blind" for all of them:
   # static verification only; no triage or preflight has run yet.
@@ -412,6 +415,7 @@ benchmarks:
       compile_task: "compileJava"
       test_task: "test"
       checker_task: "checkerPass"
+      pre_checker_compile_tasks: ["compileGeneratedJava"]
   - id: "agrona-readstringutf8-byteorder"
     expected_preflight: "pass"
     expected_preflight_basis: "blind"
@@ -431,6 +435,7 @@ benchmarks:
       compile_task: "compileJava"
       test_task: "test"
       checker_task: "checkerPass"
+      pre_checker_compile_tasks: ["compileGeneratedJava"]
   - id: "agrona-asciiencoding-nonascii-digits"
     expected_preflight: "pass"
     expected_preflight_basis: "blind"
@@ -450,6 +455,7 @@ benchmarks:
       compile_task: "compileJava"
       test_task: "test"
       checker_task: "checkerPass"
+      pre_checker_compile_tasks: ["compileGeneratedJava"]
   - id: "agrona-readstringascii-position"
     expected_preflight: "pass"
     expected_preflight_basis: "blind"
@@ -469,6 +475,7 @@ benchmarks:
       compile_task: "compileJava"
       test_task: "test"
       checker_task: "checkerPass"
+      pre_checker_compile_tasks: ["compileGeneratedJava"]
   - id: "jsqlparser-partition-key-kind"
     expected_preflight: "pass"
     expected_preflight_basis: "blind"
@@ -972,6 +979,7 @@ benchmarks:
       compile_task: "compileJava"
       test_task: "test"
       checker_task: "checkerPass"
+      pre_checker_compile_tasks: ["compileGeneratedJava"]
   - id: "agrona-biint-remove-unmap"
     expected_preflight: "pass"
     expected_preflight_basis: "blind"
@@ -992,6 +1000,7 @@ benchmarks:
       compile_task: "compileJava"
       test_task: "test"
       checker_task: "checkerPass"
+      pre_checker_compile_tasks: ["compileGeneratedJava"]
   - id: "agrona-biint-tostring-unmap"
     expected_preflight: "pass"
     expected_preflight_basis: "blind"
@@ -1012,6 +1021,7 @@ benchmarks:
       compile_task: "compileJava"
       test_task: "test"
       checker_task: "checkerPass"
+      pre_checker_compile_tasks: ["compileGeneratedJava"]
   - id: "agrona-int2obj-setvalue-unmap"
     expected_preflight: "pass"
     expected_preflight_basis: "blind"
@@ -1032,6 +1042,7 @@ benchmarks:
       compile_task: "compileJava"
       test_task: "test"
       checker_task: "checkerPass"
+      pre_checker_compile_tasks: ["compileGeneratedJava"]
 
   # Family: Agrona DirectBufferDataInput length/encoding representation
   # (pairs with agrona-readline-unsigned, agrona-readutf-unsigned-length,
@@ -1056,6 +1067,7 @@ benchmarks:
       compile_task: "compileJava"
       test_task: "test"
       checker_task: "checkerPass"
+      pre_checker_compile_tasks: ["compileGeneratedJava"]
 
   # Family: Agrona primitive sentinel (missingValue / nullValue) confusion
   - id: "agrona-intarraylist-nullvalue"
@@ -1077,6 +1089,7 @@ benchmarks:
       compile_task: "compileJava"
       test_task: "test"
       checker_task: "checkerPass"
+      pre_checker_compile_tasks: ["compileGeneratedJava"]
   - id: "agrona-inthashset-retainall"
     expected_preflight: "pass"
     expected_preflight_basis: "blind"
@@ -1096,6 +1109,7 @@ benchmarks:
       compile_task: "compileJava"
       test_task: "test"
       checker_task: "checkerPass"
+      pre_checker_compile_tasks: ["compileGeneratedJava"]
 
   # Family: RoaringBitmap owned vs shared/aliased containers (@Owned vs @Shared)
   # (pairs cross-repo with resilience4j-bulkhead-from-mutation)
@@ -1517,16 +1531,8 @@ families:
       - "agrona-inthashset-retainall"
       - "agrona-intarraylist-nullvalue"
 
-  - id: "roaringbitmap-owned-vs-shared-container"
-    description: "RoaringBitmap owned vs shared/aliased container mutation (@Owned vs @Shared)."
-    source_benchmark: "roaringbitmap-ornot-mutate-input"
-    benchmarks:
-      - "roaringbitmap-ornot-mutate-input"
-      - "roaringbitmap-xor-shared-containers"
-      - "roaringbitmap-cow-shared-write"
-
   - id: "owned-vs-shared-mutation"
-    description: "Cross-repo owned vs shared/aliased object defensive-copy discipline (@Owned vs @Shared)."
+    description: "Intra-repo and cross-repo owned vs shared/aliased container/object defensive-copy discipline (@Owned vs @Shared)."
     source_benchmark: "roaringbitmap-ornot-mutate-input"
     benchmarks:
       - "roaringbitmap-ornot-mutate-input"

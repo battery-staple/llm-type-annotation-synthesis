@@ -309,6 +309,33 @@ class CheckerJavac {
     }
 }
 
+// Source-generator JavaExec tasks such as Agrona's generatePrimitiveSpecialisations
+// often declare generated outputs without inputs, so Gradle marks them UP-TO-DATE
+// and reuses stale sources after a generator source edit. Recognize only generator
+// tasks: those named generate* or whose outputs land in generated source dirs.
+class SourceGeneratorTasks {
+    static boolean isGenerator(org.gradle.api.tasks.JavaExec task, Iterable<File> generatedSourceDirs) {
+        if (task.name.toLowerCase(java.util.Locale.ROOT).startsWith('generate')) return true
+        return task.outputs.files.files.any { File output ->
+            def outputPath = output.canonicalPath
+            if (isGeneratedSourcePath(outputPath)) return true
+            return generatedSourceDirs.any { File dir ->
+                def dirPath = dir.canonicalPath
+                outputPath == dirPath || outputPath.startsWith(dirPath + File.separator)
+            }
+        }
+    }
+
+    static boolean isGeneratedSourcePath(String path) {
+        def segments = path.replace('\\', '/').toLowerCase(java.util.Locale.ROOT).split('/')
+        return segments.any { segment ->
+            segment == 'generated' || segment == 'generated-src' ||
+                segment == 'generated-sources' || segment == 'generatedsrc' ||
+                segment == 'gensrc'
+        }
+    }
+}
+
 @org.gradle.api.tasks.CacheableTask
 abstract class CheckerCachedTask extends org.gradle.api.DefaultTask {
     @org.gradle.api.tasks.InputFiles
@@ -755,6 +782,24 @@ gradle.beforeProject { project ->
             project.sourceSets.configureEach { ss ->
                 ss.compileClasspath += project.files(checkerQualJar, customQualJar, extraFiles)
                 ss.runtimeClasspath += project.files(checkerQualJar, customQualJar, extraFiles)
+            }
+
+            // Source-generator JavaExec tasks such as Agrona's
+            // generatePrimitiveSpecialisations declare generated outputs but no
+            // inputs, so Gradle leaves stale generated sources after a main source
+            // edit. Wire the main source set into generator tasks only, preserving
+            // UP-TO-DATE behavior for everything else.
+            def mainSourceSet = project.sourceSets.findByName('main')
+            if (mainSourceSet != null) {
+                def generatedSourceDirs = project.sourceSets
+                    .findAll { it.name != 'main' }
+                    .collectMany { it.java.srcDirs }
+                project.tasks.withType(org.gradle.api.tasks.JavaExec).configureEach { execTask ->
+                    if (!SourceGeneratorTasks.isGenerator(execTask, generatedSourceDirs)) return
+                    execTask.inputs.files(mainSourceSet.allSource.minus(execTask.outputs.files))
+                        .withPathSensitivity(org.gradle.api.tasks.PathSensitivity.RELATIVE)
+                        .withPropertyName('harnessMainSources')
+                }
             }
 
             // Tests receive the checker/custom qualifier classes but never the processor.
