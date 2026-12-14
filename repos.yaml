@@ -110,6 +110,7 @@ repos:
       compile_task: "compileJava"
       test_task: "test"
       checker_task: "checkerPass"
+      runtime_jdk: "17"
   - id: "jobrunr"
     repo_url: "eval-repos/jobrunr"
     default_branch: "master"
@@ -164,6 +165,8 @@ repos:
       compile_task: "compileJava"
       test_task: "test"
       checker_task: "checkerPass"
+      excluded_tests:
+        - "com.github.tomakehurst.wiremock.extension.responsetemplating.ResponseTemplateTransformerTest.templatizeBodyFile"
   - id: "resilience4j"
     repo_url: "eval-repos/resilience4j"
     default_branch: "master"

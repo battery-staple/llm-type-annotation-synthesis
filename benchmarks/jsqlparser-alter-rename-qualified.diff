@@ -1,0 +1,55 @@
+diff --git a/src/test/java/net/sf/jsqlparser/statement/alter/MySqlQualifiedRenameRegressionTest.java b/src/test/java/net/sf/jsqlparser/statement/alter/MySqlQualifiedRenameRegressionTest.java
+new file mode 100644
+index 00000000..00000000
+--- /dev/null
++++ b/src/test/java/net/sf/jsqlparser/statement/alter/MySqlQualifiedRenameRegressionTest.java
+@@ -0,0 +1,49 @@
++/*-
++ * #%L
++ * JSQLParser library
++ * %%
++ * Copyright (C) 2004 - 2026 JSQLParser
++ * %%
++ * Dual licensed under GNU LGPL 2.1 or Apache License 2.0
++ * #L%
++ */
++package net.sf.jsqlparser.statement.alter;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++import net.sf.jsqlparser.JSQLParserException;
++import net.sf.jsqlparser.parser.AbstractJSqlParser.Dialect;
++import net.sf.jsqlparser.parser.CCJSqlParserUtil;
++import net.sf.jsqlparser.util.deparser.StatementDeParser;
++import org.junit.jupiter.params.ParameterizedTest;
++import org.junit.jupiter.params.provider.ValueSource;
++
++class MySqlQualifiedRenameRegressionTest {
++    @ParameterizedTest
++    @ValueSource(strings = {
++            "ALTER TABLE db1.t RENAME TO db2.t2",
++            "ALTER TABLE db1.t RENAME AS db2.t2",
++            "ALTER TABLE db1.t RENAME db2.t2",
++            "ALTER TABLE `db1`.`t` RENAME TO `db2`.`t2`",
++            "ALTER TABLE db1.t RENAME TO `db.with.dot`.`table.with.dot`",
++            "ALTER TABLE db1.t RENAME TO db2.t2, ADD COLUMN other INT",
++            "ALTER TABLE db1.t RENAME TO t2"
++    })
++    void preservesQualifiedTargetsAndRenameKeywords(String sql) throws JSQLParserException {
++        Alter alter = parse(sql);
++        assertEquals(sql, alter.toString());
++        assertRoundTrip(alter);
++        assertEquals(sql, CCJSqlParserUtil.parse(sql).toString());
++    }
++
++    private static Alter parse(String sql) throws JSQLParserException {
++        return (Alter) CCJSqlParserUtil.parse(sql, p -> p.withDialect(Dialect.MYSQL));
++    }
++
++    private static void assertRoundTrip(Alter alter) throws JSQLParserException {
++        StringBuilder buffer = new StringBuilder();
++        alter.accept(new StatementDeParser(buffer), null);
++        assertEquals(alter.toString(), buffer.toString());
++        assertEquals(alter.toString(), parse(buffer.toString()).toString());
++    }
++}
