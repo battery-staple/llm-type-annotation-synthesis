@@ -136,6 +136,10 @@ repair:
   # absent from clean C-1 (annotations already in C-1 stay frozen).
   declaration_annotations: "application_added"
   internet_access: false
+  # Replace sensitive annotation arguments, quoted found/required values and
+  # literal comparison arguments in repair diagnostics (and filter the repair
+  # agent's run-checker.sh output). Set false to show raw checker output.
+  redact_diagnostics: true
   # Feedback turns per repair execution. The effective bound is
   # min(retry_turns, agent.max_checker_invocations).
   retry_turns: 2

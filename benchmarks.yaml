@@ -1619,6 +1619,7 @@ benchmarks:
       compile_task: "compileJava"
       test_task: "test"
       checker_task: "checkerPass"
+      pre_checker_compile_tasks: ["compileGeneratedJava"]
   - id: "agrona-counters-label-length-clamp"
     repo_url: "eval-repos/agrona"
     commit_hash: "771c8a9f0b243bcba3e11be16852517420b8f34f"
@@ -1640,6 +1641,7 @@ benchmarks:
       compile_task: "compileJava"
       test_task: "test"
       checker_task: "checkerPass"
+      pre_checker_compile_tasks: ["compileGeneratedJava"]
   - id: "agrona-countersmanager-label-leak"
     repo_url: "eval-repos/agrona"
     commit_hash: "205f1a26c37a712aeb488bb5b6694126301f38d8"
@@ -1661,6 +1663,7 @@ benchmarks:
       compile_task: "compileJava"
       test_task: "test"
       checker_task: "checkerPass"
+      pre_checker_compile_tasks: ["compileGeneratedJava"]
   - id: "agrona-expandableringbuffer-resize-failure"
     repo_url: "eval-repos/agrona"
     commit_hash: "b4858542512fef2d52402ce454df679d97aaf414"
@@ -1682,6 +1685,7 @@ benchmarks:
       compile_task: "compileJava"
       test_task: "test"
       checker_task: "checkerPass"
+      pre_checker_compile_tasks: ["compileGeneratedJava"]
   - id: "agrona-formatduration-suffix"
     repo_url: "eval-repos/agrona"
     commit_hash: "9776323cc312830c797c26c9e57275b4bc0a10ae"
@@ -1703,6 +1707,7 @@ benchmarks:
       compile_task: "compileJava"
       test_task: "test"
       checker_task: "checkerPass"
+      pre_checker_compile_tasks: ["compileGeneratedJava"]
   - id: "agrona-int2inthashmap-replace-missingvalue"
     repo_url: "eval-repos/agrona"
     commit_hash: "2d384db5d137c39ae600390ceed60e90fb0e956c"
@@ -1724,6 +1729,7 @@ benchmarks:
       compile_task: "compileJava"
       test_task: "test"
       checker_task: "checkerPass"
+      pre_checker_compile_tasks: ["compileGeneratedJava"]
   - id: "agrona-int2objectcache-remove-miss"
     repo_url: "eval-repos/agrona"
     commit_hash: "08b5cab17d70beecc91ac4d892fcd168d244d9d5"
@@ -1745,6 +1751,7 @@ benchmarks:
       compile_task: "compileJava"
       test_task: "test"
       checker_task: "checkerPass"
+      pre_checker_compile_tasks: ["compileGeneratedJava"]
   - id: "agrona-ioutil-delete-symlinks"
     repo_url: "eval-repos/agrona"
     commit_hash: "d001aad20e49bc5d21b0dc0e37a20a2aaa7468b0"
@@ -1766,6 +1773,7 @@ benchmarks:
       compile_task: "compileJava"
       test_task: "test"
       checker_task: "checkerPass"
+      pre_checker_compile_tasks: ["compileGeneratedJava"]
   - id: "agrona-markfile-subregion-offsets"
     repo_url: "eval-repos/agrona"
     commit_hash: "c006bc94088e34354861d3f66b561aa8ebae8d69"
@@ -1787,6 +1795,7 @@ benchmarks:
       compile_task: "compileJava"
       test_task: "test"
       checker_task: "checkerPass"
+      pre_checker_compile_tasks: ["compileGeneratedJava"]
   - id: "agrona-unsafebuffer-wrap-address-adjustment"
     repo_url: "eval-repos/agrona"
     commit_hash: "89d95c0f8627acb4c2961e68e7d99e71158f4cb2"
@@ -1808,6 +1817,7 @@ benchmarks:
       compile_task: "compileJava"
       test_task: "test"
       checker_task: "checkerPass"
+      pre_checker_compile_tasks: ["compileGeneratedJava"]
   - id: "jsqlparser-alter-index-name-roles"
     repo_url: "eval-repos/JSqlParser"
     commit_hash: "ef9dc086ac633c7a2c586206bad3eca505207af9"
