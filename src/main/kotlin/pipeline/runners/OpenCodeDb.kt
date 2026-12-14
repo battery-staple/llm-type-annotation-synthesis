@@ -36,6 +36,8 @@ object OpenCodeDb {
     private val json = Json { ignoreUnknownKeys = true }
     private val registeredForExit = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
+    private val cloneLock = Any()
+
     private val copiedTables = listOf(
         "account",
         "account_state",
@@ -90,13 +92,22 @@ object OpenCodeDb {
     fun cloneForInvocation(seed: File?, target: File): File {
         target.parentFile?.mkdirs()
         Class.forName("org.sqlite.JDBC")
-        if (seed?.isFile == true) {
+        if (seed != null) {
+            check(seed.isFile) { "Seed OpenCode DB missing: ${seed.absolutePath}" }
             val escaped = target.absolutePath.replace("'", "''")
-            DriverManager.getConnection("jdbc:sqlite:${seed.absolutePath}").use { source ->
-                source.createStatement().use {
-                    it.execute("PRAGMA busy_timeout=10000")
-                    it.execute("VACUUM INTO '$escaped'")
+            synchronized(cloneLock) {
+                if (target.exists() && !target.delete()) {
+                    throw IllegalStateException("Could not replace target OpenCode DB ${target.absolutePath}")
                 }
+                DriverManager.getConnection("jdbc:sqlite:${seed.absolutePath}").use { source ->
+                    source.createStatement().use {
+                        it.execute("PRAGMA busy_timeout=10000")
+                        it.execute("VACUUM INTO '$escaped'")
+                    }
+                }
+            }
+            check(target.isFile && target.length() > 0L) {
+                "Cloned OpenCode DB is empty: ${target.absolutePath}"
             }
         } else {
             DriverManager.getConnection("jdbc:sqlite:${target.absolutePath}").use { db ->
