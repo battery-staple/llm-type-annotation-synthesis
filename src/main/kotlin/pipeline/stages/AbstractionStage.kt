@@ -146,6 +146,7 @@ class AbstractionStage(
                             agentTurns = AgentTelemetry.turns(ctx, StageName.ABSTRACTION, fullTranscript),
                         ),
                     )
+                    FileOps.deleteRecursively(stagingDir)
                     return StageResult.TransientFailure(
                         RuntimeException(message),
                         stepsTaken,

@@ -438,6 +438,20 @@ internal suspend fun runAgentWithStartupRetry(
 internal const val FLAKY_RETRY_MAX_FAILURES = 3
 internal const val FLAKY_RETRY_MIN_EXECUTED = 50
 
+private val testExecutorCrashMarkers = listOf(
+    Regex("""Process 'Gradle Test Executor \d+' finished with non-zero exit value"""),
+    Regex("""Could not complete execution for Gradle Test Executor"""),
+)
+
+/**
+ * Gradle reports a test worker that died (OOM kill, System.exit, JVM crash)
+ * only in its console output: the exit code is 1 either way, and the classes
+ * the worker never reached simply have no XML. Such a run must never be
+ * resolved to success, whatever the recorded outcomes say.
+ */
+internal fun testExecutorCrashed(output: String): Boolean =
+    testExecutorCrashMarkers.any { it.containsMatchIn(output) }
+
 internal fun normalizeExcludedTestPattern(raw: String): String =
     raw.trim().replace('#', '.')
 
@@ -496,15 +510,16 @@ internal suspend fun resolvePreExistingSuiteWithFlakeRetry(
     if (initial.timedOut || initial.compileFailed || initial.outcomes.isEmpty()) {
         return if (excludedCount == 0) initial else initial.copy(outcomes = nonExcluded, testsFound = nonExcluded.size)
     }
+    val executorCrashed = testExecutorCrashed(initial.output)
     if (failing.isEmpty()) {
         // Only a failing excluded test explains a non-zero exit. Without one,
-        // the run broke for another reason (a killed test worker, System.exit,
-        // a Test-task failure) and must stay unsuccessful so callers report
-        // missing evidence instead of a clean suite.
+        // or when a test worker died as well, the run broke for another reason
+        // (a killed worker, System.exit, a Test-task failure) and must stay
+        // unsuccessful so callers report missing evidence, not a clean suite.
         val excludedFailed = initial.outcomes.any {
             isExcluded(it) && (it.status == TestStatus.FAILED || it.status == TestStatus.ERROR)
         }
-        val resolvedSuccess = initial.success || (excludedFailed && nonExcluded.isNotEmpty())
+        val resolvedSuccess = initial.success || (excludedFailed && nonExcluded.isNotEmpty() && !executorCrashed)
         return if (excludedCount == 0 && resolvedSuccess == initial.success) {
             initial
         } else {
@@ -517,7 +532,9 @@ internal suspend fun resolvePreExistingSuiteWithFlakeRetry(
         }
     }
     val failingClasses = failing.map { it.testClass }.distinct()
-    if (failing.size > FLAKY_RETRY_MAX_FAILURES || executed < FLAKY_RETRY_MIN_EXECUTED) {
+    // A crashed worker left classes unrun; passing retries of the failing
+    // classes cannot vouch for those, so the flake is not absorbed.
+    if (failing.size > FLAKY_RETRY_MAX_FAILURES || executed < FLAKY_RETRY_MIN_EXECUTED || executorCrashed) {
         return if (excludedCount == 0) initial else initial.copy(outcomes = nonExcluded, testsFound = nonExcluded.size)
     }
 

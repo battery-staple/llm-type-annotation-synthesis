@@ -8,6 +8,7 @@ import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
+import pipeline.config.BuildSection
 import pipeline.config.PathsSection
 import pipeline.config.ProjectConfig
 import pipeline.db.CommitTriageUpdate
@@ -95,6 +96,7 @@ class AbstractionStageFailureTest {
         config = ProjectConfig().copy(
             paths = PathsSection(database = root.resolve("db.sqlite").absolutePath),
         ),
+        build = BuildSection(),
         sourceCompatibility = "17",
         targetCompatibility = "17",
         runId = RunId("abstraction-failure"),
@@ -133,7 +135,7 @@ class AbstractionStageFailureTest {
     @Test
     fun `timed-out session without the artifact fails the stage`() {
         val (result, db) = run(ScriptedAgent(artifact = null, exitCode = 137, timedOut = true, lastMessage = "still thinking about the diff"))
-        val failure = assertIs<StageResult.TransientFailure<BugAbstraction>>(result)
+        val failure = assertIs<StageResult.TransientFailure>(result)
         assertEquals("abstraction agent timed out without writing bug_abstraction.md", failure.error.message)
         assertEquals(listOf(StageName.ABSTRACTION.identifier), db.discarded.map { it.stage })
     }
@@ -141,7 +143,7 @@ class AbstractionStageFailureTest {
     @Test
     fun `non-zero exit without the artifact fails the stage instead of caching stderr`() {
         val (result, db) = run(ScriptedAgent(artifact = null, exitCode = 1, lastMessage = "stderr:\nprovider error"))
-        val failure = assertIs<StageResult.TransientFailure<BugAbstraction>>(result)
+        val failure = assertIs<StageResult.TransientFailure>(result)
         assertEquals("abstraction agent exited with code 1 without writing bug_abstraction.md", failure.error.message)
         assertEquals(1, db.discarded.size)
     }
@@ -149,14 +151,14 @@ class AbstractionStageFailureTest {
     @Test
     fun `step-capped session without the artifact fails the stage`() {
         val (result, _) = run(ScriptedAgent(artifact = null, exitCode = 130, stepCapped = true))
-        val failure = assertIs<StageResult.TransientFailure<BugAbstraction>>(result)
+        val failure = assertIs<StageResult.TransientFailure>(result)
         assertEquals("abstraction agent hit its step cap without writing bug_abstraction.md", failure.error.message)
     }
 
     @Test
     fun `blank artifact after a failed session still fails the stage`() {
         val (result, _) = run(ScriptedAgent(artifact = "  \n", exitCode = 1, lastMessage = "stderr:\nboom"))
-        assertIs<StageResult.TransientFailure<BugAbstraction>>(result)
+        assertIs<StageResult.TransientFailure>(result)
     }
 
     @Test

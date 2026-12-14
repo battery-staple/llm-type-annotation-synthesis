@@ -500,15 +500,54 @@ class PreExistingSuiteRetryTest {
 
     private val excludedClass = Fqcn("com.example.RegTest")
 
-    private fun suiteRun(success: Boolean, exitCode: Int, excludedStatus: TestStatus) = TestRunResult(
+    private val executorCrash =
+        "Execution failed for task ':test'.\n> Process 'Gradle Test Executor 2' finished with non-zero exit value 137"
+
+    private fun suiteRun(success: Boolean, exitCode: Int, excludedStatus: TestStatus, output: String = "") = TestRunResult(
         success = success,
         exitCode = exitCode,
         outcomes = passingOutcomes(10) + TestOutcome(excludedClass, "testFix()", excludedStatus, 5L),
         xmlPaths = emptyList(),
         compileFailed = false,
         testsFound = 11,
-        output = "",
+        output = output,
     )
+
+    @Test
+    fun `failing excluded test does not explain a crashed test worker`() {
+        // A patch-added (excluded) test failed, then the worker was killed and
+        // later classes never ran: the excluded failure cannot vouch for them.
+        val resolved = resolveDirect(suiteRun(false, 1, TestStatus.FAILED, executorCrash)) { it.testClass == excludedClass }
+        assertEquals(false, resolved.success)
+        assertEquals(1, resolved.exitCode)
+    }
+
+    @Test
+    fun `flaky failures are not absorbed when a test worker crashed`() {
+        val crashed = TestRunResult(
+            success = false,
+            exitCode = 1,
+            outcomes = passingOutcomes(55) +
+                TestOutcome(Fqcn("com.example.FlakyTest"), "flaky()", TestStatus.ERROR, 5L, "OutOfMemoryError"),
+            xmlPaths = emptyList(),
+            compileFailed = false,
+            testsFound = 56,
+            output = "Could not complete execution for Gradle Test Executor 3.",
+        )
+        // resolveDirect's build runner fails the test if a class retry is attempted.
+        val resolved = resolveDirect(crashed) { false }
+        assertEquals(false, resolved.success)
+        assertEquals(1, resolved.exitCode)
+        assertEquals(1, resolved.outcomes.count { it.status == TestStatus.ERROR })
+    }
+
+    @Test
+    fun `test executor crash markers are recognised in Gradle output`() {
+        assertTrue(testExecutorCrashed(executorCrash))
+        assertTrue(testExecutorCrashed("Could not complete execution for Gradle Test Executor 12."))
+        assertEquals(false, testExecutorCrashed("There were failing tests. See the report at: file:///x/index.html"))
+        assertEquals(false, testExecutorCrashed(""))
+    }
 
     @Test
     fun `non-zero exit with no failing test at all stays unsuccessful`() {
@@ -552,6 +591,7 @@ class PreExistingSuiteRetryTest {
             val db = RecordingDatabase()
             val ctx = RunContext(
                 config = ProjectConfig().copy(paths = PathsSection(database = root.resolve("db.sqlite").absolutePath)),
+                build = BuildSection(),
                 sourceCompatibility = "17",
                 targetCompatibility = "17",
                 runId = RunId("verify-crash"),
