@@ -124,8 +124,16 @@ RECURRENCE_TAGS = {"baseline_checker": "baseline_recurred", "repair_checker_inco
 BUILD_TIMEOUT_RE = re.compile(
     r"(compile gate|checker|regression test|suite) timed out", re.IGNORECASE)
 DEFAULT_BUILD_TIMEOUT_MS = 1_200_000  # project_config build timeout_ms
-LLM_STAGES = ("synthesis", "application", "repair")
+# "abstraction" exists from origin/main 2207030 on: an agent stage between triage and synthesis.
+LLM_STAGES = ("abstraction", "synthesis", "application", "repair")
 PRE_SYNTHESIS_STAGES = ("ingestion", "preflight", "triage")
+# retry_events rows that a stage writes about its own internal retries (origin/main 0199e37):
+# flaky-test absorption and agent startup retries. They are never the stage's terminal cause; the
+# orchestrator writes its own row when the stage fails. An exhausted startup retry is used only as
+# provider evidence (see classify).
+IN_STAGE_RETRY_CLASSES = ("FlakyTestAbsorbed", "FlakyTestRetryFailed", "AgentStartupTransientFailure")
+# AbstractionStage's own failure messages (agentStartupFailure, and the no-artifact session failure).
+ABSTRACTION_STARTUP_RE = re.compile(r"^agent exited with code -?\d+", re.IGNORECASE)
 
 
 def _parse_ts(raw) -> Optional[datetime]:
@@ -161,11 +169,13 @@ class RunEvidence:
     remaining_type_errors: Optional[int] = None        # v_evaluation_verdicts.remaining_type_errors
     steps: list = field(default_factory=list)          # dict rows, ordered
     discarded: list = field(default_factory=list)      # dict rows, ordered by attempt
-    retries: list = field(default_factory=list)        # dict rows, ordered by time
+    retries: list = field(default_factory=list)        # dict rows, ordered by time; no in-stage rows
+    in_stage_retries: list = field(default_factory=list)  # IN_STAGE_RETRY_CLASSES rows, ordered by time
     exit137: list = field(default_factory=list)        # harness rows: exit 137, not timed out
     verification_compile_failed: bool = False
     summary_message: Optional[str] = None
     suite_duration_ms: Optional[int] = None            # screening P7 duration for this benchmark
+    batch_id: Optional[str] = None
 
 
 @dataclass
@@ -199,6 +209,7 @@ def _has_table(conn: sqlite3.Connection, name: str) -> bool:
 def load_evidence(conn: sqlite3.Connection, run: dict, worktrees: Optional[Path]) -> RunEvidence:
     rid = run["run_id"]
     ev = RunEvidence(rid, run["benchmark_id"], run["status"] or "", run.get("started_at"), run.get("completed_at"))
+    ev.batch_id = run.get("batch_id")
     if _has_table(conn, "v_evaluation_verdicts"):
         rows = _q(conn, "SELECT * FROM v_evaluation_verdicts WHERE run_id = ?", (rid,))
         if rows:
@@ -216,6 +227,8 @@ def load_evidence(conn: sqlite3.Connection, run: dict, worktrees: Optional[Path]
     if _has_table(conn, "retry_events"):
         ev.retries = _q(conn, "SELECT step_id, stage, will_retry, error_class, error_message, created_at "
                               "FROM retry_events WHERE run_id = ? ORDER BY created_at", (rid,))
+        ev.in_stage_retries = [r for r in ev.retries if r["error_class"] in IN_STAGE_RETRY_CLASSES]
+        ev.retries = [r for r in ev.retries if r["error_class"] not in IN_STAGE_RETRY_CLASSES]
     # test_runs.created_at defaults to the row insert time at the end of the stage, so an earlier
     # attempt's test run would look recent; subprocess_metrics covers the same Gradle processes.
     for table in ("subprocess_metrics", "checker_runs"):
@@ -368,12 +381,28 @@ def classify(ev: RunEvidence, oom_events: Sequence[OomEvent] = (),
     sessions = _sessions_of(ev, step, stage)
     last = sessions[-1] if sessions else None
     termination = ((last or {}).get("termination") or "").upper()
-    # The stage gave up after its agent sessions (a TransientFailure of synthesis or application).
-    sessions_exhausted = source == "retry" and stage is not None and \
+    # The stage gave up after its agent sessions (a TransientFailure of synthesis or application, or
+    # abstraction's "abstraction agent <timed out|hit its step cap|exited with code N> without ...").
+    sessions_exhausted = source == "retry" and stage is not None and (
         message.lower().startswith(f"{stage} failed after")
+        or (stage == "abstraction" and message.lower().startswith("abstraction agent ")))
     oom = _oom_evidence(ev, step, last, oom_events)
     if oom:
         return Classification(IND_OOM, f"{oom}; {message[:140]}", stage)
+    # The stage's agent never started after its in-stage startup retries (provider or network).
+    step_id = step.get("step_id") if step is not None else None
+    startup_exhausted = [r for r in ev.in_stage_retries
+                         if r["error_class"] == "AgentStartupTransientFailure" and not r["will_retry"]
+                         and r["stage"] == stage and (not step_id or not r.get("step_id") or r["step_id"] == step_id)]
+    if startup_exhausted:
+        return Classification(IND_PROVIDER, "agent startup retries exhausted: "
+                              + (startup_exhausted[-1]["error_message"] or "")[:160], stage,
+                              tag="startup_retries_exhausted")
+    # AbstractionStage records no session row when its agent fails to start (it halts with the
+    # agentStartupFailure text); synthesis records STARTUP_FAILURE for the same event.
+    if stage == "abstraction" and last is None and ABSTRACTION_STARTUP_RE.match(message):
+        return Classification(IND_PROVIDER, f"abstraction agent failed to start: {message[:160]}", stage,
+                              tag="startup_failure")
     agent_msg = (last or {}).get("agent_failure_message") or ""
     if termination == "STARTUP_FAILURE" or (termination == "AGENT_FAILURE"
                                             and PROVIDER_RE.search(_stderr_part(agent_msg))):
@@ -424,16 +453,44 @@ def classify(ev: RunEvidence, oom_events: Sequence[OomEvent] = (),
 MAX_RUNS_CONSIDERED = 2  # the first run plus its single rerun (a restart counts as the rerun)
 
 
+def load_superseded(path: Path) -> dict[str, str]:
+    """{run_id: reason} from a JSON object; every reason must be a non-blank string."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise SystemExit(f"--superseded {path}: expected a JSON object of run_id -> reason")
+    for rid, reason in data.items():
+        if not isinstance(reason, str) or not reason.strip():
+            raise SystemExit(f"--superseded {path}: run {rid} needs a non-blank reason")
+    return data
+
+
 def select_runs(conn: sqlite3.Connection, batch_ids: Sequence[str], worktrees: Optional[Path],
-                oom_events: Sequence[OomEvent], build_timeout_ms: int = DEFAULT_BUILD_TIMEOUT_MS
+                oom_events: Sequence[OomEvent], build_timeout_ms: int = DEFAULT_BUILD_TIMEOUT_MS,
+                superseded: Optional[dict[str, str]] = None
                 ) -> dict[str, tuple[RunEvidence, Classification, int]]:
-    """Per opaque benchmark id: the first determinate run among the first two (by start time), else the last."""
+    """Per opaque benchmark id: the first determinate run among the first two (by start time), else the last.
+
+    `superseded` lists runs that a later run replaces (the 2026-12-14 switch to the origin/main pipeline:
+    a run that failed because of a pipeline error is rerun on the new code and its old run is set aside).
+    Superseded runs are dropped before selection. Each must be in the batches and must have a later,
+    not superseded run of the same benchmark there, or selection would silently fall back to nothing.
+    """
+    superseded = superseded or {}
     placeholders = ",".join("?" for _ in batch_ids)
-    runs = _q(conn, f"SELECT run_id, benchmark_id, status, started_at, completed_at FROM evaluation_runs "
+    runs = _q(conn, f"SELECT run_id, benchmark_id, status, started_at, completed_at, batch_id FROM evaluation_runs "
                     f"WHERE batch_id IN ({placeholders}) ORDER BY started_at, run_id", tuple(batch_ids))
+    known = {r["run_id"]: r for r in runs}
+    for rid in superseded:
+        if rid not in known:
+            raise ValueError(f"superseded run {rid} is not in the selected batches")
+        later = [r for r in runs if r["benchmark_id"] == known[rid]["benchmark_id"]
+                 and (r["started_at"] or "") > (known[rid]["started_at"] or "") and r["run_id"] not in superseded]
+        if not later:
+            raise ValueError(f"superseded run {rid} has no later run of {known[rid]['benchmark_id']}")
     by_bench: dict[str, list[dict]] = defaultdict(list)
     for run in runs:
-        by_bench[run["benchmark_id"]].append(run)
+        if run["run_id"] not in superseded:
+            by_bench[run["benchmark_id"]].append(run)
     chosen = {}
     for bench, bench_runs in by_bench.items():
         picked = None
@@ -697,7 +754,8 @@ def build_items(chosen: dict, labels: dict, idmap: dict,
         item.reg_passed = ev.reg_test_passed
         item.run_id = ev.run_id
         items.append(item)
-        rows.append({"opaque_id": opaque, "benchmark": orig, "run_id": ev.run_id, "runs_in_batch": nruns,
+        rows.append({"opaque_id": opaque, "benchmark": orig, "run_id": ev.run_id, "batch_id": ev.batch_id,
+                     "runs_in_batch": nruns,
                      "status": ev.status, "verdict": ev.verdict, "bucket": bucket, "tag": cls.tag,
                      "predicted": predicted, "failing_stage": cls.failing_stage, "reason": reason,
                      "label": item.label, "p_fit": item.p_fit, "stratum": item.stratum,
@@ -714,7 +772,7 @@ def build_items(chosen: dict, labels: dict, idmap: dict,
         if opaque in chosen or lab["in_frame"] is False:
             continue
         items.append(_item(orig, lab, None, NOT_RUN))
-        rows.append({"opaque_id": opaque, "benchmark": orig, "run_id": None, "runs_in_batch": 0,
+        rows.append({"opaque_id": opaque, "benchmark": orig, "run_id": None, "batch_id": None, "runs_in_batch": 0,
                      "status": None, "verdict": None, "bucket": NOT_RUN, "tag": None, "predicted": None,
                      "failing_stage": None, "reason": "no run in the selected batches",
                      "label": lab.get("label"), "p_fit": lab.get("p_fit"),
@@ -1071,6 +1129,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--worktrees", default=".worktrees")
     ap.add_argument("--subtypes", help="output of negative_examples_subtypes.py (after the audit)")
     ap.add_argument("--covariates", help="the audit's --json-out; its covariates give the section 7.2 table")
+    ap.add_argument("--superseded", help="JSON object run_id -> reason: runs replaced by a later run "
+                                         "(pipeline-error runs rerun on the new pipeline)")
     ap.add_argument("--json-out")
     args = ap.parse_args(argv)
     if not Path(args.worktrees).is_dir():
@@ -1080,7 +1140,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         batch_ids = [b.strip() for b in args.batch_ids.split(",") if b.strip()]
         oom = load_oom_events([Path(p) for p in args.oom_log])
-        chosen = select_runs(conn, batch_ids, Path(args.worktrees), oom, args.build_timeout_ms)
+        superseded = load_superseded(Path(args.superseded)) if args.superseded else {}
+        chosen = select_runs(conn, batch_ids, Path(args.worktrees), oom, args.build_timeout_ms, superseded)
     finally:
         conn.close()
     labels = json.loads(Path(args.labels).read_text(encoding="utf-8"))
@@ -1097,7 +1158,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     res = analyse(items, covariates)
     print_report(res, rows)
     if args.json_out:
-        Path(args.json_out).write_text(json.dumps({"result": res, "runs": rows}, indent=1, default=str), encoding="utf-8")
+        Path(args.json_out).write_text(json.dumps({"result": res, "runs": rows, "superseded": superseded},
+                                                  indent=1, default=str), encoding="utf-8")
     return 0
 
 

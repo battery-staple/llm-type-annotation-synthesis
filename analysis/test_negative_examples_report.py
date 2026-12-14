@@ -40,7 +40,7 @@ CREATE TABLE checker_runs (run_id TEXT, step_id TEXT, stage TEXT, exit_code INT,
 CREATE TABLE preflight_results (run_id TEXT, benchmark_id TEXT, suite_duration_ms INTEGER, created_at TIMESTAMP);
 """
 
-STAGES = ["ingestion", "triage", "synthesis", "application", "repair", "verification"]
+STAGES = ["ingestion", "triage", "abstraction", "synthesis", "application", "repair", "verification"]
 BATCH = "batch-1"
 T0 = datetime(2026, 12, 15, tzinfo=timezone.utc)
 
@@ -81,9 +81,9 @@ class Fixture:
                           (f"{rid}-{stage}-{n}", rid, f"{rid}-{stage}", stage, 1, n, start, end, termination.lower(),
                            "CHECKER", "fb", agent_msg, exit_code, timed_out, steps, end))
 
-    def retry(self, rid, stage, msg, will_retry=0):
+    def retry(self, rid, stage, msg, will_retry=0, error_class="RuntimeException"):
         self.conn.execute("INSERT INTO retry_events VALUES (?,?,?,?,?,?,?)",
-                          (rid, f"{rid}-{stage}", stage, will_retry, "RuntimeException", msg, self.ts()))
+                          (rid, f"{rid}-{stage}", stage, will_retry, error_class, msg, self.ts()))
 
     def harness(self, rid, stage, exit_code, timed_out=0, table="subprocess_metrics", compile_failed=0):
         if table == "test_runs":
@@ -471,6 +471,60 @@ class ClassifyTest(unittest.TestCase):
         self.fx.retry("a", "verification", "Verification suite timed out")
         self.assertEqual(self.cls("a").tag, "slow_suite_guard")
 
+    # --- origin/main pipeline (abstraction stage, in-stage retry rows) ---------------------
+    def test_abstraction_failures(self):
+        # Timed out / step-capped without bug_abstraction.md: the agent budget ran out.
+        self.fx.run("a", "x-b1", "failed", failed_stage="abstraction")
+        self.fx.session("a", "abstraction", "TIMEOUT", timed_out=1, exit_code=137)
+        self.fx.retry("a", "abstraction", "abstraction agent timed out without writing bug_abstraction.md")
+        self.assertEqual((self.cls("a").bucket, self.cls("a").tag), (ner.NEG_TIMEOUT, "agent_budget"))
+        self.fx.run("b", "x-b2", "failed", failed_stage="abstraction")
+        self.fx.session("b", "abstraction", "STEP_CAP", exit_code=137)
+        self.fx.retry("b", "abstraction", "abstraction agent hit its step cap without writing bug_abstraction.md")
+        self.assertEqual(self.cls("b").bucket, ner.NEG_TIMEOUT)
+        # A non-zero exit with provider stderr is a provider failure; without it, an agent failure.
+        self.fx.run("c", "x-b3", "failed", failed_stage="abstraction")
+        self.fx.session("c", "abstraction", "AGENT_FAILURE", exit_code=1,
+                        agent_msg="agent exited with code 1: stderr:\nprovider.no-route: Model unavailable")
+        self.fx.retry("c", "abstraction", "abstraction agent exited with code 1 without writing bug_abstraction.md")
+        self.assertEqual(self.cls("c").bucket, ner.IND_PROVIDER)
+        self.fx.run("d", "x-b4", "failed", failed_stage="abstraction")
+        self.fx.session("d", "abstraction", "AGENT_FAILURE", exit_code=1, agent_msg="agent exited with code 1: oops")
+        self.fx.retry("d", "abstraction", "abstraction agent exited with code 1 without writing bug_abstraction.md")
+        self.assertEqual(self.cls("d").bucket, ner.IND_AGENT_FAILURE)
+        # A permanent startup failure halts abstraction without a session row.
+        self.fx.run("e", "x-b5", "failed", failed_stage="abstraction")
+        self.summary("e", "agent exited with code 1: stderr:\nunknown model opencode-go/x")
+        self.assertEqual((self.cls("e").bucket, self.cls("e").tag), (ner.IND_PROVIDER, "startup_failure"))
+        # A failure in abstraction is never left unclassified or counted as a pre-synthesis failure.
+        self.fx.run("f", "x-b6", "failed", failed_stage="abstraction")
+        self.fx.retry("f", "abstraction", "abstraction prompt template missing: x")
+        self.assertEqual(self.cls("f").bucket, ner.IND_HARNESS)
+
+    def test_exhausted_startup_retries_are_provider_failures(self):
+        self.fx.run("a", "x-b1", "failed", failed_stage="synthesis")
+        for n in range(3):
+            self.fx.retry("a", "synthesis", "agent exited with code 1: stderr:\nECONNRESET", will_retry=1,
+                          error_class="AgentStartupTransientFailure")
+        self.fx.retry("a", "synthesis", "agent exited with code 1: stderr:\nECONNRESET", will_retry=0,
+                      error_class="AgentStartupTransientFailure")
+        self.fx.retry("a", "synthesis", "agent exited with code 1: stderr:\nECONNRESET")
+        cls = self.cls("a")
+        self.assertEqual((cls.bucket, cls.tag), (ner.IND_PROVIDER, "startup_retries_exhausted"))
+
+    def test_in_stage_retry_rows_are_never_the_terminal_message(self):
+        # A flake absorbed in application, then a crash of repair with no retry or summary: still a crash.
+        self.fx.run("a", "x-b1", "failed", failed_stage="repair")
+        self.fx.retry("a", "application", "com.example.FlakyTest.flaky", will_retry=1, error_class="FlakyTestAbsorbed")
+        self.assertEqual(self.cls("a").bucket, ner.IND_CRASH)
+        # A recovered startup blip before a substantive halt does not make the halt a provider failure.
+        self.fx.run("b", "x-b2", "failed", failed_stage="application")
+        self.fx.retry("b", "application", "agent exited with code 1: stderr:\nECONNRESET", will_retry=1,
+                      error_class="AgentStartupTransientFailure")
+        self.fx.session("b", "application", "NORMAL_EXIT")
+        self.summary("b", "existing tests fail on annotated tree")
+        self.assertEqual(self.cls("b").bucket, ner.NEG_HALTED)
+
     def test_reg_test_passed_is_read_from_view(self):
         self.fx.run("a", "x-b1", "success", "suite_failure", reg_passed=1)
         row = ner._q(self.fx.conn, "SELECT * FROM evaluation_runs WHERE run_id='a'")[0]
@@ -487,6 +541,35 @@ class SelectionTest(unittest.TestCase):
     def tearDown(self):
         self.fx.conn.close()
         self.tmp.cleanup()
+
+    def test_superseded_runs_are_dropped_before_selection(self):
+        fx = self.fx
+        fx.run("old", "agrona-b1", "failed", failed_stage="application")      # a determinate negative
+        fx.session("old", "application", "TIMEOUT", timed_out=1, exit_code=137)
+        fx.retry("old", "application", "application failed after 2 agent sessions: agent timed out")
+        fx.run("new", "agrona-b1", "success", "full_success", batch="v2")
+        chosen = ner.select_runs(fx.conn, [BATCH, "v2"], None, [])
+        self.assertEqual(chosen["agrona-b1"][0].run_id, "old")
+        chosen = ner.select_runs(fx.conn, [BATCH, "v2"], None, [], superseded={"old": "timeout on old checker"})
+        ev, cls, nruns = chosen["agrona-b1"]
+        self.assertEqual((ev.run_id, ev.batch_id, cls.bucket, nruns), ("new", "v2", ner.POS, 1))
+        with self.assertRaisesRegex(ValueError, "not in the selected batches"):
+            ner.select_runs(fx.conn, [BATCH, "v2"], None, [], superseded={"nope": "x"})
+        with self.assertRaisesRegex(ValueError, "has no later run"):
+            ner.select_runs(fx.conn, [BATCH, "v2"], None, [], superseded={"new": "x"})
+        with self.assertRaisesRegex(ValueError, "has no later run"):
+            ner.select_runs(fx.conn, [BATCH, "v2"], None, [], superseded={"old": "x", "new": "y"})
+
+    def test_superseded_file_needs_reasons(self):
+        p = self.dir / "sup.json"
+        p.write_text(json.dumps({"r1": " "}))
+        with self.assertRaises(SystemExit):
+            ner.load_superseded(p)
+        p.write_text(json.dumps(["r1"]))
+        with self.assertRaises(SystemExit):
+            ner.load_superseded(p)
+        p.write_text(json.dumps({"r1": "timeout on old checker"}))
+        self.assertEqual(ner.load_superseded(p), {"r1": "timeout on old checker"})
 
     def test_first_determinate_run_counts(self):
         fx = self.fx
