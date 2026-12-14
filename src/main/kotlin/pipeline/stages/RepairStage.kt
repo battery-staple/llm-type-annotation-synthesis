@@ -1009,10 +1009,18 @@ internal fun writeRunCheckerScript(
     // invocation repair is allowed to make.
     val counterDir = if (counterSubdir.isBlank()) layout.counterDir else "${layout.counterDir}/$counterSubdir"
     val script = workspace.resolve("run-checker.sh")
+    val cacheRelDir = ctx.build.subproject
+        .trim()
+        .trim(':')
+        .takeIf { it.isNotEmpty() }
+        ?.replace(':', '/')
+        ?.let { "$it/build/checker-cache" }
+        ?: "build/checker-cache"
     script.writeText(
         """
         #!/usr/bin/env bash
         # Agent-side selected-checker entrypoint (budget-enforced). Not part of the audited diff.
+        # Optional arguments restrict checking to matching files via -AonlyFiles=<regex>.
         set -u
         SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
         COUNT_DIR="$counterDir"
@@ -1027,7 +1035,31 @@ internal fun writeRunCheckerScript(
         $CHECKER_SLOT_PLACEHOLDER
         echo $((${'$'}COUNT + 1)) > "${'$'}COUNT_FILE"
         $HARNESS_ENV_PLACEHOLDER
+        ONLY_FILES=""
+        if [ "${'$'}#" -gt 0 ]; then
+          ONLY_FILES=$(IFS='|'; echo "${'$'}*")
+          export CF_ONLY_FILES="${'$'}ONLY_FILES"
+        fi
         exec > >(${layout.redactCommand} --token '[REDACTED]') 2>&1
+        CACHE_DIR="${'$'}SCRIPT_DIR/$cacheRelDir"
+        if [ -z "${'$'}{CF_FORCE_GRADLE:-}" ] && [ -s "${'$'}CACHE_DIR/javac.args" ] && [ -s "${'$'}CACHE_DIR/javac.jvm-args" ]; then
+          UNTRACKED_JAVA=$(git -C "${'$'}SCRIPT_DIR" ls-files --others --exclude-standard -- '*.java' 2>/dev/null || true)
+          if [ -z "${'$'}UNTRACKED_JAVA" ]; then
+            JAVAC_BIN="javac"
+            if [ -s "${'$'}CACHE_DIR/javac.bin" ]; then
+              JAVAC_BIN=$(head -n 1 "${'$'}CACHE_DIR/javac.bin")
+            fi
+            JVM_FLAGS=()
+            while IFS= read -r line; do
+              [ -n "${'$'}line" ] && JVM_FLAGS+=("${'$'}line")
+            done < "${'$'}CACHE_DIR/javac.jvm-args"
+            EXTRA_ARGS=()
+            if [ -n "${'$'}ONLY_FILES" ]; then
+              EXTRA_ARGS+=("-AonlyFiles=${'$'}ONLY_FILES")
+            fi
+            exec "${'$'}JAVAC_BIN" "${'$'}{JVM_FLAGS[@]}" "@${'$'}CACHE_DIR/javac.args" "${'$'}{EXTRA_ARGS[@]}"
+          fi
+        fi
         exec "${ctx.build.wrapperExecutable}" ${qualifiedTask(ctx.build, ctx.build.checkerTask)} --init-script "${layout.initScript}" --build-cache -Dorg.gradle.daemon.idletimeout=180000${agentGradleArgs(layout)}
         """.trimIndent()
             .replace("$CHECKER_SLOT_PLACEHOLDER\n", layout.checkerSlotPrelude.ifBlank { null }?.plus("\n").orEmpty())
