@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import difflib
 import gzip
+import hashlib
 import json
 import mimetypes
 import os
@@ -1782,10 +1783,10 @@ def fetch_run_detail(
         return run
 
 
-# Short-lived cache for complete run-detail payloads. Repeated clicks on the
-# same run used to re-run dozens of SQLite queries plus per-step file reads and
-# a potentially 60s retroactive git diff; this keeps that work to once per key.
-RUN_DETAIL_CACHE_TTL_SECONDS = 2.0
+# Cache for complete run-detail payloads. Repeated clicks on the same run used
+# to re-run dozens of SQLite queries plus per-step file reads and a potentially
+# 60s retroactive git diff; this keeps that work to once per content version.
+RUN_DETAIL_ACTIVE_REFRESH_SECONDS = 2.0
 RUN_DETAIL_CACHE_MAXSIZE = 32
 
 
@@ -1793,24 +1794,87 @@ class _RunDetailNotFound(Exception):
     """Internal signal that no payload was produced (never cached by lru_cache)."""
 
 
-def _run_detail_fingerprint(db_path: Path) -> tuple[int, int, int]:
-    """Build the DB-change part of the run-detail cache key.
+def _path_stat_signature(path: Path | None) -> tuple[int, int]:
+    """(mtime_ns, size) for cache invalidation; zeroes when the path is absent."""
+    if path is None:
+        return (0, 0)
+    try:
+        stat = path.stat()
+    except OSError:
+        return (0, 0)
+    return (stat.st_mtime_ns, stat.st_size)
+
+
+def _run_transcript_signature(transcripts_dir: Path | None, run_id: str) -> tuple[tuple[str, int, int], ...]:
+    """Live transcript stream files can grow while a run executes."""
+    if transcripts_dir is None or not run_id:
+        return ()
+    run_dir = Path(transcripts_dir) / run_id
+    try:
+        entries = []
+        for path in sorted(run_dir.glob("*.jsonl")):
+            try:
+                stat = path.stat()
+            except OSError:
+                continue
+            entries.append((path.name, stat.st_mtime_ns, stat.st_size))
+        return tuple(entries)
+    except OSError:
+        return ()
+
+
+def _run_status_active(db_path: Path, run_id: str) -> bool:
+    """True while the DB still says the run is running (conservative on error).
+
+    Terminal runs are immutable in the DB and files, so their detail payload
+    stays cached until a tracked source actually changes. Running runs can
+    cross the PID-activity staleness threshold without any file changing, so
+    they also include a short time bucket in the fingerprint.
+    """
+    try:
+        with connect_db(db_path) as conn:
+            row = conn.execute(
+                "SELECT status FROM evaluation_runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            if row is None:
+                return False
+            return row["status"] == "running"
+    except (sqlite3.Error, FileNotFoundError):
+        return True
+
+
+def _run_detail_fingerprint(
+    db_path: Path,
+    logs_dir: Path,
+    transcripts_dir: Path | None,
+    manifest_path: Path | None,
+    run_id: str,
+) -> tuple[Any, ...]:
+    """Fingerprint every source that can change a run-detail payload.
 
     The pipeline DB runs in WAL mode: writes land in the ``-wal`` file and do
     not bump the main DB file's mtime until a checkpoint (the /api/health
-    handler above uses the same two-file check). Both mtimes must be in the
-    key, otherwise newly committed steps/status changes would keep serving a
-    stale payload. The coarse monotonic bucket bounds staleness to ~2s for
-    changes that do not touch either mtime (e.g. live log/transcript files).
+    handler above uses the same two-file check). Size is included alongside
+    mtime because some filesystems have coarse timestamp resolution. Log,
+    live transcript and manifest files are outside the DB and are checked
+    explicitly. Only active runs get the time bucket, so terminal runs remain
+    cached across repeated view switches without growing stale.
     """
-    mtimes: list[int] = []
-    for candidate in (db_path, Path(f"{db_path}-wal")):
-        try:
-            mtimes.append(candidate.stat().st_mtime_ns)
-        except OSError:
-            mtimes.append(0)
-    bucket = int(time.monotonic() / RUN_DETAIL_CACHE_TTL_SECONDS)
-    return (mtimes[0], mtimes[1], bucket)
+    db_sig = _path_stat_signature(db_path)
+    wal_sig = _path_stat_signature(Path(f"{db_path}-wal"))
+    if wal_sig[1] == 0:
+        # A read-only SQLite connection can create an empty WAL sidecar; it
+        # carries no committed changes and must not invalidate the first ETag.
+        wal_sig = (0, 0)
+    log_sig = _path_stat_signature(logs_dir / f"{run_id}.log")
+    transcript_sig = _run_transcript_signature(transcripts_dir, run_id)
+    manifest_sig = _path_stat_signature(manifest_path)
+    bucket = (
+        int(time.monotonic() / RUN_DETAIL_ACTIVE_REFRESH_SECONDS)
+        if _run_status_active(db_path, run_id)
+        else 0
+    )
+    return (db_sig, wal_sig, log_sig, transcript_sig, manifest_sig, bucket)
 
 
 @lru_cache(maxsize=RUN_DETAIL_CACHE_MAXSIZE)
@@ -1821,7 +1885,7 @@ def _fetch_run_detail_cached(
     transcripts_dir: str,
     manifest_path: str,
     run_id: str,
-    fingerprint: tuple[int, int, int],
+    fingerprint: tuple[Any, ...],
 ) -> dict[str, Any]:
     """lru_cache is thread-safe and bounded; it does not cache exceptions, so
     raising on a miss keeps 404/error results out of the cache."""
@@ -1838,6 +1902,88 @@ def _fetch_run_detail_cached(
     return detail
 
 
+def _run_detail_etag_key(
+    db_path: Path,
+    cache_dir: Path,
+    logs_dir: Path,
+    transcripts_dir: Path | None,
+    manifest_path: Path | None,
+    run_id: str,
+    fingerprint: tuple[Any, ...],
+) -> str:
+    raw = repr(
+        (
+            str(db_path),
+            str(cache_dir),
+            str(logs_dir),
+            str(transcripts_dir) if transcripts_dir is not None else "",
+            str(manifest_path) if manifest_path is not None else "",
+            run_id,
+            fingerprint,
+        )
+    )
+    return '"' + hashlib.sha1(raw.encode("utf-8")).hexdigest() + '"'
+
+
+def run_detail_for_conditional_request(
+    db_path: Path,
+    cache_dir: Path,
+    logs_dir: Path,
+    run_id: str,
+    transcripts_dir: Path | None = None,
+    manifest_path: Path | None = None,
+    if_none_match: str | None = None,
+) -> tuple[dict[str, Any] | None, str, bool]:
+    """Cached detail plus validator, short-circuiting unchanged requests.
+
+    Keyed by all path inputs, the run id, and the freshness fingerprint above.
+    The returned ETag changes exactly when the payload would be recomputed, so
+    a client can revalidate with ``If-None-Match`` and get a fast 304 without
+    rebuilding or serializing the potentially large detail payload.
+    """
+    fingerprint = _run_detail_fingerprint(
+        db_path, logs_dir, transcripts_dir, manifest_path, run_id
+    )
+    etag = _run_detail_etag_key(
+        db_path, cache_dir, logs_dir, transcripts_dir, manifest_path, run_id, fingerprint
+    )
+    if _etag_matches(if_none_match, etag):
+        return None, etag, True
+    try:
+        detail = _fetch_run_detail_cached(
+            str(db_path),
+            str(cache_dir),
+            str(logs_dir),
+            str(transcripts_dir) if transcripts_dir is not None else "",
+            str(manifest_path) if manifest_path is not None else "",
+            run_id,
+            fingerprint,
+        )
+    except _RunDetailNotFound:
+        detail = None
+    return detail, etag, False
+
+
+def run_detail_with_etag(
+    db_path: Path,
+    cache_dir: Path,
+    logs_dir: Path,
+    run_id: str,
+    transcripts_dir: Path | None = None,
+    manifest_path: Path | None = None,
+) -> tuple[dict[str, Any] | None, str]:
+    """Cached detail plus its validator (unconditional helper)."""
+    detail, etag, _ = run_detail_for_conditional_request(
+        db_path,
+        cache_dir,
+        logs_dir,
+        run_id,
+        transcripts_dir,
+        manifest_path,
+    )
+    return detail, etag
+
+
 def run_detail_for_request(
     db_path: Path,
     cache_dir: Path,
@@ -1846,24 +1992,26 @@ def run_detail_for_request(
     transcripts_dir: Path | None = None,
     manifest_path: Path | None = None,
 ) -> dict[str, Any] | None:
-    """Cached entry point used by ``/api/runs/<id>``.
+    """Cached entry point used by ``/api/runs/<id>`` (detail-only helper)."""
+    detail, _ = run_detail_with_etag(
+        db_path,
+        cache_dir,
+        logs_dir,
+        run_id,
+        transcripts_dir,
+        manifest_path,
+    )
+    return detail
 
-    Keyed by all path inputs, the run id, and the DB/WAL fingerprint plus a
-    short time bucket. The payload can never be older than the bucket (~2s),
-    which keeps actively-running runs and newly added steps fresh.
-    """
-    try:
-        return _fetch_run_detail_cached(
-            str(db_path),
-            str(cache_dir),
-            str(logs_dir),
-            str(transcripts_dir) if transcripts_dir is not None else "",
-            str(manifest_path) if manifest_path is not None else "",
-            run_id,
-            _run_detail_fingerprint(db_path),
-        )
-    except _RunDetailNotFound:
-        return None
+
+def _etag_matches(header: str | None, etag: str) -> bool:
+    if not header:
+        return False
+    for candidate in header.split(","):
+        candidate = candidate.strip()
+        if candidate == "*" or candidate == etag or candidate == f"W/{etag}":
+            return True
+    return False
 
 
 def pid_alive(pid: int) -> bool:
@@ -2102,7 +2250,13 @@ class ViewerHandler(BaseHTTPRequestHandler):
         # Keep stdout clean unless debugging
         pass
 
-    def _send_body(self, body: bytes, content_type: str, status: int) -> None:
+    def _send_body(
+        self,
+        body: bytes,
+        content_type: str,
+        status: int,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
         # A browser may close the connection mid-response (reload, navigate
         # away, aborted poll); writes/flushes then raise BrokenPipeError /
         # ConnectionResetError. That is not a server error: swallow it and
@@ -2117,6 +2271,8 @@ class ViewerHandler(BaseHTTPRequestHandler):
             if use_gzip:
                 self.send_header("Content-Encoding", "gzip")
                 self.send_header("Vary", "Accept-Encoding")
+            for name, value in (extra_headers or {}).items():
+                self.send_header(name, value)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
@@ -2124,9 +2280,23 @@ class ViewerHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             self.close_connection = True
 
-    def send_json(self, payload: Any, status: int = HTTPStatus.OK) -> None:
+    def send_json(
+        self,
+        payload: Any,
+        status: int = HTTPStatus.OK,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8")
-        self._send_body(body, "application/json; charset=utf-8", status)
+        self._send_body(body, "application/json; charset=utf-8", status, extra_headers)
+
+    def send_not_modified(self, etag: str) -> None:
+        try:
+            self.send_response(HTTPStatus.NOT_MODIFIED)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
 
     def send_text(self, text: str, content_type: str = "text/plain; charset=utf-8", status: int = HTTPStatus.OK) -> None:
         body = text.encode("utf-8", errors="replace")
@@ -2202,21 +2372,25 @@ class ViewerHandler(BaseHTTPRequestHandler):
                 parts = [unquote(p) for p in path[len("/api/runs/"):].split("/") if p]
                 if len(parts) == 1:
                     run_id = parts[0]
-                    detail = run_detail_for_request(
+                    if_none_match = self.headers.get("If-None-Match") if self.headers else None
+                    detail, etag, not_modified = run_detail_for_conditional_request(
                         self.db_path,
                         self.cache_dir,
                         self.logs_dir,
                         run_id,
                         self.transcripts_dir,
                         self.manifest_path,
+                        if_none_match,
                     )
-                    if detail is None:
+                    if not_modified:
+                        self.send_not_modified(etag)
+                    elif detail is None:
                         self.send_json({"error": f"Run not found: {run_id}"}, HTTPStatus.NOT_FOUND)
                     else:
                         if isinstance(detail.get("run"), dict):
                             tags = load_expected_results(self.manifest_path)
                             detail["run"]["expected_result"] = tags.get(detail["run"].get("benchmark_id"))
-                        self.send_json(detail)
+                        self.send_json(detail, extra_headers={"ETag": etag})
                     return
 
                 if len(parts) == 2 and parts[1] == "log":

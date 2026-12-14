@@ -4,6 +4,7 @@
   const STAGE_ORDER = ["ingestion", "preflight", "triage", "synthesis", "application", "repair", "verification"];
   const RUN_TABS = ["stages", "config", "log"];
   const STAGE_TABS = ["overview", "patch", "transcript", "diagnostics", "tests", "guardrails"];
+  const RUN_DETAIL_CACHE_LIMIT = 16;
 
   const state = {
     runs: [],
@@ -15,6 +16,10 @@
     selectRunAbort: null,
     detailLoading: false,
     detailError: null,
+    // Recently loaded complete run details keyed by run id. Re-selecting a run
+    // renders the cached payload immediately, then revalidates it with an
+    // If-None-Match request so a server-side change replaces it promptly.
+    runDetailCache: new Map(),
     compareRunDetail: null,
     logRequest: 0,
     compareRequest: 0,
@@ -1434,6 +1439,19 @@
     return data;
   }
 
+  async function apiGetConditional(url, etag, signal) {
+    const options = {};
+    if (signal) options.signal = signal;
+    if (etag) options.headers = { "If-None-Match": etag };
+    const res = await fetch(url, Object.keys(options).length ? options : undefined);
+    if (res.status === 304) {
+      return { notModified: true, etag: res.headers.get("ETag") || etag, data: null };
+    }
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    return { notModified: false, etag: res.headers.get("ETag"), data };
+  }
+
   async function copyText(text, btnEl) {
     try {
       await navigator.clipboard.writeText(text);
@@ -1974,6 +1992,56 @@
     }
   }
 
+  function rememberRunDetail(runId, detail, etag) {
+    if (!etag) return;
+    state.runDetailCache.delete(runId);
+    state.runDetailCache.set(runId, { detail, etag });
+    while (state.runDetailCache.size > RUN_DETAIL_CACHE_LIMIT) {
+      const oldest = state.runDetailCache.keys().next().value;
+      state.runDetailCache.delete(oldest);
+    }
+  }
+
+  /** Mark an entry as most recently used and return it. */
+  function touchRunDetailCache(runId) {
+    const entry = state.runDetailCache.get(runId);
+    if (!entry) return null;
+    state.runDetailCache.delete(runId);
+    state.runDetailCache.set(runId, entry);
+    return entry;
+  }
+
+  function applyRunDetail(detail, preserveStageAndTab, sameRun) {
+    state.detailLoading = false;
+    state.runDetail = detail;
+
+    if (!preserveStageAndTab) {
+      state.activeRunTab = "stages";
+      state.activeStageTab = "overview";
+      // Pick the last executed step (or first) by default so failures are immediately visible
+      const steps = detail.steps || [];
+      const failed = steps.find((s) => !s.success && !isStepRunning(s));
+      const target = failed || steps[steps.length - 1] || null;
+      state.selectedStepName = target ? target.step_name : null;
+      state.selectedStepId = target ? target.step_id : null;
+    } else if (state.selectedStepName) {
+      const matching = (detail.steps || []).filter((s) => s.step_name === state.selectedStepName);
+      const exact = matching.find((s) => s.step_id === state.selectedStepId) || matching[matching.length - 1];
+      state.selectedStepId = exact ? exact.step_id : null;
+    }
+
+    // Do not unhide the inspector unconditionally: Live refreshes re-select the
+    // current run while the Matrix tab is active, which used to reveal both panes.
+    syncViewVisibility();
+    setEmptyStateLoading(false);
+
+    renderRunHeader();
+    populateCompareDropdown();
+    if (!sameRun) $("configCompareSelect").value = "";
+    switchRunTab(state.activeRunTab);
+    updateHiddenRunBanner(getFilteredRuns());
+  }
+
   /**
    * Select a run and load its full detail. Returns false when a newer selection
    * superseded this one, so navigate() can avoid pushing a stale history entry.
@@ -2004,11 +2072,21 @@
     }
     state.detailError = null;
 
+    // Revisiting a recently loaded run renders its cached detail immediately;
+    // the conditional request below still validates it against the server.
+    const cachedEntry = state.runDetailCache.get(runId) || null;
+    const cachedEtag = cachedEntry?.etag || null;
+    const usingCache = !backgroundRefresh && Boolean(cachedEntry?.detail && cachedEntry?.etag);
+    if (usingCache) touchRunDetailCache(runId);
+
     // The sidebar already holds the run's summary row. Render the header from it
     // immediately (token/outcome helpers tolerate the smaller shape), then fill
     // in the heavier detail — artifacts, transcripts, git diff — when it arrives.
     const listRow = state.runs.find((r) => r.run_id === runId) || null;
-    if (!backgroundRefresh) {
+    if (usingCache) {
+      renderRunsList();
+      applyRunDetail(cachedEntry.detail, preserveStageAndTab, sameRun);
+    } else if (!backgroundRefresh) {
       state.runDetail = listRow;
       state.detailLoading = true;
       renderRunsList();
@@ -2027,16 +2105,20 @@
     }
     updateHiddenRunBanner(getFilteredRuns());
 
-    let detail;
+    let response;
     try {
-      detail = await apiGet(`/api/runs/${encodeURIComponent(runId)}`, controller.signal);
+      response = await apiGetConditional(
+        `/api/runs/${encodeURIComponent(runId)}`,
+        cachedEtag,
+        controller.signal,
+      );
     } catch (err) {
       if (err?.name === "AbortError" || requestId !== state.selectRunRequest) {
         // A live refresh may re-select the *same* run while its first load is
         // in flight; that click still changed the URL and must be recorded.
         return state.selectedRunId === runId;
       }
-      if (backgroundRefresh) {
+      if (backgroundRefresh || usingCache) {
         // Keep the last rendered detail rather than blanking the page for a
         // transient refresh failure; the next refresh will retry.
         state.selectRunAbort = null;
@@ -2055,34 +2137,19 @@
       return state.selectedRunId === runId; // stale response
     }
     state.selectRunAbort = null;
-    state.detailLoading = false;
-    state.runDetail = detail;
-
-    if (!preserveStageAndTab) {
-      state.activeRunTab = "stages";
-      state.activeStageTab = "overview";
-      // Pick the last executed step (or first) by default so failures are immediately visible
-      const steps = detail.steps || [];
-      const failed = steps.find((s) => !s.success && !isStepRunning(s));
-      const target = failed || steps[steps.length - 1] || null;
-      state.selectedStepName = target ? target.step_name : null;
-      state.selectedStepId = target ? target.step_id : null;
-    } else if (state.selectedStepName) {
-      const matching = (detail.steps || []).filter((s) => s.step_name === state.selectedStepName);
-      const exact = matching.find((s) => s.step_id === state.selectedStepId) || matching[matching.length - 1];
-      state.selectedStepId = exact ? exact.step_id : null;
+    if (response.notModified) {
+      if (usingCache) {
+        rememberRunDetail(runId, cachedEntry.detail, response.etag || cachedEntry.etag);
+      }
+      // Either the cached detail was just rendered above or the current DOM
+      // already holds it (background refresh); nothing else to update.
+      return true;
     }
-
-    // Do not unhide the inspector unconditionally: Live refreshes re-select the
-    // current run while the Matrix tab is active, which used to reveal both panes.
-    syncViewVisibility();
-    setEmptyStateLoading(false);
-
-    renderRunHeader();
-    populateCompareDropdown();
-    if (!sameRun) $("configCompareSelect").value = "";
-    switchRunTab(state.activeRunTab);
-    updateHiddenRunBanner(getFilteredRuns());
+    const detail = response.data;
+    rememberRunDetail(runId, detail, response.etag);
+    // When a cached render already happened, preserve whatever stage/tab or
+    // comparison the user chose while the revalidation was in flight.
+    applyRunDetail(detail, preserveStageAndTab || usingCache, sameRun || usingCache);
     return true;
   }
 
