@@ -29,8 +29,8 @@ import pipeline.util.Git
  * records its invocation and exits non-zero with distinctive output, so a fast
  * path run is distinguishable from the Gradle fallback without a build.
  *
- * The optional positional-argument interface (`-AonlyFiles`) is deliberately
- * not exercised here; those semantics are outside this test's contract.
+ * Filtered runs pass fully qualified class names and use `-AonlyDefs`; the
+ * filtering semantics are exercised in the checker fixture tests.
  */
 class RunCheckerFastPathTest {
 
@@ -41,6 +41,16 @@ class RunCheckerFastPathTest {
         assertContains(f.javacArgsText(), "-XX:TieredStopAtLevel=1")
         assertContains(f.javacArgsText(), "@${f.cacheDir.resolve("javac.args").absolutePath}")
         assertEquals("1", f.countText())
+    }
+
+    @Test
+    fun `fast path converts FQDN arguments into an anchored onlyDefs regex`() = fixture().use { f ->
+        val out = f.runChecker(args = arrayOf("com.example.Foo", "com.example.Bar"))
+        f.assertFastPath(out)
+        assertContains(
+            f.javacArgsText(),
+            "-AonlyDefs=^(?:\\Qcom.example.Foo\\E|\\Qcom.example.Bar\\E)(?:\\..*)?\$",
+        )
     }
 
     @Test

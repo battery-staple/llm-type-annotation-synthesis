@@ -347,7 +347,7 @@ abstract class CheckerCachedTask extends org.gradle.api.DefaultTask {
     List<String> guardrailArgs
 
     @org.gradle.api.tasks.Input
-    String onlyFilesPattern
+    String onlyDefsPattern
 
     @org.gradle.api.tasks.Input
     String forkMaxHeapSize
@@ -514,8 +514,8 @@ abstract class CheckerCachedTask extends org.gradle.api.DefaultTask {
             def cmd = [executable]
             cmd.addAll(jvmFlags())
             cmd.add("@${tempArgs.absolutePath}".toString())
-            if (onlyFilesPattern != null && !onlyFilesPattern.trim().isEmpty()) {
-                cmd.add("-AonlyFiles=${onlyFilesPattern.trim()}".toString())
+            if (onlyDefsPattern != null && !onlyDefsPattern.trim().isEmpty()) {
+                cmd.add("-AonlyDefs=${onlyDefsPattern.trim()}".toString())
             }
 
             def pb = new ProcessBuilder(cmd)
@@ -610,7 +610,7 @@ gradle.beforeProject { project ->
             def harnessJars = [checkerQualJar, customQualJar] + extraJars
 
             def forkMaxHeap = optional(project, 'CF_FORK_MAX_HEAP', '4g')
-            def onlyFiles = optional(project, 'CF_ONLY_FILES', '')
+            def onlyDefs = optional(project, 'CF_ONLY_DEFS', '')
             def processorPath = project.files(checkerJar, customQualJar)
             def main = project.sourceSets.main
 
@@ -656,7 +656,7 @@ gradle.beforeProject { project ->
                 guardrailArgs = (guardrailsMode == 'strict')
                     ? ['-AignoreRawTypeArguments=false', '-AinvariantArrays', '-AcheckPurityAnnotations', '-Alint=cast:unsafe']
                     : []
-                onlyFilesPattern = onlyFiles
+                onlyDefsPattern = onlyDefs
                 forkMaxHeapSize = forkMaxHeap
                 forkJvmArgsList = new ArrayList<String>(jvmArgs)
                 javacExecutable = javacExecutableProvider

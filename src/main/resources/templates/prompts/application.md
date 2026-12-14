@@ -122,6 +122,13 @@ signature edit and is not permitted even if the checker qual jar contains it.
 - Run `./run-checker.sh` before finishing. It invokes the selected checker with
   the project build and is budget-limited to {{max_checker_invocations}}
   invocations.
+- For faster iteration while editing, you may pass one or more fully qualified
+  class names to restrict checking to those class definitions, for example
+  `./run-checker.sh com.example.Foo com.example.Bar`. Diagnostics in other
+  classes are suppressed, so a filtered run is not a full check: run
+  `./run-checker.sh` with no arguments before finishing. Running the checker
+  across the whole codebase is time-consuming, so prefer sparse, targeted
+  invocations whenever possible.
 - Distinguish expected policy diagnostics from malformed annotations:
   - **Flow/type errors** (`assignment`, `argument`, `return`,
     `contracts.precondition`, etc.) on existing code that violates the policy

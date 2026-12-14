@@ -1020,7 +1020,7 @@ internal fun writeRunCheckerScript(
         """
         #!/usr/bin/env bash
         # Agent-side selected-checker entrypoint (budget-enforced). Not part of the audited diff.
-        # Optional arguments restrict checking to matching files via -AonlyFiles=<regex>.
+        # Optional arguments are fully qualified class names; -AonlyDefs limits checking to them.
         set -u
         SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
         COUNT_DIR="$counterDir"
@@ -1035,10 +1035,21 @@ internal fun writeRunCheckerScript(
         $CHECKER_SLOT_PLACEHOLDER
         echo $((${'$'}COUNT + 1)) > "${'$'}COUNT_FILE"
         $HARNESS_ENV_PLACEHOLDER
-        ONLY_FILES=""
+        ONLY_DEFS=""
         if [ "${'$'}#" -gt 0 ]; then
-          ONLY_FILES=$(IFS='|'; echo "${'$'}*")
-          export CF_ONLY_FILES="${'$'}ONLY_FILES"
+          for cls in "${'$'}@"; do
+            [ -n "${'$'}cls" ] || continue
+            PART="\\Q${'$'}cls\\E"
+            if [ -z "${'$'}ONLY_DEFS" ]; then
+              ONLY_DEFS="${'$'}PART"
+            else
+              ONLY_DEFS="${'$'}ONLY_DEFS|${'$'}PART"
+            fi
+          done
+          if [ -n "${'$'}ONLY_DEFS" ]; then
+            ONLY_DEFS="^(?:${'$'}ONLY_DEFS)(?:\\..*)?${'$'}"
+            export CF_ONLY_DEFS="${'$'}ONLY_DEFS"
+          fi
         fi
         exec > >(${layout.redactCommand} --token '[REDACTED]') 2>&1
         CACHE_DIR="${'$'}SCRIPT_DIR/$cacheRelDir"
@@ -1102,8 +1113,8 @@ internal fun writeRunCheckerScript(
               [ -n "${'$'}line" ] && JVM_FLAGS+=("${'$'}line")
             done < "${'$'}CACHE_DIR/javac.jvm-args"
             EXTRA_ARGS=()
-            if [ -n "${'$'}ONLY_FILES" ]; then
-              EXTRA_ARGS+=("-AonlyFiles=${'$'}ONLY_FILES")
+            if [ -n "${'$'}ONLY_DEFS" ]; then
+              EXTRA_ARGS+=("-AonlyDefs=${'$'}ONLY_DEFS")
             fi
             cd "${'$'}(head -n 1 "${'$'}CACHE_DIR/javac.workdir")" || exit 1
             exec "${'$'}JAVAC_BIN" "${'$'}{JVM_FLAGS[@]}" "@${'$'}CACHE_DIR/javac.args" "${'$'}{EXTRA_ARGS[@]}"

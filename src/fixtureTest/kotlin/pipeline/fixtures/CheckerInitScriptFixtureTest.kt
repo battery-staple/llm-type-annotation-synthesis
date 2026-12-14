@@ -108,6 +108,24 @@ class CheckerInitScriptFixtureTest {
         assertTrue("is an explicit module" in result.output, result.output)
     }
 
+    @Test
+    fun `filtered checker run via onlyDefs reports only selected class definitions`() = fixture { p ->
+        p.groovyBuild("")
+        p.account(planted = 1)
+        p.source(
+            "src/main/java/demo/app/Other.java",
+            "package demo.app;\n\nimport lltas.probe.ProbeBottom;\n\n" +
+                "public class Other {\n" +
+                "    static @ProbeBottom Object other() { return new Object(); }\n" +
+                "}\n",
+        )
+
+        val regex = "^(?:\\Qdemo.app.Account\\E)(?:\\..*)?\$"
+        val checker = p.run("checkerPass", env = mapOf("CF_ONLY_DEFS" to regex))
+        p.assertPlantedErrorsReported(checker)
+        assertFalse("/Other.java" in checker.output, "unselected class diagnostics must be suppressed:\n${checker.output}")
+    }
+
     // --- Bug 3: checker-qual on the main compile classpath -------------------
 
     @Test

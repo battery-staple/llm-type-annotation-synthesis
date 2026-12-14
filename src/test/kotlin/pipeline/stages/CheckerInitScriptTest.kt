@@ -485,7 +485,7 @@ class CheckerInitScriptTest {
     }
 
     @Test
-    fun `run-checker script keeps budget redaction slot and onlyFiles behavior around the fast path`() {
+    fun `run-checker script keeps budget redaction slot and FQDN onlyDefs behavior around the fast path`() {
         val root = Files.createTempDirectory("checker-run-invariants").toFile()
         try {
             val workspace = root.resolve("workspace").also { it.mkdirs() }
@@ -504,8 +504,8 @@ class CheckerInitScriptTest {
             assertContains(script, "checker invocation budget exhausted")
             assertContains(script, "COUNT_FILE=\"\$COUNT_DIR/count\"")
             assertContains(script, "exec > >(/usr/bin/python3 -I /harness/redact-checker-output.py --token '[REDACTED]') 2>&1")
-            assertContains(script, "export CF_ONLY_FILES=\"\$ONLY_FILES\"")
-            assertContains(script, "EXTRA_ARGS+=(\"-AonlyFiles=\$ONLY_FILES\")")
+            assertContains(script, "export CF_ONLY_DEFS=\"\$ONLY_DEFS\"")
+            assertContains(script, "EXTRA_ARGS+=(\"-AonlyDefs=\$ONLY_DEFS\")")
             assertTrue(script.indexOf("checker invocation budget exhausted") < script.indexOf("\necho slot\n"), script)
             assertTrue(script.indexOf("\necho slot\n") < script.indexOf("exec > >("), script)
             assertTrue(script.indexOf("exec > >(") < script.indexOf("FAST_PATH=0"), script)

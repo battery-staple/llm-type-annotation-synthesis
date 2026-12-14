@@ -80,6 +80,13 @@ cheat.
   supplies the required checker and qualifier classpath and enforces the
   checker-run limit. Plain `./gradlew` does **not** see the synthesised
   qualifiers and will report spurious "cannot find symbol" errors.
+- For faster iteration, you may pass one or more fully qualified class names to
+  restrict checking to those class definitions, for example
+  `./run-checker.sh com.example.Foo`. Diagnostics in other classes are
+  suppressed, so a filtered run is not a full check; run `./run-checker.sh`
+  with no arguments before deciding you are done. Running the checker across
+  the whole codebase is time-consuming, so prefer sparse, targeted invocations
+  whenever possible.
 - Do not read or search tooling, logs, snapshots, temporary fixtures, or any
   other checkout outside this workspace. Your only inputs are the files in this
   workspace and the diagnostics above.
