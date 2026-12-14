@@ -1987,6 +1987,11 @@
     state.selectRunAbort = controller;
 
     const sameRun = state.selectedRunId === runId;
+    // Background refreshes re-fetch the run currently on screen. Once its full
+    // detail has rendered, keep that DOM intact and swap in the new data when
+    // it arrives instead of replacing the view with loading placeholders.
+    const backgroundRefresh =
+      sameRun && preserveStageAndTab && Boolean(state.runDetail) && !state.detailLoading;
     state.selectedRunId = runId;
     state.highlightedBatchId = null;
     if (!sameRun) {
@@ -2003,21 +2008,23 @@
     // immediately (token/outcome helpers tolerate the smaller shape), then fill
     // in the heavier detail — artifacts, transcripts, git diff — when it arrives.
     const listRow = state.runs.find((r) => r.run_id === runId) || null;
-    state.runDetail = listRow;
-    state.detailLoading = true;
-    renderRunsList();
-    syncViewVisibility();
-    if (listRow) {
-      renderRunHeader();
-      const badge = document.createElement("span");
-      badge.className = "badge badge-blue detail-loading-badge";
-      badge.textContent = "Loading full details…";
-      $("hdrMetrics").prepend(badge);
-    } else {
-      // A run reached by direct URL may not be in the list yet.
-      setEmptyStateLoading(true);
+    if (!backgroundRefresh) {
+      state.runDetail = listRow;
+      state.detailLoading = true;
+      renderRunsList();
+      syncViewVisibility();
+      if (listRow) {
+        renderRunHeader();
+        const badge = document.createElement("span");
+        badge.className = "badge badge-blue detail-loading-badge";
+        badge.textContent = "Loading full details…";
+        $("hdrMetrics").prepend(badge);
+      } else {
+        // A run reached by direct URL may not be in the list yet.
+        setEmptyStateLoading(true);
+      }
+      showDetailPending();
     }
-    showDetailPending();
     updateHiddenRunBanner(getFilteredRuns());
 
     let detail;
@@ -2027,6 +2034,12 @@
       if (err?.name === "AbortError" || requestId !== state.selectRunRequest) {
         // A live refresh may re-select the *same* run while its first load is
         // in flight; that click still changed the URL and must be recorded.
+        return state.selectedRunId === runId;
+      }
+      if (backgroundRefresh) {
+        // Keep the last rendered detail rather than blanking the page for a
+        // transient refresh failure; the next refresh will retry.
+        state.selectRunAbort = null;
         return state.selectedRunId === runId;
       }
       state.detailLoading = false;
