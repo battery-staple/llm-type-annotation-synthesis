@@ -967,3 +967,61 @@ excluded, in every cell at once, in a sensitivity analysis.
 - Multiple seeds.
 - Counterfactual transplant checks: apply `C` on top of `annotations.patch` and
   run the checker, which would test F2 empirically for each run.
+
+## 11. Deviations from the pre-registration (recorded during the batch)
+
+Recorded as they were decided, before the affected outcomes were known
+unless stated. Details and timestamps: `logs/negatives-2026-12-14/summary.txt`.
+
+1. **Concurrency.** §6.3 pre-registered J=1 on a 7.7 GiB Docker VM. After the
+   user raised the VM to 15.6 GiB (2 checker slots), restart 1 ran at J=2 and
+   restart 2 at J=4 (`--jobs 4 --agent-jobs 4 --build-jobs 1`). Concurrency is
+   in no cache key. OOM events are attributed by `lltas.run_id` labels; an
+   unlabelled event inside overlapping run windows marks every such run
+   suspect.
+2. **Mixed pipeline versions (user decision, 2026-12-14 ~20:45Z, amended
+   21:30Z and 21:57Z).** Batches cb83ec38, 25eff422 and 4a51f5f9 ran on the
+   frozen binary (795631f, jar `b22da02b…`). The rest of the frame runs on
+   branch `negative-examples-v2`: origin/main 82d27c6 plus local fixes (a
+   crashed test worker is never reported as a passing suite; a failed
+   abstraction session is a transient failure, not a cached success; compiled
+   test output under nested `build/` dirs is kept out of agent workspaces).
+   The user's rule: keep every old-binary run that ended substantively; run
+   the not-yet-run benchmarks on v2; rerun on v2 the runs that failed because
+   of a pipeline error. The v2 pipeline differs in treatment:
+   - an `abstraction` stage before synthesis (on by default); synthesis no
+     longer sees the fix diff;
+   - a new repair prompt (constructor, initializer and field-initializer
+     edits allowed; an unbudgeted `run-compile.sh`), not switchable;
+   - raw checker diagnostics readable by the fixer in
+     `<sub>/build/checker-cache/diagnostics.txt` (intentional upstream);
+   - flaky-suite retries (up to 3 failing tests among >= 50 executed);
+   - agrona `pre_checker_compile_tasks: ["compileGeneratedJava"]` for every
+     agrona entry and the wiremock `templatizeBodyFile` exclusion, synced
+     into the manifest's build blocks (`sync_manifest_build.py`; bug-defining
+     fields unchanged);
+   - every cache key differs, so v2 reruns re-run every LLM stage instead of
+     replaying the cached upstream stages (§6.4's premise).
+   Results are reported overall and by pipeline version.
+3. **Superseded runs.** Pipeline-error runs that are rerun on v2 are listed
+   with reasons in `logs/negatives-2026-12-14/superseded.json` and passed to
+   the report with `--superseded`. The report classifies each as selection
+   would have without superseding, prints the outcome before and after, and
+   refuses a change to a determinate outcome unless
+   `--allow-determinate-superseded` is given (it is, for these runs: the
+   coverage-gate false rejection, the generated-source timeout, the flaky
+   acceptance tests under load, and the generated-source compile failure).
+   These four were judged pipeline errors from their failure evidence; the
+   other 18 old-binary determinate outcomes are kept as they are.
+4. **Recurrence rule (§6.4) within one pipeline version.** Its premise
+   (earlier stages replayed from cache) fails across versions, so the report
+   pairs only runs of the same version (`--batch-pipeline`, every batch
+   labelled).
+5. **Known exposures, not fixed.** (a) Agent containers can read the
+   harness's Gradle build cache at `/gradle-ro/caches/build-cache-1`, which
+   holds compiled outputs of the fix commit and the unredacted tests. A
+   subpath-mount fix was measured (+1.2 s on a 22 s compile, not shown to be
+   zero) and, by the user's rule, not adopted. (b) On the old binary,
+   compiled C-1 tests reached the fixer through nested `build/` dirs (fixed
+   on v2). No study transcript up to the switch accessed either; the audit
+   scans every run's transcripts for both.
