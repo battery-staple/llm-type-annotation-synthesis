@@ -497,7 +497,14 @@ internal suspend fun resolvePreExistingSuiteWithFlakeRetry(
         return if (excludedCount == 0) initial else initial.copy(outcomes = nonExcluded, testsFound = nonExcluded.size)
     }
     if (failing.isEmpty()) {
-        val resolvedSuccess = initial.success || (excludedCount > 0 && nonExcluded.isNotEmpty())
+        // Only a failing excluded test explains a non-zero exit. Without one,
+        // the run broke for another reason (a killed test worker, System.exit,
+        // a Test-task failure) and must stay unsuccessful so callers report
+        // missing evidence instead of a clean suite.
+        val excludedFailed = initial.outcomes.any {
+            isExcluded(it) && (it.status == TestStatus.FAILED || it.status == TestStatus.ERROR)
+        }
+        val resolvedSuccess = initial.success || (excludedFailed && nonExcluded.isNotEmpty())
         return if (excludedCount == 0 && resolvedSuccess == initial.success) {
             initial
         } else {

@@ -478,4 +478,171 @@ class PreExistingSuiteRetryTest {
             root.deleteRecursively()
         }
     }
+
+    private fun resolveDirect(initial: TestRunResult, isExcluded: (TestOutcome) -> Boolean): TestRunResult = runBlocking {
+        val root = kotlin.io.path.createTempDirectory("suite-direct").toFile()
+        try {
+            val ctx = appContext(root, root.resolve("worktree"), RecordingDatabase())
+            val build = ScriptedSuiteBuildRunner { filter, _ -> error("no retry expected: $filter") }
+            resolvePreExistingSuiteWithFlakeRetry(
+                ctx = ctx,
+                metrics = pipeline.runners.BuildMetrics(ctx, build),
+                worktree = root.resolve("worktree"),
+                checker = lattice(root).toCheckerConfig(),
+                initial = initial,
+                stageLabel = "verification",
+                isExcluded = isExcluded,
+            )
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    private val excludedClass = Fqcn("com.example.RegTest")
+
+    private fun suiteRun(success: Boolean, exitCode: Int, excludedStatus: TestStatus) = TestRunResult(
+        success = success,
+        exitCode = exitCode,
+        outcomes = passingOutcomes(10) + TestOutcome(excludedClass, "testFix()", excludedStatus, 5L),
+        xmlPaths = emptyList(),
+        compileFailed = false,
+        testsFound = 11,
+        output = "",
+    )
+
+    @Test
+    fun `non-zero exit with no failing test at all stays unsuccessful`() {
+        // A killed test worker or System.exit: every recorded test passed,
+        // including the excluded one, so nothing explains exit 137.
+        val resolved = resolveDirect(suiteRun(false, 137, TestStatus.PASSED)) { it.testClass == excludedClass }
+        assertEquals(false, resolved.success)
+        assertEquals(137, resolved.exitCode)
+        assertEquals(10, resolved.outcomes.size)
+        assertTrue(resolved.outcomes.none { it.testClass == excludedClass })
+    }
+
+    @Test
+    fun `failing excluded test explains a non-zero exit`() {
+        val resolved = resolveDirect(suiteRun(false, 1, TestStatus.FAILED)) { it.testClass == excludedClass }
+        assertEquals(true, resolved.success)
+        assertEquals(0, resolved.exitCode)
+        assertEquals(10, resolved.outcomes.size)
+    }
+
+    @Test
+    fun `excluded test erroring explains a non-zero exit`() {
+        val resolved = resolveDirect(suiteRun(false, 1, TestStatus.ERROR)) { it.testClass == excludedClass }
+        assertEquals(true, resolved.success)
+    }
+
+    @Test
+    fun `clean run with excluded tests stays clean`() {
+        val resolved = resolveDirect(suiteRun(true, 0, TestStatus.PASSED)) { it.testClass == excludedClass }
+        assertEquals(true, resolved.success)
+        assertEquals(0, resolved.exitCode)
+        assertEquals(10, resolved.outcomes.size)
+    }
+
+    @Test
+    fun `verification reports missing evidence when the suite crashes after a passing regression test`() = runBlocking {
+        val root = kotlin.io.path.createTempDirectory("verify-suite-crash").toFile()
+        try {
+            val repo = root.resolve("repo")
+            initRepo(repo)
+            val db = RecordingDatabase()
+            val ctx = RunContext(
+                config = ProjectConfig().copy(paths = PathsSection(database = root.resolve("db.sqlite").absolutePath)),
+                sourceCompatibility = "17",
+                targetCompatibility = "17",
+                runId = RunId("verify-crash"),
+                sampleIndex = 0,
+                sampleTemperature = 0.0,
+                repoDir = repo,
+                casDir = root.resolve("cas"),
+                worktreeDir = repo,
+                agentWorkspaceDir = root.resolve("agent"),
+                database = db,
+                stepId = "step-verify",
+                stageName = StageName.VERIFICATION,
+            )
+            val xmlFile = root.resolve("TEST-suite.xml").apply { writeText("<testsuite/>") }
+            val regCoord = TestCoordinate(Fqcn("com.example.RegTest"), "testFix")
+            val runner = object : BuildRunner {
+                override suspend fun compile(worktreeDir: File, checker: CheckerConfig?, extraClasspath: List<File>) =
+                    BuildResult(true, 0, "")
+
+                override suspend fun runTests(
+                    worktreeDir: File,
+                    testFilter: TestCoordinate?,
+                    checker: CheckerConfig?,
+                    extraClasspath: List<File>,
+                ): TestRunResult = when (testFilter) {
+                    regCoord -> TestRunResult(
+                        success = true,
+                        exitCode = 0,
+                        outcomes = listOf(TestOutcome(regCoord.testClass, "testFix()", TestStatus.PASSED, 5L)),
+                        xmlPaths = listOf(xmlFile),
+                        compileFailed = false,
+                        testsFound = 1,
+                        output = "",
+                    )
+                    // The test worker was killed: the classes that finished all
+                    // passed (T_reg among them), but the Test task exited 137.
+                    null -> TestRunResult(
+                        success = false,
+                        exitCode = 137,
+                        outcomes = passingOutcomes(55) +
+                            TestOutcome(regCoord.testClass, "testFix()", TestStatus.PASSED, 5L),
+                        xmlPaths = listOf(xmlFile),
+                        compileFailed = false,
+                        testsFound = 56,
+                        output = "Process 'Gradle Test Executor 1' finished with non-zero exit value 137",
+                    )
+                    else -> error("unexpected filter: $testFilter")
+                }
+
+                override suspend fun runChecker(
+                    worktreeDir: File,
+                    checkerHome: File,
+                    customQualsJar: File,
+                    processor: String,
+                    quals: List<Fqcn>,
+                    checkerCategory: CheckerCategory,
+                    guardrailsMode: GuardrailsMode,
+                ): CheckerResult {
+                    val log = root.resolve("checker.log").apply { writeText("") }
+                    return CheckerResult(true, 0, true, 0, 0, emptyList(), log)
+                }
+            }
+            val emptyPatch = root.resolve("empty.patch").apply { writeText("") }
+            val input = VerificationInput(
+                sample = VerifiedSample(
+                    benchmarkId = BenchmarkId.of("demo", CommitHash("a".repeat(40))),
+                    commitHash = CommitHash("a".repeat(40)),
+                    parentHash = CommitHash("b".repeat(40)),
+                    regressionTest = regCoord,
+                    testPatchFile = emptyPatch,
+                    testSupportPatchFile = null,
+                ),
+                repair = RepairResult(
+                    repairPatch = emptyPatch,
+                    finalCheckerErrorsLog = root.resolve("final.log").apply { writeText("") },
+                    antiCheatAuditFile = root.resolve("anti.json").apply { writeText("{}") },
+                    guardrailEventsFile = root.resolve("guard.json").apply { writeText("[]") },
+                    remainingTypeErrors = 0,
+                ),
+                lattice = lattice(root),
+                annotationsPatch = emptyPatch,
+                worktreeDir = repo,
+                verificationScope = VerificationScope.FULL_SUITE,
+            )
+
+            val result = VerificationStage(runner).execute(ctx, input)
+
+            val success = assertIs<StageResult.Success<VerificationResult>>(result)
+            assertEquals(EvalVerdict.VERIFICATION_MISSING, success.data.verdict)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
 }
