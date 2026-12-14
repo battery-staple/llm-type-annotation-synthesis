@@ -19,7 +19,7 @@ class SynthesisPromptTest {
             "commit_hash" to "a".repeat(40),
             "parent_hash" to "b".repeat(40),
             "description" to "A demo bug",
-            "commit_diff" to "a diff",
+            "bug_input_section" to "## Abstract bug-class invariant\n\nA generic invariant.",
             "allowed_checkers" to "all",
             "custom_processor" to "example.CustomChecker",
             "builtin_checker" to "example.BuiltinChecker",

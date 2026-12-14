@@ -16,15 +16,7 @@ freedom policy for this run.
 - Allowed checkers: {{allowed_checkers}}
 {{builtin_checker_policy_warning}}
 
-## Production diff (parent vs fixed commit, production paths only)
-
-```diff
-{{commit_diff}}
-```
-
-Read the diff only to understand the *kind* of confusion generically (for example,
-two identifiers of the same carrier type that must never be conflated). Do NOT name
-any concrete repository class, method, variable, file, or test in your output.
+{{bug_input_section}}
 
 ## What to produce
 

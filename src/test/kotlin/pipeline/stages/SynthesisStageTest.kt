@@ -467,6 +467,7 @@ class SynthesisStageTest {
                     retrySessions = retrySessions ?: base.synthesis.retrySessions,
                     freedomLevel = freedomLevel,
                     featureLevels = featureLevels,
+                    twoStepAbstraction = false,
                 ),
             )
             val context = RunContext(

@@ -133,6 +133,12 @@ data class SynthesisSection(
     @SerialName("builtin_checker") val builtinChecker: String = "org.checkerframework.checker.nullness.NullnessChecker",
     /** Number of agent sessions (feedback rounds) inside one stage execution. */
     @SerialName("retry_sessions") val retrySessions: Int = 3,
+    /**
+     * When true, synthesis runs a two-step information-bottleneck pass:
+     * Stage 1 distills the production diff into a repo-agnostic bug-class invariant,
+     * and Stage 2 synthesizes the lattice and placement guide only from that invariant.
+     */
+    @SerialName("two_step_abstraction") val twoStepAbstraction: Boolean = true,
     @SerialName("feature_levels") val featureLevels: Map<String, String> = emptyMap()
 ) {
     init {

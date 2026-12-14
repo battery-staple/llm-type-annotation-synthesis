@@ -116,6 +116,11 @@ class SynthesisStage(
     override fun computeCacheKey(ctx: RunContext, input: SynthesisInput): CasKey {
         val bug = input.bugContext
         val template = runCatching { PromptTemplates.load("synthesis.md") }.getOrDefault("")
+        val abstractTemplate = if (ctx.config.synthesis.twoStepAbstraction) {
+            runCatching { PromptTemplates.load("synthesis_abstract.md") }.getOrDefault("")
+        } else {
+            ""
+        }
         val policy = ctx.config.effectiveFreedomPolicy()
         val stageInput = mapOf(
             "benchmark_id" to bug.benchmarkId.canonical,
@@ -137,8 +142,10 @@ class SynthesisStage(
             "agent_timeout_ms" to ctx.config.agent.timeoutMs,
             "internet_access" to ctx.config.repair.internetAccess,
             "retry_sessions_synthesis" to ctx.config.synthesis.retrySessions,
+            "two_step_abstraction" to ctx.config.synthesis.twoStepAbstraction,
         ) + coverageCacheSlice(ctx)
-        return CacheKeys.compute(ctx, stageName, stageInput, emptyList(), configSlice, template, includeSampleIdentity = !isDeterministic)
+        val combinedTemplate = if (abstractTemplate.isEmpty()) template else "$abstractTemplate\n---\n$template"
+        return CacheKeys.compute(ctx, stageName, stageInput, emptyList(), configSlice, combinedTemplate, includeSampleIdentity = !isDeterministic)
     }
 
     /**
@@ -223,6 +230,100 @@ class SynthesisStage(
         if (coverageMode != CoverageGateMode.OFF) {
             logger.info { "synthesis coverage targets derived: ${coverageTargets.size}" }
         }
+        val fullTranscript = state.fullTranscript
+        val compilationEvents = state.compilationEvents
+        var stepsTaken = 0
+        val timeoutSeconds = ctx.config.agent.timeoutMs / 1000
+
+        val bugInputSection = if (ctx.config.synthesis.twoStepAbstraction) {
+            val abstractTemplate = runCatching { PromptTemplates.load("synthesis_abstract.md") }.getOrElse {
+                return StageResult.TransientFailure(
+                    RuntimeException("synthesis abstraction prompt template missing: ${it.message}", it),
+                    stepsTaken,
+                    fullTranscript.toList(),
+                )
+            }
+            val abstractPrompt = PromptTemplates.renderStrict(
+                abstractTemplate,
+                mapOf(
+                    "benchmark_id" to bug.benchmarkId.canonical,
+                    "commit_hash" to bug.commitHash.toString(),
+                    "parent_hash" to bug.parentHash.toString(),
+                    "description" to bug.bugDescription,
+                    "commit_diff" to bug.commitDiff,
+                ),
+            )
+            val abstractWorkspace = ctx.agentWorkspaceDir.resolve("synthesis_abstract_${ctx.runId}")
+            FileOps.deleteRecursively(abstractWorkspace)
+            abstractWorkspace.mkdirs()
+            val abstractOutcome = try {
+                runAgentWithStartupRetry(
+                    ctx = ctx,
+                    stage = StageName.SYNTHESIS,
+                    agentRunner = agentRunner,
+                    prompt = abstractPrompt,
+                    cwd = abstractWorkspace,
+                    agentRole = "synthesis-abstractor",
+                    model = ctx.config.model.synthesisModel,
+                    maxSteps = minOf(ctx.config.agent.steps.synthesis, 10),
+                    timeoutSeconds = timeoutSeconds,
+                    seed = ctx.sampleIndex.toLong(),
+                    temperature = ctx.sampleTemperature,
+                    environment = if (!ctx.config.repair.internetAccess) mapOf("PIPELINE_AGENT_NO_NETWORK" to "1") else emptyMap(),
+                    retryConfig = startupRetryConfig,
+                )
+            } finally {
+                // Cleaned up below after reading bug_abstraction.md
+            }
+            stepsTaken += abstractOutcome.result.stepsCounted
+            state.unmeteredSteps += abstractOutcome.unmeteredSteps
+            fullTranscript += abstractOutcome.transcript
+            abstractOutcome.startupFailure?.let { failure ->
+                FileOps.deleteRecursively(abstractWorkspace)
+                if (abstractOutcome.transientExhausted) {
+                    return StageResult.TransientFailure(
+                        RuntimeException(failure),
+                        stepsTaken,
+                        fullTranscript.toList(),
+                    )
+                }
+                throw StageHaltException(failure)
+            }
+            val abstractionFile = abstractWorkspace.resolve("bug_abstraction.md")
+            val abstractedText = when {
+                abstractionFile.isFile -> abstractionFile.readText().trim()
+                else -> abstractOutcome.transcript
+                    .lastOrNull { it.eventType == AgentEventType.MESSAGE && !it.content.isNullOrBlank() }
+                    ?.content?.trim()
+                    .orEmpty()
+            }.ifBlank {
+                logger.warn { "synthesis-abstractor produced empty bug_abstraction.md; falling back to benchmark description" }
+                bug.bugDescription
+            }
+            FileOps.deleteRecursively(abstractWorkspace)
+            writer.writeText("bug_abstraction.md", abstractedText)
+            buildString {
+                appendLine("## Abstract bug-class invariant")
+                appendLine()
+                appendLine(abstractedText)
+                appendLine()
+                append("Design the checker strategy and placement guide strictly for this general bug class. ")
+                append("Do NOT name any concrete repository class, method, variable, file, or test in your output.")
+            }
+        } else {
+            buildString {
+                appendLine("## Production diff (parent vs fixed commit, production paths only)")
+                appendLine()
+                appendLine("```diff")
+                appendLine(bug.commitDiff)
+                appendLine("```")
+                appendLine()
+                appendLine("Read the diff only to understand the *kind* of confusion generically (for example,")
+                appendLine("two identifiers of the same carrier type that must never be conflated). Do NOT name")
+                append("any concrete repository class, method, variable, file, or test in your output.")
+            }
+        }
+
         val builtinChecker = BuiltinCheckerCatalog.require(ctx.config.synthesis.builtinChecker)
         val policy = ctx.config.effectiveFreedomPolicy()
         val policyVars = policy.promptVariables()
@@ -235,7 +336,7 @@ class SynthesisStage(
                 "commit_hash" to bug.commitHash.toString(),
                 "parent_hash" to bug.parentHash.toString(),
                 "description" to bug.bugDescription,
-                "commit_diff" to bug.commitDiff,
+                "bug_input_section" to bugInputSection,
                 "allowed_checkers" to allowedCheckersName(ctx.config.synthesis.allowedCheckers),
                 "custom_processor" to ctx.config.checker.processor,
                 "builtin_checker" to builtinChecker.processor,
@@ -244,9 +345,6 @@ class SynthesisStage(
             ) + policyVars,
         ) + polymorphicRulesSection(policy) + guardTemplateRulesSection(policy) + boundaryRulesSection(policy)
 
-        val fullTranscript = state.fullTranscript
-        val compilationEvents = state.compilationEvents
-        var stepsTaken = 0
         var attempt = 0
         var prompt = basePrompt
         var lastProblems: List<String> = listOf("synthesis agent has not run yet")
@@ -261,7 +359,6 @@ class SynthesisStage(
             customProcessor = ctx.config.checker.processor,
             builtinProcessor = builtinChecker.processor,
         )
-        val timeoutSeconds = ctx.config.agent.timeoutMs / 1000
         while (attempt < ctx.config.synthesis.retrySessions && !accepted) {
             attempt++
             val attemptStartedMs = System.currentTimeMillis()
