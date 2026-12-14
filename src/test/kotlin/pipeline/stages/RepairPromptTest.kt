@@ -15,12 +15,14 @@ class RepairPromptTest {
         local: LocalAnnotationPolicy,
         cast: CastPolicy,
         declaration: DeclarationAnnotationPolicy = DeclarationAnnotationPolicy.FROZEN,
+        redactDiagnostics: Boolean = true,
     ): String {
         val config = ProjectConfig().copy(
             repair = RepairSection(
                 localVariableAnnotations = local,
                 castPolicy = cast,
                 declarationAnnotations = declaration,
+                redactDiagnostics = redactDiagnostics,
             ),
         )
         val checker = CheckerConfig(
@@ -224,6 +226,24 @@ class RepairPromptTest {
         assertTrue("Workspace source files are not rewritten" in prompt, prompt)
         assertFalse("values are withheld" in prompt, "no absolute withholding promise: $prompt")
         assertFalse("Do not ask for the withheld values" in prompt, prompt)
+    }
+
+    @Test
+    fun `disabled diagnostic redaction omits the clause from the prompt`() {
+        val prompt = render(
+            LocalAnnotationPolicy.FROZEN,
+            CastPolicy.FROZEN,
+            redactDiagnostics = false,
+        ).normalized()
+        assertTrue("## Diagnostics to resolve" in prompt, prompt)
+        assertTrue("error: [demo] example" in prompt, prompt)
+        assertTrue("Qualifiers in play: @Demo" in prompt, prompt)
+        assertFalse("distributed through this workspace by the tooling are sanitized" in prompt, prompt)
+        assertFalse("not redacted" in prompt, prompt)
+        assertFalse("untrusted input" in prompt, prompt)
+        assertFalse("[REDACTED]" in prompt, prompt)
+        assertFalse("<bound redacted>" in prompt, prompt)
+        assertFalse("{{" in prompt, prompt)
     }
 
     @Test

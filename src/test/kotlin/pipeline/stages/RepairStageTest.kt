@@ -107,6 +107,22 @@ class RepairStageTest {
     }
 
     @Test
+    fun `disabled diagnostic redaction returns raw checker text`() {
+        val worktree = Files.createTempDirectory("repair-redaction-off").toFile()
+        try {
+            val raw = """
+                error: [value] ${worktree.absolutePath}/src/Foo.java:7: incompatible bounds
+                  found: @IntRange(from = 7, to = 42)
+                  required: @Regex("^secret-[0-9]+$")
+                  equals("hunter2") was false
+            """.trimIndent()
+            assertEquals(raw, sanitizeCheckerLogPaths(worktree, raw, redactDiagnostics = false))
+        } finally {
+            worktree.deleteRecursively()
+        }
+    }
+
+    @Test
     fun `canonicalization leaves text without known annotations untouched`() {
         val worktree = Files.createTempDirectory("repair-redaction").toFile()
         try {
@@ -298,6 +314,27 @@ class RepairStageTest {
     }
 
     @Test
+    fun `disabled diagnostic redaction omits the run-checker output filter`() {
+        val root = Files.createTempDirectory("repair-agent-no-redaction").toFile()
+        try {
+            val worktree = root.resolve("worktree").also { it.mkdirs() }
+            val workspace = root.resolve("workspace")
+            val ctx = context(
+                root, workspace, BuildSection(subproject = "core"),
+                config = ProjectConfig().copy(repair = ProjectConfig().repair.copy(redactDiagnostics = false)),
+            )
+            prepareRepairWorkspace(worktree, workspace, checker(root), ctx)
+
+            val script = workspace.resolve("run-checker.sh").readText()
+            assertFalse("redact-checker-output.py" in script, script)
+            assertFalse("exec > >(" in script, script)
+            assertTrue(script.contains("exec \"./gradlew\" :core:checkerPass"), script)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
     fun `installed checker redactor rewrites values and preserves diagnostic structure`() {
         val file = File.createTempFile("redact-checker-output", ".py")
         try {
@@ -337,8 +374,13 @@ class RepairStageTest {
         qualifierClassNames = listOf(Fqcn("policy.qual.RawPolicyState")),
     )
 
-    private fun context(root: File, workspace: File, build: BuildSection) = RunContext(
-        config = ProjectConfig(),
+    private fun context(
+        root: File,
+        workspace: File,
+        build: BuildSection,
+        config: ProjectConfig = ProjectConfig(),
+    ) = RunContext(
+        config = config,
         build = build,
         sourceCompatibility = "21",
         targetCompatibility = "21",

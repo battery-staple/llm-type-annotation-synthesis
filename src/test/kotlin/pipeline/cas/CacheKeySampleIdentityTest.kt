@@ -426,6 +426,26 @@ class CacheKeySampleIdentityTest {
     }
 
     @Test
+    fun `diagnostic redaction forks repair cache key`() {
+        val base = ProjectConfig()
+        val unredacted = base.copy(repair = base.repair.copy(redactDiagnostics = false))
+        val repair = RepairStage(noopAgent, noopRunner)
+        val repairInput = RepairInput(
+            target = BlindRepairTarget(parent, File("/nonexistent/repair")),
+            checker = CheckerConfig(
+                missingFile, "demo.qual.DemoChecker", CheckerCategory.BUILTIN_CHECKER,
+                listOf(Fqcn("demo.qual.Demo")),
+            ),
+            initialCheckerErrorsLog = missingFile,
+            annotationsPatch = missingFile,
+        )
+        assertNotEquals(
+            repair.computeCacheKey(context(0, config = base), repairInput),
+            repair.computeCacheKey(context(0, config = unredacted), repairInput),
+        )
+    }
+
+    @Test
     fun `restrictImports forks application cache key`() {
         val base = ProjectConfig()
         val restricted = base.copy(application = base.application.copy(restrictImports = true))

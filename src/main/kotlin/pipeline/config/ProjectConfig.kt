@@ -205,6 +205,14 @@ data class RepairSection(
     @SerialName("declaration_annotations")
     val declarationAnnotations: DeclarationAnnotationPolicy = DeclarationAnnotationPolicy.FROZEN,
     @SerialName("internet_access") val internetAccess: Boolean = false,
+    /**
+     * Whether checker diagnostics shown to the repair agent (and emitted by its
+     * `run-checker.sh` helper) are sanitized. True replaces sensitive annotation
+     * arguments, quoted found/required values and literal comparison arguments
+     * with redaction tokens and canonicalizes worktree paths. False exposes the
+     * raw diagnostics.
+     */
+    @SerialName("redact_diagnostics") val redactDiagnostics: Boolean = true,
     /** Turn budget; still bounded by agent.max_checker_invocations at runtime. */
     @SerialName("retry_turns") val retryTurns: Int = 4
 ) {

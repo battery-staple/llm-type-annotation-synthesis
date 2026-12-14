@@ -102,7 +102,9 @@ pre-extension form.
 
 - Diagnostics arriving through tooling channels are sanitized by
   `CheckerLogRedactor` on the pipeline side and by `redact-checker-output.py`
-  inside `run-checker.sh`. Sensitive annotation arguments (`@IntRange`/`@MinLen`
+  inside `run-checker.sh` unless `repair.redact_diagnostics` is `false` (default
+  `true`), which disables both paths for repair and omits the sanitization
+  clause from the prompt. Sensitive annotation arguments (`@IntRange`/`@MinLen`
   bounds, `@Regex` patterns, `@KeyFor` map names, contract expressions), quoted
   `found:`/`required:` values, and literal comparison arguments are replaced with
   `[REDACTED]`, `<contract redacted>`, or `<bound redacted>`.
