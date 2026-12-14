@@ -200,17 +200,26 @@ class GradleBuildRunner(
         val errorCount = diagnostics.count { it.severity == "error" }
         val warningCount = diagnostics.count { it.severity == "warning" }
         val hasBracketCategory = diagnostics.any { it.errorCategory.isNotBlank() }
-        val outputMentionsTask = output.contains("checkerPass") &&
-            !output.contains("Task 'checkerPass' not found")
+        val checkerTaskRan = outputMentionsCheckerTask(output, build.checkerTask)
         val simpleName = processor.substringAfterLast('.')
         val outputMentionsProcessor = output.contains(simpleName) || output.contains("Checker Framework")
-        val checkerInvoked = hasBracketCategory || outputMentionsTask || outputMentionsProcessor
+        val checkerInvoked = hasBracketCategory || checkerTaskRan || outputMentionsProcessor
         // A crashed checker (e.g. a malformed qualifier hierarchy) prints no
         // file diagnostics, so without this it would look like a clean run with
         // zero errors.
         val crashed = outputShowsCheckerCrash(output)
+        // Non-zero exit is expected when the checker reports type errors: the
+        // wrapper task throws after replaying diagnostics. Anything else with a
+        // non-zero exit (Gradle configuration/init failure, missing task, crash
+        // before javac, or the wrapper failing without parseable checker
+        // diagnostics) did not complete and must not look like a clean run.
+        val checkerReportedErrors = result.exitCode != 0 &&
+            output.contains(CHECKER_WRAPPER_FAILURE_PREFIX) &&
+            diagnostics.isNotEmpty() && errorCount > 0
+        val completed = !result.timedOut && checkerInvoked && !crashed &&
+            (result.exitCode == 0 || checkerReportedErrors)
         return CheckerResult(
-            success = !result.timedOut && checkerInvoked && !crashed,
+            success = completed,
             exitCode = result.exitCode,
             checkerInvoked = checkerInvoked,
             errorCount = errorCount,
@@ -399,6 +408,25 @@ internal fun excludedTestsEnv(excludedTests: List<String>): Map<String, String> 
         .map { it.trim().replace('#', '.') }
         .filter { it.isNotEmpty() }
     return if (patterns.isEmpty()) emptyMap() else mapOf("LLTAS_EXCLUDED_TESTS" to patterns.joinToString("\n"))
+}
+
+private const val CHECKER_WRAPPER_FAILURE_PREFIX = "checkerPass failed with exit code"
+
+/**
+ * True when Gradle's plain-console output shows the requested checker task
+ * itself ran. Match the whole task name in a task line, not a substring: a
+ * dependency such as `checkerPassCached` must not make a failed `checkerPass`
+ * look invoked.
+ */
+internal fun outputMentionsCheckerTask(output: String, checkerTask: String): Boolean {
+    val taskName = checkerTask.substringAfterLast(':')
+    return output.lineSequence().any { rawLine ->
+        val line = rawLine.trim()
+        if (!line.startsWith("> Task ")) return@any false
+        val descriptor = line.removePrefix("> Task ").trim()
+        val path = descriptor.substringBefore(' ').trim()
+        path.substringAfterLast(':') == taskName
+    }
 }
 
 private val checkerCrashPattern =

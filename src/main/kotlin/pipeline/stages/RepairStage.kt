@@ -1042,13 +1042,61 @@ internal fun writeRunCheckerScript(
         fi
         exec > >(${layout.redactCommand} --token '[REDACTED]') 2>&1
         CACHE_DIR="${'$'}SCRIPT_DIR/$cacheRelDir"
-        if [ -z "${'$'}{CF_FORCE_GRADLE:-}" ] && [ -s "${'$'}CACHE_DIR/javac.args" ] && [ -s "${'$'}CACHE_DIR/javac.jvm-args" ]; then
-          UNTRACKED_JAVA=$(git -C "${'$'}SCRIPT_DIR" ls-files --others --exclude-standard -- '*.java' 2>/dev/null || true)
-          if [ -z "${'$'}UNTRACKED_JAVA" ]; then
-            JAVAC_BIN="javac"
-            if [ -s "${'$'}CACHE_DIR/javac.bin" ]; then
-              JAVAC_BIN=$(head -n 1 "${'$'}CACHE_DIR/javac.bin")
-            fi
+        FAST_PATH=0
+        if [ -z "${'$'}{CF_FORCE_GRADLE:-}" ] \
+          && [ -s "${'$'}CACHE_DIR/javac.args" ] \
+          && [ -s "${'$'}CACHE_DIR/javac.jvm-args" ] \
+          && [ -s "${'$'}CACHE_DIR/javac.bin" ] \
+          && [ -s "${'$'}CACHE_DIR/javac.workdir" ] \
+          && [ -s "${'$'}CACHE_DIR/workspace.txt" ] \
+          && [ -s "${'$'}CACHE_DIR/sources.txt" ] \
+          && [ -s "${'$'}CACHE_DIR/fastpath-fresh.txt" ] \
+          && [ -s "${'$'}CACHE_DIR/javac.stamp" ]; then
+          FAST_PATH=1
+          WORKSPACE_NOW="${'$'}(cd "${'$'}SCRIPT_DIR" && pwd -P)"
+          [ "${'$'}(head -n 1 "${'$'}CACHE_DIR/workspace.txt")" = "${'$'}WORKSPACE_NOW" ] || FAST_PATH=0
+          FRESH="${'$'}(head -n 1 "${'$'}CACHE_DIR/fastpath-fresh.txt")"
+          if [ "${'$'}FAST_PATH" = 1 ]; then
+            while IFS= read -r src; do
+              [ -n "${'$'}src" ] || continue
+              case "${'$'}src" in
+                /*) SRC_PATH="${'$'}src" ;;
+                *) SRC_PATH="${'$'}SCRIPT_DIR/${'$'}src" ;;
+              esac
+              if [ ! -f "${'$'}SRC_PATH" ]; then
+                FAST_PATH=0
+                break
+              fi
+              if [ "${'$'}FRESH" = "1" ] && [ "${'$'}SRC_PATH" -nt "${'$'}CACHE_DIR/javac.stamp" ]; then
+                FAST_PATH=0
+                break
+              fi
+            done < "${'$'}CACHE_DIR/sources.txt"
+          fi
+          if [ "${'$'}FAST_PATH" = 1 ]; then
+            TRACKED_CHANGES="${'$'}(git -C "${'$'}SCRIPT_DIR" diff --name-status HEAD 2>/dev/null)" || FAST_PATH=0
+          else
+            TRACKED_CHANGES=""
+          fi
+          if [ "${'$'}FAST_PATH" = 1 ] && [ -n "${'$'}TRACKED_CHANGES" ]; then
+            while IFS=${'$'}'\t' read -r status changed rest; do
+              [ -n "${'$'}status" ] || continue
+              if [ "${'$'}status" != "M" ]; then
+                FAST_PATH=0
+                break
+              fi
+              if ! grep -Fxq -- "${'$'}changed" "${'$'}CACHE_DIR/sources.txt"; then
+                FAST_PATH=0
+                break
+              fi
+            done <<< "${'$'}TRACKED_CHANGES"
+          fi
+          if [ "${'$'}FAST_PATH" = 1 ]; then
+            UNTRACKED_JAVA="${'$'}(git -C "${'$'}SCRIPT_DIR" ls-files --others --exclude-standard -- '*.java' 2>/dev/null)" || FAST_PATH=0
+            [ -z "${'$'}UNTRACKED_JAVA" ] || FAST_PATH=0
+          fi
+          if [ "${'$'}FAST_PATH" = 1 ]; then
+            JAVAC_BIN="${'$'}(head -n 1 "${'$'}CACHE_DIR/javac.bin")"
             JVM_FLAGS=()
             while IFS= read -r line; do
               [ -n "${'$'}line" ] && JVM_FLAGS+=("${'$'}line")
@@ -1057,6 +1105,7 @@ internal fun writeRunCheckerScript(
             if [ -n "${'$'}ONLY_FILES" ]; then
               EXTRA_ARGS+=("-AonlyFiles=${'$'}ONLY_FILES")
             fi
+            cd "${'$'}(head -n 1 "${'$'}CACHE_DIR/javac.workdir")" || exit 1
             exec "${'$'}JAVAC_BIN" "${'$'}{JVM_FLAGS[@]}" "@${'$'}CACHE_DIR/javac.args" "${'$'}{EXTRA_ARGS[@]}"
           fi
         fi
