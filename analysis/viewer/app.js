@@ -2967,6 +2967,15 @@
       `;
     }
 
+    if (step.bug_abstraction) {
+      stageSpecific += `
+        <div class="card">
+          <h4><span>Bug-Class Abstraction (<code>bug_abstraction.md</code>)</span></h4>
+          <div class="md-body">${renderMarkdown(step.bug_abstraction)}</div>
+        </div>
+      `;
+    }
+
     if (step.placement_guide) {
       stageSpecific += `
         <div class="card">

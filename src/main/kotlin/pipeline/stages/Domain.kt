@@ -103,6 +103,7 @@ enum class StageName {
     @SerialName("ingestion") INGESTION,
     @SerialName("preflight") PREFLIGHT,
     @SerialName("triage") TRIAGE,
+    @SerialName("abstraction") ABSTRACTION,
     @SerialName("synthesis") SYNTHESIS,
     @SerialName("application") APPLICATION,
     @SerialName("repair") REPAIR,
@@ -586,7 +587,15 @@ data class BugContext(
     val bugDescription: String
 )
 
-data class SynthesisInput(val bugContext: BugContext)
+data class AbstractionInput(val bugContext: BugContext)
+
+@Serializable
+data class BugAbstraction(val invariantText: String)
+
+data class SynthesisInput(
+    val bugContext: BugContext,
+    val bugAbstraction: String? = null,
+)
 
 @Serializable
 data class PlacementRule(

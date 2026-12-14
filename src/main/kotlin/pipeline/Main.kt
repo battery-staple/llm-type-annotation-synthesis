@@ -156,6 +156,7 @@ private fun buildOrchestrator(
         database = db,
         config = config,
         automatedTriage = AutomatedTriageStage(OpenCodeSingleShotLlmClient(agentRunner = resolvedAgentRunner), buildRunner),
+        abstraction = pipeline.stages.AbstractionStage(resolvedAgentRunner),
         stopAfter = stopAfter,
         preflight = PreflightStage(runners.preflight, javac)
     )

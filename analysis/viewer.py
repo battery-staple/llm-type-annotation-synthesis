@@ -1722,7 +1722,9 @@ def fetch_run_detail(
                         step["cas_diff_name"] = diff_name
                         break
 
-            # Load placement_guide.md and triage_metadata.json inline if available
+            # Load bug_abstraction.md, placement_guide.md, and triage_metadata.json inline if available
+            if cas_dir is not None and (cas_dir / "bug_abstraction.md").is_file():
+                step["bug_abstraction"] = (cas_dir / "bug_abstraction.md").read_text(encoding="utf-8", errors="replace")
             if cas_dir is not None and (cas_dir / "placement_guide.md").is_file():
                 step["placement_guide"] = (cas_dir / "placement_guide.md").read_text(encoding="utf-8", errors="replace")
             if cas_dir is not None and (cas_dir / "triage_metadata.json").is_file():

@@ -82,6 +82,7 @@ class PipelineOrchestrator(
     private val database: DatabasePort,
     private val config: ProjectConfig,
     private val automatedTriage: PipelineStage<AutomatedTriageInput, VerifiedSample>? = null,
+    private val abstraction: PipelineStage<AbstractionInput, BugAbstraction>? = null,
     /**
      * When set, the run stops once this stage succeeds and every later stage
      * is skipped. `null` (or [StageName.VERIFICATION]) runs the full pipeline.
@@ -450,9 +451,18 @@ class PipelineOrchestrator(
         }
 
         val productionDiff = productionDiff(entry)
+        val bugContext = entry.toBugContext(commitDiff = productionDiff)
+        val bugAbstraction = if (transferredLattice == null && config.synthesis.twoStepAbstraction && abstraction != null) {
+            val abstractionStepNumber = step(StageName.ABSTRACTION)
+            val abstracted = requireStage(baseCtx, abstractionStepNumber, abstraction, AbstractionInput(bugContext))
+            stopIfDue(runId, StageName.ABSTRACTION)?.let { return it }
+            abstracted.invariantText
+        } else {
+            null
+        }
         val synthesisStepNumber = step(StageName.SYNTHESIS)
         val lattice = if (transferredLattice == null) {
-            val synthesisInput = SynthesisInput(entry.toBugContext(commitDiff = productionDiff))
+            val synthesisInput = SynthesisInput(bugContext, bugAbstraction = bugAbstraction)
             val synthCasKey = synthesis.computeCacheKey(
                 baseCtx.copy(stepNumber = synthesisStepNumber, stageName = StageName.SYNTHESIS),
                 synthesisInput
