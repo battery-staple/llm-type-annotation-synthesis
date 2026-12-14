@@ -212,6 +212,14 @@ Programming languages with strong type systems offer safety guarantees that othe
 
 However, some developers may find languages with strong type systems difficult or tedious to use \cite{10.1145/3428200,10.1145/3238147.3238173} due to the (perceived) boilerplate that type annotations introduce. Annotating even a single variable by hand can take a long time, and human developers often make mistakes in applying annotations, which is detrimental to code accuracy \cite{10.1145/3238147.3238173}. Given that the gap between the benefits of well-designed type systems and annotation burden places on human developers, automating type annotations is an open line of research \cite{10.1145/3238147.3238173}.
 
+TODO:
+\begin{itemize}
+  \item Talk about LLMs
+  \item Talk about our problem more specifically
+  \item Maybe talk about Checker Framework?
+  \item Maybe talk about the translation vs hardening problem? Can tie it to the above; Checker Framework is probably easier than a Kotlin migration
+\end{itemize}
+
 \section{Approach}
 We built a 6-7 stage pipeline (one stage is optional) that uses Checker Framework \cite{10.1145/1390630.1390656} to design and apply custom type lattices to Java codebases with a Gradle wrapper.
 
