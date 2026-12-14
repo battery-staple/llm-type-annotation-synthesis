@@ -1218,8 +1218,9 @@ internal suspend fun runFamilyGeneralization(
  *   targets alike) so `--jobs` bounds total concurrent benchmark runs globally
  *   without deadlocking (waiting for a family's synthesized lattice never holds a
  *   permit).
- * - Each family gets its own `batchId` so runs remain grouped per family in the
- *   database and viewer.
+ * - All families in one invocation share a single `batchId` so they can be viewed
+ *   together as one batch in the database and viewer, while each run retains its
+ *   `familyId` for per-family grouping and filtering.
  */
 internal suspend fun runFamiliesGeneralization(
     families: List<BenchmarkFamily>,
@@ -1233,6 +1234,7 @@ internal suspend fun runFamiliesGeneralization(
     require(jobs >= 1) { "jobs must be at least 1" }
     if (families.isEmpty()) return@coroutineScope emptyList()
 
+    val batchId = UUID.randomUUID().toString()
     val allEntries = families.flatMap { it.benchmarks }
 
     allEntries.map { File(it.repoUrl) }
@@ -1259,7 +1261,6 @@ internal suspend fun runFamiliesGeneralization(
 
     preparedFamilies.map { (family, sourceOrchestrator, targetOrchestrators) ->
         async {
-            val batchId = UUID.randomUUID().toString()
             val sourceEntry = family.sourceBenchmark
             val targetEntries = family.targetBenchmarks
             val latticeDeferred = CompletableDeferred<TransferredLattice?>()

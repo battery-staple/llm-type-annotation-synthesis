@@ -392,7 +392,7 @@ class LatticeGeneralizationTest {
     }
 
     @Test
-    fun `runFamiliesGeneralization runs multiple families in parallel bounded by shared jobs, deduplicates mirrors, and separates batchIds`() = runBlocking {
+    fun `runFamiliesGeneralization runs multiple families in parallel bounded by shared jobs, deduplicates mirrors, and shares one batchId`() = runBlocking {
         val root = Files.createTempDirectory("lattice-multi-fam-test").toFile()
         val (repo1, p1, c1) = initBugRepo(root, "shared-repo", "bugOne")
         val (repo2, p2, c2) = initBugRepo(root, "other-repo", "bugTwo")
@@ -461,7 +461,8 @@ class LatticeGeneralizationTest {
         assertEquals(listOf("fam-1", "fam-2"), outcomes.map { it.family.id })
         assertEquals(2, mirrorCalls.size, "expected 1 mirror call per distinct repo across families, got: $mirrorCalls")
         assertEquals(2, maxActive.get(), "expected both families' sources to overlap under jobs=2")
-        assertTrue(outcomes[0].batchId != outcomes[1].batchId, "each family must have its own batchId")
+        assertEquals(outcomes[0].batchId, outcomes[1].batchId, "all families in one invocation must share a single batchId")
+        assertEquals(setOf(outcomes[0].batchId), db.runs.map { it.batchId }.toSet())
         assertEquals(setOf("fam-1", "fam-2"), db.runs.map { it.familyId }.toSet())
     }
 }

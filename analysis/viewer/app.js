@@ -38,6 +38,7 @@
     highlightedBatchId: null,
     expandedBatches: new Set(),
     collapsedBatches: new Set(),
+    collapsedBatchFamilies: new Set(),
     // Restored from localStorage at startup so a reload does not silently
     // re-show triage skips in the matrix (see persistHideTriageSkipsPreference).
     hideDiscardedInMatrix: false,
@@ -1342,7 +1343,7 @@
   function restoreNavFromUrl(saved) {
     state.viewMode = saved.view === "matrix" ? "matrix" : "inspector";
     state.matrixStage = STAGE_ORDER.includes(saved.matrixStage) ? saved.matrixStage : null;
-    const available = new Set(matrixColumns(state.matrixStage).map((c) => c.key));
+    const available = new Set(matrixColumns(state.matrixStage, true).map((c) => c.key));
     const parsedSort = saved.matrixSort || { key: null, dir: "asc" };
     state.matrixSort = parsedSort.key && available.has(parsedSort.key)
       ? { key: parsedSort.key, dir: parsedSort.dir }
@@ -1762,9 +1763,15 @@
       const first = runs[0];
       const batchFamilies = new Set(runs.map((r) => r.family_id).filter(Boolean));
       const repoLabel =
-        batchFamilies.size === 1
-          ? `family: ${[...batchFamilies][0]}`
-          : (first.benchmark_id || "").replace(/-[0-9a-f]{6,}$/i, "") || first.repo_name || "crawl";
+        batchFamilies.size > 1
+          ? `${batchFamilies.size} families`
+          : batchFamilies.size === 1
+            ? `family: ${[...batchFamilies][0]}`
+            : (first.benchmark_id || "").replace(/-[0-9a-f]{6,}$/i, "") || first.repo_name || "crawl";
+      const batchTitle =
+        batchFamilies.size > 1
+          ? `Generalization batch ${item.batchId} (${batchFamilies.size} families)`
+          : `Crawl batch ${item.batchId}`;
       const batchTokens = runs.reduce((acc, r) => {
         const t = tokenAccounting(r);
         acc.total += t.total;
@@ -1800,16 +1807,52 @@
         runningCount ? `<span class="badge badge-blue">${runningCount} running</span>` : "",
       ].filter(Boolean).join("");
 
-      const childrenHtml = isExpanded
-        ? `<div class="batch-children">${runs.map((r) => renderRunCardHtml(r, true)).join("")}</div>`
-        : "";
+      let childrenHtml = "";
+      if (isExpanded) {
+        if (batchFamilies.size > 1) {
+          const familyGroups = new Map();
+          for (const r of runs) {
+            const famKey = r.family_id || "";
+            if (!familyGroups.has(famKey)) familyGroups.set(famKey, []);
+            familyGroups.get(famKey).push(r);
+          }
+          const groupsHtml = [...familyGroups.entries()].map(([famKey, famRuns]) => {
+            const groupKey = `${item.batchId}::${famKey}`;
+            const famCollapsed = state.collapsedBatchFamilies.has(groupKey);
+            const famOutcomes = famRuns.map((r) => deriveOutcome(r));
+            const famPass = famOutcomes.filter((o) => o.key === "full_success" || o.key === "partial_success_regression_only").length;
+            const famFail = famOutcomes.filter((o) => o.kind === "evaluated" && o.key !== "full_success" && o.key !== "partial_success_regression_only").length;
+            const famLabel = famKey
+              ? facetBadge("family", famKey, "badge-blue", famKey, `Filter to family: ${famKey}`, false)
+              : `<span class="badge badge-muted">(no family)</span>`;
+            const famSummary = [
+              famPass ? `<span class="badge badge-green">${famPass} pass</span>` : "",
+              famFail ? `<span class="badge badge-red">${famFail} fail</span>` : "",
+              `<span class="muted" style="font-size:11px;">${famRuns.length}</span>`,
+            ].filter(Boolean).join(" ");
+            return `
+              <div class="batch-family-group">
+                <div class="batch-family-header" data-batch-family-key="${esc(groupKey)}" role="button" tabindex="0" aria-expanded="${!famCollapsed}" title="Click to ${famCollapsed ? "expand" : "collapse"} family">
+                  <span class="batch-family-chevron" aria-hidden="true">${famCollapsed ? "&#x25B8;" : "&#x25BE;"}</span>
+                  ${famLabel}
+                  <span class="batch-family-stats">${famSummary}</span>
+                </div>
+                ${famCollapsed ? "" : `<div class="batch-family-children">${famRuns.map((r) => renderRunCardHtml(r, true)).join("")}</div>`}
+              </div>
+            `;
+          }).join("");
+          childrenHtml = `<div class="batch-children">${groupsHtml}</div>`;
+        } else {
+          childrenHtml = `<div class="batch-children">${runs.map((r) => renderRunCardHtml(r, true)).join("")}</div>`;
+        }
+      }
 
       return `
         <div class="batch-group">
           <div class="batch-card ${isActiveBatch ? "active" : ""}" data-batch-id="${esc(item.batchId)}" role="button" tabindex="0" aria-expanded="${isExpanded}" title="Click to ${isExpanded ? "collapse" : "expand"} this batch">
             <div class="run-card-top">
               <button class="batch-toggle-btn" data-toggle-batch="${esc(item.batchId)}" tabindex="-1" aria-hidden="true" title="${isExpanded ? "Collapse" : "Expand"} commits">${isExpanded ? "&#x25BE;" : "&#x25B8;"}</button>
-              <span class="run-card-bench" title="Crawl batch ${esc(item.batchId)}">${esc(repoLabel)}</span>
+              <span class="run-card-bench" title="${esc(batchTitle)}">${esc(repoLabel)}</span>
               ${facetControl("batch", item.batchId, {
                 cls: "badge-muted batch-filter-btn",
                 label: `${runs.length} commit${runs.length === 1 ? "" : "s"}`,
@@ -1843,6 +1886,28 @@
           ?.focus();
       }
     }
+
+    listEl.querySelectorAll(".batch-family-header").forEach((el) => {
+      const toggleFam = () => {
+        const key = el.dataset.batchFamilyKey;
+        if (state.collapsedBatchFamilies.has(key)) {
+          state.collapsedBatchFamilies.delete(key);
+        } else {
+          state.collapsedBatchFamilies.add(key);
+        }
+        renderRunsList();
+      };
+      el.addEventListener("click", (e) => {
+        if (e.target.closest("[data-facet-key]")) return;
+        toggleFam();
+      });
+      el.addEventListener("keydown", (e) => {
+        if (e.target === el && (e.key === "Enter" || e.key === " ")) {
+          e.preventDefault();
+          toggleFam();
+        }
+      });
+    });
 
     listEl.querySelectorAll(".batch-card").forEach((el) => {
       const isExpanded = () => el.getAttribute("aria-expanded") === "true";
@@ -4510,7 +4575,7 @@
    * header (label, sort affordance, focus control) and extracts the value used
    * to order rows, so a column always sorts by what it displays.
    */
-  function matrixColumns(stage) {
+  function matrixColumns(stage, hasFamilies = false) {
     const commitColumn = {
       key: "benchmark",
       label: "Commit / Benchmark",
@@ -4518,6 +4583,14 @@
       defaultDir: "asc",
       value: (r) => String(r.benchmark_id || ""),
     };
+    const familyColumn = {
+      key: "family",
+      label: "Family",
+      kind: "text",
+      defaultDir: "asc",
+      value: (r) => String(r.family_id || ""),
+    };
+    const leadingColumns = hasFamilies ? [commitColumn, familyColumn] : [commitColumn];
     const triageModeColumn = (label) => ({
       key: "triageMode",
       label,
@@ -4549,7 +4622,7 @@
 
     if (stage === null) {
       return [
-        commitColumn,
+        ...leadingColumns,
         expectedResultColumn,
         triageModeColumn("Triage"),
         ...STAGE_ORDER.map((s) => ({
@@ -4590,7 +4663,7 @@
 
     if (stage === "triage") {
       return [
-        commitColumn,
+        ...leadingColumns,
         triageModeColumn("Mode"),
         {
           key: "triageStatus",
@@ -4640,7 +4713,7 @@
     }
 
     return [
-      commitColumn,
+      ...leadingColumns,
       {
         key: "status",
         label: "Status",
@@ -4758,9 +4831,54 @@
     if (state.hideDiscardedInMatrix) {
       runs = runs.filter((r) => !isTriageSkipped(r));
     }
+    const distinctFamilies = new Set(runs.map((r) => r.family_id).filter(Boolean));
+    const hasFamilies = distinctFamilies.size > 0;
     const stage = state.matrixStage;
-    const columns = matrixColumns(stage);
+    const columns = matrixColumns(stage, hasFamilies);
     const sortedRuns = sortMatrixRuns(runs, columns);
+    const groupByFamily = distinctFamilies.size > 1 && state.matrixSort.key === null;
+
+    const renderFamilyCell = (r) => {
+      if (!hasFamilies) return "";
+      if (!r.family_id) return `<td><span class="muted">-</span></td>`;
+      const srcTag = !r.transferred_from_run_id
+        ? ` <span class="badge badge-muted" title="Synthesis source benchmark for family ${esc(r.family_id)}">src</span>`
+        : "";
+      return `<td>${facetBadge("family", r.family_id, "badge-blue", r.family_id, `Filter to family: ${r.family_id}`)}${srcTag}</td>`;
+    };
+
+    const renderMatrixRows = (rowRenderer) => {
+      if (!groupByFamily) {
+        return sortedRuns.map(rowRenderer).join("");
+      }
+      const famGroups = new Map();
+      for (const r of sortedRuns) {
+        const key = r.family_id || "";
+        if (!famGroups.has(key)) famGroups.set(key, []);
+        famGroups.get(key).push(r);
+      }
+      return [...famGroups.entries()].map(([famKey, famRuns]) => {
+        const famOutcomes = famRuns.map((r) => deriveOutcome(r));
+        const famPass = famOutcomes.filter((o) => o.key === "full_success" || o.key === "partial_success_regression_only").length;
+        const famFail = famOutcomes.filter((o) => o.kind === "evaluated" && o.key !== "full_success" && o.key !== "partial_success_regression_only").length;
+        const famLabel = famKey
+          ? facetBadge("family", famKey, "badge-blue", famKey, `Filter to family: ${famKey}`)
+          : `<span class="badge badge-muted">(no family)</span>`;
+        const famMeta = [
+          `<span class="muted" style="font-size:11px;">${famRuns.length} run${famRuns.length === 1 ? "" : "s"}</span>`,
+          famPass ? `<span class="badge badge-green">${famPass} pass</span>` : "",
+          famFail ? `<span class="badge badge-red">${famFail} fail</span>` : "",
+        ].filter(Boolean).join(" ");
+        return `
+          <tr class="matrix-family-header">
+            <td colspan="${columns.length}">
+              <div class="matrix-family-header-inner">${famLabel} ${famMeta}</div>
+            </td>
+          </tr>
+          ${famRuns.map(rowRenderer).join("")}
+        `;
+      }).join("");
+    };
 
     const stagePills = [
       `<button class="stage-pill ${stage === null ? "active" : ""}" data-matrix-stage="">All Stages</button>`,
@@ -4777,7 +4895,7 @@
             <tr>${columns.map(matrixHeaderHtml).join("")}</tr>
           </thead>
           <tbody>
-            ${sortedRuns.map((r) => {
+            ${renderMatrixRows((r) => {
               const mode = r.key_config?.triage_mode || "manifest";
               const outcome = deriveOutcome(r);
               const runTokens = tokenAccounting(r);
@@ -4789,6 +4907,7 @@
                       <span class="muted" style="font-size:11px;">${esc((r.commit_hash || "").slice(0, 8))}</span>
                     </button>
                   </td>
+                  ${renderFamilyCell(r)}
                   <td>${(() => {
                     const expVal = expectedResultValue(r);
                     return facetBadge("expectedResult", expVal, expectedResultBadgeClass(expVal), expVal, `Expected result: ${expVal}`);
@@ -4803,7 +4922,7 @@
                   <td>${tokensHtml(runTokens)}${unmeteredBadge(runTokens)}</td>
                 </tr>
               `;
-            }).join("")}
+            })}
           </tbody>
         </table>
       `;
@@ -4814,7 +4933,7 @@
             <tr>${columns.map(matrixHeaderHtml).join("")}</tr>
           </thead>
           <tbody>
-            ${sortedRuns.map((r) => {
+            ${renderMatrixRows((r) => {
               const st = latestStep(r, "triage");
               const mode = r.key_config?.triage_mode || "manifest";
               const triageStatus = effectiveTriageStatus(r);
@@ -4827,6 +4946,7 @@
               return `
                 <tr class="matrix-focus-row" data-run-id="${esc(r.run_id)}" data-stage="triage">
                   <td><strong>${esc(r.benchmark_id)}</strong> <span class="muted" style="font-size:11px;">${esc((r.commit_hash || "").slice(0, 8))}</span></td>
+                  ${renderFamilyCell(r)}
                   <td>${facetBadge("triageMode", mode, "badge-muted", mode, `Triage mode: ${mode}`)}</td>
                   <td>${facetBadge("triageStatus", triageStatus, triageMeta.cls, triageMeta.label, triageMeta.tooltip)}</td>
                   <td>${classification ? facetControl("classification", classification, { plain: true, inner: `<code>${esc(classification)}</code>`, label: classification, tooltip: "LLM triage classification" }) : `<span class="muted">-</span>`}</td>
@@ -4837,7 +4957,7 @@
                   <td>${tokensHtml(triageTokens)}</td>
                 </tr>
               `;
-            }).join("")}
+            })}
           </tbody>
         </table>
       `;
@@ -4848,7 +4968,7 @@
             <tr>${columns.map(matrixHeaderHtml).join("")}</tr>
           </thead>
           <tbody>
-            ${sortedRuns.map((r) => {
+            ${renderMatrixRows((r) => {
               const st = latestStep(r, stage);
               const stageTotals = stageTokens(r, stage);
               const outcome = deriveOutcome(r);
@@ -4859,6 +4979,7 @@
               return `
                 <tr class="matrix-focus-row" data-run-id="${esc(r.run_id)}" data-stage="${esc(stage)}">
                   <td><strong>${esc(r.benchmark_id)}</strong> <span class="muted" style="font-size:11px;">${esc((r.commit_hash || "").slice(0, 8))}</span></td>
+                  ${renderFamilyCell(r)}
                   <td>${statusBadge}</td>
                   <td>${st ? (st.cache_hit ? '<span class="badge badge-muted">hit</span>' : "miss") : "-"}</td>
                   <td>${st?.turns_taken ?? "-"}</td>
@@ -4869,9 +4990,73 @@
                   <td class="muted" style="font-size:12px;">${esc(note)}</td>
                 </tr>
               `;
-            }).join("")}
+            })}
           </tbody>
         </table>
+      `;
+    }
+
+    const fmtRate = (num, den) => (den > 0 ? `${((num / den) * 100).toFixed(1)}%` : "n/a");
+
+    let familyBreakdownHtml = "";
+    if (hasFamilies && runs.length) {
+      const famBuckets = new Map();
+      for (const r of runs) {
+        const key = r.family_id || "";
+        let acc = famBuckets.get(key);
+        if (!acc) {
+          acc = { runs: 0, evaluated: 0, full_success: 0, reg_passed: 0, type_ok_rt_fail: 0, tokens: zeroTokens() };
+          famBuckets.set(key, acc);
+        }
+        acc.runs += 1;
+        const isEvaluated = r.outcome_kind === "evaluated" || (r.status === "success" && Boolean(r.completed_at));
+        if (isEvaluated) acc.evaluated += 1;
+        if (r.verdict === "full_success") acc.full_success += 1;
+        if (r.reg_test_passed === 1) acc.reg_passed += 1;
+        if (r.verdict === "type_success_runtime_fail") acc.type_ok_rt_fail += 1;
+        const t = tokenAccounting(r);
+        acc.tokens.total += t.total;
+        acc.tokens.prompt += t.prompt;
+        acc.tokens.completion += t.completion;
+        acc.tokens.reasoning += t.reasoning;
+        acc.tokens.calls += t.calls;
+        acc.tokens.unmetered += t.unmetered;
+      }
+      familyBreakdownHtml = `
+        <div class="card" style="margin-bottom:16px;">
+          <h3>Family Breakdown</h3>
+          <p class="muted" style="font-size:11px;">Per-family summary across ${distinctFamilies.size} famil${distinctFamilies.size === 1 ? "y" : "ies"} (${runs.length} filtered run${runs.length === 1 ? "" : "s"}). Click a family badge to filter.</p>
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Family</th>
+                <th>Runs</th>
+                <th>Evaluated</th>
+                <th>Full success</th>
+                <th>Success rate</th>
+                <th>Reg passed</th>
+                <th>Reg pass rate</th>
+                <th>Type OK / RT fail</th>
+                <th>Tokens</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${[...famBuckets.entries()].map(([famKey, acc]) => `
+                <tr>
+                  <td>${famKey ? facetBadge("family", famKey, "badge-blue", famKey, `Filter by family: ${famKey}`) : `<span class="badge badge-muted">(no family)</span>`}</td>
+                  <td>${esc(fmtNum(acc.runs))}</td>
+                  <td>${esc(fmtNum(acc.evaluated))}</td>
+                  <td>${esc(fmtNum(acc.full_success))}</td>
+                  <td><strong>${esc(fmtRate(acc.full_success, acc.evaluated))}</strong></td>
+                  <td>${esc(fmtNum(acc.reg_passed))}</td>
+                  <td>${esc(fmtRate(acc.reg_passed, acc.evaluated))}</td>
+                  <td>${esc(fmtNum(acc.type_ok_rt_fail))}</td>
+                  <td>${tokensHtml(acc.tokens)}${unmeteredBadge(acc.tokens)}</td>
+                </tr>
+              `).join("")}
+            </tbody>
+          </table>
+        </div>
       `;
     }
 
@@ -4891,7 +5076,6 @@
       if (r.verdict === "type_success_runtime_fail") acc.type_ok_rt_fail += 1;
     }
     const orderedExpectedKeys = [...expectedBuckets.keys()].sort(compareExpectedResultValues);
-    const fmtRate = (num, den) => (den > 0 ? `${((num / den) * 100).toFixed(1)}%` : "n/a");
     const expectedBreakdownHtml = runs.length
       ? `
         <div class="card" style="margin-bottom:16px;">
@@ -4946,7 +5130,7 @@
     el.innerHTML = `
       <div class="matrix-toolbar">
         <div>
-          <h2 style="margin:0 0 4px 0;">Stage Matrix <span class="muted" style="font-size:13px;font-weight:400;">(${runs.length} commit${runs.length === 1 ? "" : "s"})</span>${batchId ? `<span class="badge badge-muted" style="margin-left:8px;">Batch: <code>${esc(batchId.slice(0, 8))}</code></span>` : ""}</h2>
+          <h2 style="margin:0 0 4px 0;">Stage Matrix <span class="muted" style="font-size:13px;font-weight:400;">(${runs.length} commit${runs.length === 1 ? "" : "s"})</span>${batchId ? `<span class="badge badge-muted" style="margin-left:8px;">Batch: <code>${esc(batchId.slice(0, 8))}</code></span>` : ""}${distinctFamilies.size > 1 ? `<span class="badge badge-blue" style="margin-left:6px;">${distinctFamilies.size} families</span>` : ""}</h2>
           <div class="muted" style="font-size:12px;">Click a column header to sort rows; click it again to reverse the order. Click a stage pill (or ↗ on a stage column) to compare one stage across all commits; click any row or cell to inspect that commit. “Stage retries” are whole-stage orchestrator retries; agent session retries are shown per stage in the Transcript tab.</div>
         </div>
         <div class="matrix-stage-pills">
@@ -4958,6 +5142,7 @@
         </div>
       </div>
       <div class="card matrix-table-card">${tableHtml}</div>
+      ${familyBreakdownHtml}
       ${expectedBreakdownHtml}
       ${telemetryHtml}
     `;
