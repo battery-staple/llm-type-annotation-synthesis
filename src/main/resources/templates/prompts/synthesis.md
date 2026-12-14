@@ -79,6 +79,12 @@ harness validates the guide even when the Java sources are already present.
      annotated `@SubtypeOf({ChildOne.class, ChildTwo.class})`, and include it in
      the discovered qualifier set. A lattice with a single child needs no extra
      bottom, because that child is the unique bottom.
+   - When choosing `@DefaultQualifierInHierarchy`, think twice before marking the
+     bottom (or a non-root) qualifier as default unless the semantics genuinely
+     require it. `@DefaultFor` (with `TypeUseLocation`) is allowed on qualifiers;
+     if you use a non-root default, be careful with locations the Checker Framework
+     implicitly defaults to top (such as `catch` exception parameters and implicit
+     upper bounds).
 
 2. **A declarative `placement_guide.md`** in the current working directory with
    exactly these five sections (exact headings required):

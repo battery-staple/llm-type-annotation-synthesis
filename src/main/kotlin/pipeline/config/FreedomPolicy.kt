@@ -100,7 +100,10 @@ object FeatureCatalog {
             group = LATTICE_GROUP,
             ruleText = "- Exactly one qualifier carries @DefaultQualifierInHierarchy.",
             validatorRuleId = "lattice.default",
-            nameHints = listOf("org.checkerframework.framework.qual.DefaultQualifierInHierarchy")
+            nameHints = listOf(
+                "org.checkerframework.framework.qual.DefaultQualifierInHierarchy",
+                "org.checkerframework.framework.qual.DefaultFor"
+            )
         ),
         FeatureSpec(
             id = "default_qualifier_must_be_root",
@@ -110,7 +113,10 @@ object FeatureCatalog {
             group = LATTICE_GROUP,
             ruleText = "- The qualifier marked @DefaultQualifierInHierarchy must also be the lattice root (the one declared @SubtypeOf({})).",
             relaxedRuleText = "- The @DefaultQualifierInHierarchy qualifier may be any qualifier in the lattice (root or child), " +
-                "not necessarily the root. The root is the qualifier declared @SubtypeOf({}).",
+                "not necessarily the root. The root is the qualifier declared @SubtypeOf({}). " +
+                "Think twice before marking the bottom (or any non-root) qualifier as default: unless the bug semantics genuinely require it, " +
+                "making the root the default avoids widespread false positives. If you do use a non-root default, `@DefaultFor` (with `TypeUseLocation`) " +
+                "is allowed on qualifiers — be careful with locations the Checker Framework implicitly defaults to top (such as `EXCEPTION_PARAMETER` in `catch` blocks and implicit upper bounds).",
             validatorRuleId = "lattice.default_must_be_root"
         ),
         FeatureSpec(
