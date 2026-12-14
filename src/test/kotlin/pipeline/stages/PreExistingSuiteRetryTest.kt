@@ -479,11 +479,15 @@ class PreExistingSuiteRetryTest {
         }
     }
 
-    private fun resolveDirect(initial: TestRunResult, isExcluded: (TestOutcome) -> Boolean): TestRunResult = runBlocking {
+    private fun resolveDirect(
+        initial: TestRunResult,
+        onRetry: (TestCoordinate?) -> TestRunResult = { filter -> error("no retry expected: $filter") },
+        isExcluded: (TestOutcome) -> Boolean,
+    ): TestRunResult = runBlocking {
         val root = kotlin.io.path.createTempDirectory("suite-direct").toFile()
         try {
             val ctx = appContext(root, root.resolve("worktree"), RecordingDatabase())
-            val build = ScriptedSuiteBuildRunner { filter, _ -> error("no retry expected: $filter") }
+            val build = ScriptedSuiteBuildRunner { filter, _ -> onRetry(filter) }
             resolvePreExistingSuiteWithFlakeRetry(
                 ctx = ctx,
                 metrics = pipeline.runners.BuildMetrics(ctx, build),
@@ -522,20 +526,45 @@ class PreExistingSuiteRetryTest {
         assertEquals(1, resolved.exitCode)
     }
 
-    @Test
-    fun `flaky failures are not absorbed when a test worker crashed`() {
-        val crashed = TestRunResult(
-            success = false,
-            exitCode = 1,
-            outcomes = passingOutcomes(55) +
-                TestOutcome(Fqcn("com.example.FlakyTest"), "flaky()", TestStatus.ERROR, 5L, "OutOfMemoryError"),
+    private val flakyClass = Fqcn("com.example.FlakyTest")
+
+    private val crashedWithFlake = TestRunResult(
+        success = false,
+        exitCode = 1,
+        outcomes = passingOutcomes(55) +
+            TestOutcome(flakyClass, "flaky()", TestStatus.ERROR, 5L, "OutOfMemoryError"),
+        xmlPaths = emptyList(),
+        compileFailed = false,
+        testsFound = 56,
+        output = "Could not complete execution for Gradle Test Executor 3.",
+    )
+
+    private fun flakyRetry(status: TestStatus): (TestCoordinate?) -> TestRunResult = { filter ->
+        assertEquals(TestCoordinate(flakyClass, "*"), filter)
+        TestRunResult(
+            success = status == TestStatus.PASSED,
+            exitCode = if (status == TestStatus.PASSED) 0 else 1,
+            outcomes = listOf(TestOutcome(flakyClass, "flaky()", status, 5L)),
             xmlPaths = emptyList(),
             compileFailed = false,
-            testsFound = 56,
-            output = "Could not complete execution for Gradle Test Executor 3.",
+            testsFound = 1,
+            output = "",
         )
-        // resolveDirect's build runner fails the test if a class retry is attempted.
-        val resolved = resolveDirect(crashed) { false }
+    }
+
+    @Test
+    fun `passing flake retry after a crashed test worker leaves missing evidence, not success`() {
+        // The retry clears the recorded failure, but the crash left classes
+        // unrun: no failing outcome remains and the run stays unsuccessful.
+        val resolved = resolveDirect(crashedWithFlake, flakyRetry(TestStatus.PASSED)) { false }
+        assertEquals(false, resolved.success)
+        assertEquals(1, resolved.exitCode)
+        assertTrue(resolved.outcomes.none { it.status == TestStatus.FAILED || it.status == TestStatus.ERROR })
+    }
+
+    @Test
+    fun `failing flake retry after a crashed test worker keeps the confirmed failure`() {
+        val resolved = resolveDirect(crashedWithFlake, flakyRetry(TestStatus.FAILED)) { false }
         assertEquals(false, resolved.success)
         assertEquals(1, resolved.exitCode)
         assertEquals(1, resolved.outcomes.count { it.status == TestStatus.ERROR })
@@ -545,6 +574,8 @@ class PreExistingSuiteRetryTest {
     fun `test executor crash markers are recognised in Gradle output`() {
         assertTrue(testExecutorCrashed(executorCrash))
         assertTrue(testExecutorCrashed("Could not complete execution for Gradle Test Executor 12."))
+        assertTrue(testExecutorCrashed("> Test process encountered an unexpected problem."))
+        assertTrue(testExecutorCrashed("org.gradle.api.internal.tasks.testing.TestSuiteExecutionException at DefaultTestExecuter.java:64"))
         assertEquals(false, testExecutorCrashed("There were failing tests. See the report at: file:///x/index.html"))
         assertEquals(false, testExecutorCrashed(""))
     }

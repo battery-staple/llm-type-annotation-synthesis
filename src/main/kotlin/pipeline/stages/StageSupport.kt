@@ -441,10 +441,12 @@ internal const val FLAKY_RETRY_MIN_EXECUTED = 50
 private val testExecutorCrashMarkers = listOf(
     Regex("""Process 'Gradle Test Executor \d+' finished with non-zero exit value"""),
     Regex("""Could not complete execution for Gradle Test Executor"""),
+    Regex("""Test process encountered an unexpected problem"""),
+    Regex("""TestSuiteExecutionException"""),
 )
 
 /**
- * Gradle reports a test worker that died (OOM kill, System.exit, JVM crash)
+ * Gradle reports a test worker that died (OOM kill, non-zero System.exit, JVM crash)
  * only in its console output: the exit code is 1 either way, and the classes
  * the worker never reached simply have no XML. Such a run must never be
  * resolved to success, whatever the recorded outcomes say.
@@ -532,9 +534,7 @@ internal suspend fun resolvePreExistingSuiteWithFlakeRetry(
         }
     }
     val failingClasses = failing.map { it.testClass }.distinct()
-    // A crashed worker left classes unrun; passing retries of the failing
-    // classes cannot vouch for those, so the flake is not absorbed.
-    if (failing.size > FLAKY_RETRY_MAX_FAILURES || executed < FLAKY_RETRY_MIN_EXECUTED || executorCrashed) {
+    if (failing.size > FLAKY_RETRY_MAX_FAILURES || executed < FLAKY_RETRY_MIN_EXECUTED) {
         return if (excludedCount == 0) initial else initial.copy(outcomes = nonExcluded, testsFound = nonExcluded.size)
     }
 
@@ -587,6 +587,11 @@ internal suspend fun resolvePreExistingSuiteWithFlakeRetry(
     stageSupportLogger.info {
         "$stageLabel pre-existing suite absorbed ${failing.size} flaky failure(s) across ${failingClasses.size} class(es) on retry"
     }
+    if (executorCrashed) {
+        stageSupportLogger.warn {
+            "$stageLabel pre-existing suite: a test worker crashed, so the run stays unsuccessful despite the passing retry"
+        }
+    }
     val merged = buildList {
         val emittedClasses = mutableSetOf<Fqcn>()
         for (outcome in nonExcluded) {
@@ -600,9 +605,12 @@ internal suspend fun resolvePreExistingSuiteWithFlakeRetry(
             }
         }
     }
+    // A crashed worker left classes unrun. Passing retries clear the recorded
+    // failures but cannot vouch for those classes, so the run is reported as
+    // unsuccessful with no failing outcome: callers then see missing evidence.
     return initial.copy(
-        success = true,
-        exitCode = 0,
+        success = !executorCrashed,
+        exitCode = if (executorCrashed) initial.exitCode else 0,
         outcomes = merged,
         testsFound = merged.size,
         xmlPaths = survivingXmls.ifEmpty { initial.xmlPaths },
