@@ -611,18 +611,57 @@ class SelectionTest(unittest.TestCase):
         fx.run("new2", "agrona-b2", "success", "fixer_incomplete", batch="v2")
         sup = {"old": "timeout on old checker", "int": "interrupted by the switch"}
         chosen = ner.select_runs(fx.conn, [BATCH, "v2"], None, [], superseded=sup)
+        batches = [BATCH, "v2"]
         with self.assertRaisesRegex(ValueError, "determinate.*old"):
-            ner.describe_superseded(fx.conn, None, [], sup, chosen)
-        recs = {r["run_id"]: r for r in ner.describe_superseded(fx.conn, None, [], sup, chosen,
+            ner.describe_superseded(fx.conn, batches, None, [], sup, chosen)
+        recs = {r["run_id"]: r for r in ner.describe_superseded(fx.conn, batches, None, [], sup, chosen,
                                                                  allow_determinate=True)}
-        self.assertEqual((recs["old"]["bucket"], recs["old"]["replaced_by"], recs["old"]["replacement_bucket"]),
-                         (ner.NEG_TIMEOUT, "new", ner.POS))
-        self.assertEqual(recs["old"]["superseded_because"], "timeout on old checker")
-        self.assertEqual((recs["int"]["bucket"], recs["int"]["replaced_by"]), (ner.IND_INTERRUPTED, "new2"))
-        self.assertEqual(len(ner.describe_superseded(fx.conn, None, [], {"int": "x"}, chosen)), 1)
+        old = recs["old"]
+        self.assertEqual((old["bucket"], old["would_have_counted"], old["counted_run"], old["counted_run_is_later"],
+                          old["counted_bucket"]), (ner.NEG_TIMEOUT, True, "new", True, ner.POS))
+        self.assertEqual(old["superseded_because"], "timeout on old checker")
+        self.assertEqual((recs["int"]["bucket"], recs["int"]["counted_run"]), (ner.IND_INTERRUPTED, "new2"))
+        chosen_int = ner.select_runs(fx.conn, batches, None, [], superseded={"int": "x"})
+        self.assertEqual(len(ner.describe_superseded(fx.conn, batches, None, [], {"int": "x"}, chosen_int)), 1)
         buf = io.StringIO()
         ner.print_superseded(list(recs.values()), buf.write)
         self.assertIn("timeout on old checker", buf.getvalue())
+
+    def _baseline_failure(self, rid, bench, wt, batch=BATCH):
+        self.fx.run(rid, bench, "failed", failed_stage="application", batch=batch)
+        d = wt / f"run_{rid}"
+        d.mkdir(parents=True)
+        (d / "incomplete_summary.json").write_text(json.dumps(
+            {"message": "application baseline checker did not complete on pristine C-1 (invoked=true)"}))
+
+    def test_superseding_a_recurrence_negative_needs_the_flag(self):
+        fx, wt = self.fx, self.dir / "wt"
+        self._baseline_failure("r1", "agrona-b1", wt)
+        self._baseline_failure("r2", "agrona-b1", wt)          # counts as baseline_recurred (determinate)
+        fx.run("r3", "agrona-b1", "success", "full_success", batch="v2")
+        wt.mkdir(exist_ok=True)
+        sup = {"r2": "checker bug fixed on the new pipeline"}
+        chosen = ner.select_runs(fx.conn, [BATCH, "v2"], wt, [], superseded=sup)
+        self.assertEqual(chosen["agrona-b1"][0].run_id, "r3")
+        with self.assertRaisesRegex(ValueError, "determinate.*r2"):
+            ner.describe_superseded(fx.conn, [BATCH, "v2"], wt, [], sup, chosen)
+        rec = ner.describe_superseded(fx.conn, [BATCH, "v2"], wt, [], sup, chosen, allow_determinate=True)[0]
+        self.assertEqual((rec["would_have_counted"], rec["bucket"], rec["tag"]),
+                         (True, ner.NEG_HALTED, "baseline_recurred"))
+
+    def test_recurrence_rule_does_not_pair_runs_of_different_pipelines(self):
+        fx, wt = self.fx, self.dir / "wt"
+        self._baseline_failure("r1", "agrona-b1", wt)
+        self._baseline_failure("r2", "agrona-b1", wt, batch="v2")
+        same = ner.select_runs(fx.conn, [BATCH, "v2"], wt, [])["agrona-b1"]
+        self.assertEqual((same[0].run_id, same[1].tag), ("r2", "baseline_recurred"))
+        split = ner.select_runs(fx.conn, [BATCH, "v2"], wt, [], batch_pipeline={"v2": "origin-main"})["agrona-b1"]
+        self.assertEqual((split[0].run_id, split[1].bucket, split[1].tag),
+                         ("r2", ner.IND_HARNESS, "baseline_checker"))
+        self.assertEqual(ner.parse_batch_pipeline(["v2=origin-main"], [BATCH, "v2"]), {"v2": "origin-main"})
+        for bad in (["v2"], ["nope=x"], ["v2=a", "v2=b"], ["=x"]):
+            with self.assertRaises(SystemExit):
+                ner.parse_batch_pipeline(bad, [BATCH, "v2"])
 
     def test_superseded_replacement_must_be_considered(self):
         fx = self.fx

@@ -495,7 +495,8 @@ def load_superseded(path: Path) -> dict[str, str]:
 
 def select_runs(conn: sqlite3.Connection, batch_ids: Sequence[str], worktrees: Optional[Path],
                 oom_events: Sequence[OomEvent], build_timeout_ms: int = DEFAULT_BUILD_TIMEOUT_MS,
-                superseded: Optional[dict[str, str]] = None
+                superseded: Optional[dict[str, str]] = None,
+                batch_pipeline: Optional[dict[str, str]] = None
                 ) -> dict[str, tuple[RunEvidence, Classification, int]]:
     """Per opaque benchmark id: the first determinate run among the first two (by start time), else the last.
 
@@ -505,6 +506,7 @@ def select_runs(conn: sqlite3.Connection, batch_ids: Sequence[str], worktrees: O
     not superseded run of the same benchmark there, or selection would silently fall back to nothing.
     """
     superseded = superseded or {}
+    batch_pipeline = batch_pipeline or {}
     placeholders = ",".join("?" for _ in batch_ids)
     runs = _q(conn, f"SELECT run_id, benchmark_id, status, started_at, completed_at, batch_id FROM evaluation_runs "
                     f"WHERE batch_id IN ({placeholders}) ORDER BY started_at, run_id", tuple(batch_ids))
@@ -532,47 +534,61 @@ def select_runs(conn: sqlite3.Connection, batch_ids: Sequence[str], worktrees: O
     for bench, bench_runs in by_bench.items():
         picked = None
         previous: Optional[Classification] = None
+        previous_batch: Optional[str] = None
         for run in bench_runs[:MAX_RUNS_CONSIDERED]:
             ev = load_evidence(conn, run, worktrees)
             cls = classify(ev, oom_events, build_timeout_ms)
-            if cls.tag in RECURRENCE_TAGS and previous is not None and previous.tag == cls.tag:
+            if cls.tag in RECURRENCE_TAGS and previous is not None and previous.tag == cls.tag \
+                    and batch_pipeline.get(previous_batch) == batch_pipeline.get(run["batch_id"]):
                 # Pre-registered (plan section 6.4): the same harness failure on the rerun, with the earlier
                 # stages replayed from cache, points at what the agents produced, not at the infrastructure.
+                # Across pipeline versions nothing is replayed (every cache key differs), so the premise
+                # fails and the rule does not apply.
                 cls = Classification(NEG_HALTED, "failure recurred on rerun: " + cls.reason[:150],
                                      cls.failing_stage, tag=RECURRENCE_TAGS[cls.tag])
             picked = (ev, cls, len(bench_runs))
-            previous = cls
+            previous, previous_batch = cls, run["batch_id"]
             if cls.predicted is not None:
                 break
         chosen[bench] = picked
     return chosen
 
 
-def describe_superseded(conn: sqlite3.Connection, worktrees: Optional[Path], oom_events: Sequence[OomEvent],
-                        superseded: dict[str, str], chosen: dict[str, tuple[RunEvidence, Classification, int]],
-                        build_timeout_ms: int = DEFAULT_BUILD_TIMEOUT_MS,
-                        allow_determinate: bool = False) -> list[dict]:
+def describe_superseded(conn: sqlite3.Connection, batch_ids: Sequence[str], worktrees: Optional[Path],
+                        oom_events: Sequence[OomEvent], superseded: dict[str, str],
+                        chosen: dict[str, tuple[RunEvidence, Classification, int]],
+                        build_timeout_ms: int = DEFAULT_BUILD_TIMEOUT_MS, allow_determinate: bool = False,
+                        batch_pipeline: Optional[dict[str, str]] = None) -> list[dict]:
     """Classify every superseded run, so that what was set aside, and what replaced it, is reported.
 
-    A superseded run whose own classification is determinate (a TP/FP/TN/FN outcome) is refused unless
+    A run that selection without superseding would have counted is classified as selection would have
+    (the recurrence rule included), so `would_have_counted` and the bucket show exactly what was set aside.
+    A superseded run whose classification is determinate (a TP/FP/TN/FN outcome) is refused unless
     `allow_determinate`: setting such a run aside is a judgement that the outcome came from a pipeline
     error, and it must be made deliberately.
     """
     out, refused = [], []
+    unsuperseded = select_runs(conn, batch_ids, worktrees, oom_events, build_timeout_ms,
+                               batch_pipeline=batch_pipeline) if superseded else {}
     for rid, why in superseded.items():
         rows = _q(conn, "SELECT run_id, benchmark_id, status, started_at, completed_at, batch_id "
                         "FROM evaluation_runs WHERE run_id = ?", (rid,))
         if not rows:
             raise ValueError(f"superseded run {rid} is not in the database")
         ev = load_evidence(conn, rows[0], worktrees)
-        cls = classify(ev, oom_events, build_timeout_ms)
-        replacement = chosen.get(ev.benchmark_id)
+        would = unsuperseded.get(ev.benchmark_id)
+        would_have_counted = would is not None and would[0].run_id == rid
+        cls = would[1] if would_have_counted else classify(ev, oom_events, build_timeout_ms)
+        counted = chosen.get(ev.benchmark_id)
         out.append({"run_id": rid, "benchmark_id": ev.benchmark_id, "batch_id": ev.batch_id,
                     "superseded_because": why, "status": ev.status, "verdict": ev.verdict,
+                    "would_have_counted": would_have_counted,
                     "bucket": cls.bucket, "tag": cls.tag, "predicted": cls.predicted,
                     "failing_stage": cls.failing_stage, "reason": cls.reason,
-                    "replaced_by": replacement[0].run_id if replacement else None,
-                    "replacement_bucket": replacement[1].bucket if replacement else None})
+                    # the run that counts for the benchmark now; normally the later replacement
+                    "counted_run": counted[0].run_id if counted else None,
+                    "counted_run_is_later": bool(counted) and (counted[0].started_at or "") > (ev.started_at or ""),
+                    "counted_bucket": counted[1].bucket if counted else None})
         if cls.predicted is not None:
             refused.append(f"{rid} ({ev.benchmark_id}: {cls.bucket}, {cls.reason[:80]})")
     if refused and not allow_determinate:
@@ -1068,12 +1084,13 @@ def print_superseded(superseded_runs: Sequence[dict], out: Optional[Callable[[st
     if not superseded_runs:
         out("- none\n")
         return
-    out("| run | benchmark | batch | own bucket | own reason | superseded because | replaced by | its bucket |\n"
-        "|---|---|---|---|---|---|---|---|\n")
+    out("| run | benchmark | batch | would have counted | its bucket | its reason | superseded because "
+        "| run that counts | its bucket |\n|---|---|---|---|---|---|---|---|---|\n")
     for s in superseded_runs:
-        cells = [s["run_id"][:8], s["benchmark_id"], (s["batch_id"] or "")[:8], s["bucket"],
-                 (s["reason"] or "")[:70], s["superseded_because"][:70], (s["replaced_by"] or "")[:8],
-                 s["replacement_bucket"] or ""]
+        counted = (s["counted_run"] or "")[:8] + ("" if s["counted_run_is_later"] else " (earlier)")
+        cells = [s["run_id"][:8], s["benchmark_id"], (s["batch_id"] or "")[:8],
+                 "yes" if s["would_have_counted"] else "no", s["bucket"], (s["reason"] or "")[:70],
+                 s["superseded_because"][:70], counted, s["counted_bucket"] or ""]
         out("| " + " | ".join(str(c).replace("|", "/").replace("\n", " ") for c in cells) + " |\n")
 
 
@@ -1214,6 +1231,21 @@ def load_oom_events(paths: Sequence[Path]) -> list[OomEvent]:
     return events
 
 
+def parse_batch_pipeline(specs: Sequence[str], batch_ids: Sequence[str]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for spec in specs:
+        bid, sep, label = spec.partition("=")
+        bid, label = bid.strip(), label.strip()
+        if not sep or not bid or not label:
+            raise SystemExit(f"--batch-pipeline {spec!r}: expected BATCH_ID=LABEL")
+        if bid not in batch_ids:
+            raise SystemExit(f"--batch-pipeline {spec!r}: {bid} is not in --batch-ids")
+        if bid in out:
+            raise SystemExit(f"--batch-pipeline: {bid} given twice")
+        out[bid] = label
+    return out
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--db", required=True)
@@ -1230,6 +1262,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                                          "(pipeline-error runs rerun on the new pipeline)")
     ap.add_argument("--allow-determinate-superseded", action="store_true",
                     help="allow superseding runs whose own classification is determinate")
+    ap.add_argument("--batch-pipeline", action="append", default=[], metavar="BATCH_ID=LABEL",
+                    help="pipeline version of a batch (repeatable); the plan 6.4 recurrence rule only pairs runs "
+                         "of the same version. Unlisted batches share one version.")
     ap.add_argument("--json-out")
     args = ap.parse_args(argv)
     if not Path(args.worktrees).is_dir():
@@ -1240,12 +1275,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         batch_ids = [b.strip() for b in args.batch_ids.split(",") if b.strip()]
         oom = load_oom_events([Path(p) for p in args.oom_log])
         superseded = load_superseded(Path(args.superseded)) if args.superseded else {}
+        batch_pipeline = parse_batch_pipeline(args.batch_pipeline, batch_ids)
         try:
-            chosen = select_runs(conn, batch_ids, Path(args.worktrees), oom, args.build_timeout_ms, superseded)
-            superseded_runs = describe_superseded(conn, Path(args.worktrees), oom, superseded, chosen,
-                                                  args.build_timeout_ms, args.allow_determinate_superseded)
+            chosen = select_runs(conn, batch_ids, Path(args.worktrees), oom, args.build_timeout_ms, superseded,
+                                 batch_pipeline)
+            superseded_runs = describe_superseded(conn, batch_ids, Path(args.worktrees), oom, superseded, chosen,
+                                                  args.build_timeout_ms, args.allow_determinate_superseded,
+                                                  batch_pipeline)
         except ValueError as e:
-            raise SystemExit(str(e))
+            raise SystemExit(f"run selection: {e}")
     finally:
         conn.close()
     labels = json.loads(Path(args.labels).read_text(encoding="utf-8"))
