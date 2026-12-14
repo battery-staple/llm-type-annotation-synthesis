@@ -1142,12 +1142,16 @@ internal fun repairDeclarationAnnotationRule(policy: DeclarationAnnotationPolicy
             "  annotation on a declaration (type, method, constructor, field, parameter, or\n" +
             "  type parameter), including type-use annotations written there."
     DeclarationAnnotationPolicy.APPLICATION_ADDED ->
-        "- Declaration annotations drawn from the qualifiers listed above may be\n" +
-            "  removed or rewritten. All other declaration annotations are frozen: do not\n" +
-            "  remove or change them. Do not introduce a declaration-annotation name that\n" +
-            "  is not already used in this tree. If a contract does not match the method's\n" +
-            "  intended semantics, remove or correct it rather than adding casts to satisfy\n" +
-            "  it. `@SuppressWarnings` and other suppressions remain forbidden."
+        """- Declaration annotations drawn from the qualifiers listed above may be
+  removed or rewritten ONLY if they are clearly incorrect and body repair is impossible
+  or clearly incorrect. All other declaration annotations are strictly frozen: do not
+  remove or change them. Do not introduce a declaration-annotation name that
+  is not already used in this tree. Prefer strongly to fix the bodies of methods such
+  that they uphold the contract given by their annotations. However, if a contract clearly
+  does not match the method's intended semantics, you may remove or correct it.
+  Never remove or change annotations mechanically or across many sites: evaluate each 
+  annotation individually on a case-by-case basis before modifying it. `@SuppressWarnings` 
+  and other suppressions remain forbidden."""
 }
 
 /** Whole clause injected into the repair prompt for the configured cast policy. */
