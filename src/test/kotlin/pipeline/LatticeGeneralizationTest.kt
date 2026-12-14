@@ -390,4 +390,78 @@ class LatticeGeneralizationTest {
         assertTrue(outcome.targetOutcomes.isEmpty())
         assertEquals(listOf("src-bug"), db.runs.map { it.benchmarkId })
     }
+
+    @Test
+    fun `runFamiliesGeneralization runs multiple families in parallel bounded by shared jobs, deduplicates mirrors, and separates batchIds`() = runBlocking {
+        val root = Files.createTempDirectory("lattice-multi-fam-test").toFile()
+        val (repo1, p1, c1) = initBugRepo(root, "shared-repo", "bugOne")
+        val (repo2, p2, c2) = initBugRepo(root, "other-repo", "bugTwo")
+
+        val f1Src = BenchmarkEntry(BenchmarkId.parse("f1-src"), repo1.path, c1, p1, TestCoordinate(Fqcn("demo.SampleTest"), "t1"), description = "f1 src")
+        val f1Tgt = BenchmarkEntry(BenchmarkId.parse("f1-tgt"), repo1.path, c1, p1, TestCoordinate(Fqcn("demo.SampleTest"), "t2"), description = "f1 tgt")
+        val f2Src = BenchmarkEntry(BenchmarkId.parse("f2-src"), repo1.path, c1, p1, TestCoordinate(Fqcn("demo.SampleTest"), "t3"), description = "f2 src")
+        val f2Tgt = BenchmarkEntry(BenchmarkId.parse("f2-tgt"), repo2.path, c2, p2, TestCoordinate(Fqcn("demo.SampleTest"), "t4"), description = "f2 tgt")
+
+        val fam1 = BenchmarkFamily("fam-1", "Family 1", f1Src, listOf(f1Src, f1Tgt))
+        val fam2 = BenchmarkFamily("fam-2", "Family 2", f2Src, listOf(f2Src, f2Tgt))
+
+        val db = RecordingDatabase()
+        val config = ProjectConfig(
+            cache = CacheSection(stagesDir = root.resolve("cas").path, enabled = false),
+            stage = StageRetrySection(attempts = 1, backoffMs = 0),
+        )
+        val cas = CasEngine(root.resolve("cas"), enabled = false)
+        val mirrorCalls = Collections.synchronizedList(mutableListOf<String>())
+        val active = AtomicInteger()
+        val maxActive = AtomicInteger()
+        val unused = FakeStage<Any, Any>(StageName.VERIFICATION) { _, _ -> error("stopped after ingestion") }
+
+        val outcomes = runFamiliesGeneralization(
+            families = listOf(fam1, fam2),
+            sampleSeed = 0,
+            jobs = 2,
+            evalReposDir = root.resolve("mirrors"),
+            stopAfter = StageName.INGESTION,
+            ensureMirror = { repoUrl, _, _ ->
+                mirrorCalls += repoUrl
+                File(repoUrl)
+            },
+            orchestratorFor = { entry ->
+                val ingestion = FakeStage<IngestionInput, IngestionWorktree>(StageName.INGESTION) { _, input ->
+                    val now = active.incrementAndGet()
+                    maxActive.updateAndGet { maxOf(it, now) }
+                    try {
+                        kotlinx.coroutines.delay(60)
+                        val wt = root.resolve("wt-ing-${entry.benchmarkId.canonical}").apply { mkdirs() }
+                        StageResult.Success(
+                            IngestionWorktree(input.commitHash, input.parentHash, wt, File(entry.repoUrl)),
+                            CasKey.fromHex("1".repeat(64)),
+                            ArtifactsManifest(StageName.INGESTION, CasKey.fromHex("1".repeat(64)), createdAt = Instant.now().toString())
+                        )
+                    } finally {
+                        active.decrementAndGet()
+                    }
+                }
+                @Suppress("UNCHECKED_CAST")
+                PipelineOrchestrator(
+                    ingestion = ingestion,
+                    triage = unused as PipelineStage<ManifestTriageInput, VerifiedSample>,
+                    synthesis = unused as PipelineStage<SynthesisInput, SynthesizedLattice>,
+                    application = unused as PipelineStage<ApplicationInput, AnnotatedRepo>,
+                    repair = unused as PipelineStage<RepairInput, RepairResult>,
+                    verification = unused as PipelineStage<VerificationInput, VerificationResult>,
+                    cas = cas,
+                    database = db,
+                    config = config,
+                    stopAfter = StageName.INGESTION
+                )
+            }
+        )
+
+        assertEquals(listOf("fam-1", "fam-2"), outcomes.map { it.family.id })
+        assertEquals(2, mirrorCalls.size, "expected 1 mirror call per distinct repo across families, got: $mirrorCalls")
+        assertEquals(2, maxActive.get(), "expected both families' sources to overlap under jobs=2")
+        assertTrue(outcomes[0].batchId != outcomes[1].batchId, "each family must have its own batchId")
+        assertEquals(setOf("fam-1", "fam-2"), db.runs.map { it.familyId }.toSet())
+    }
 }

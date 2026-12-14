@@ -460,7 +460,7 @@ class GeneralizeCommand : CliktCommand(
     )
     private val seed by option("--seed", help = "Deterministic sample seed / sample index").int().default(0)
     private val model by option("--model", help = "Override the configured model for every stage")
-    private val jobs by option("--jobs", help = "Maximum concurrent family members (must be >= 1)").int()
+    private val jobs by option("--jobs", help = "Maximum concurrent benchmark runs across all families (must be >= 1)").int()
     private val agentJobs by option("--agent-jobs", help = "Maximum concurrent agent/LLM calls (must be >= 1)").int()
     private val buildJobs by option("--build-jobs", help = "Maximum concurrent Gradle invocations (must be >= 1)").int()
     private val backendOption by option("--backend", help = "Override execution.backend (local | docker)")
@@ -562,25 +562,23 @@ class GeneralizeCommand : CliktCommand(
             )
             val sharedJavac = JavacRunner()
 
-            val familyOutcomes = selectedFamilies.map { fam ->
-                runFamilyGeneralization(
-                    family = fam,
-                    sampleSeed = seed,
-                    jobs = config.triage.jobs,
-                    evalReposDir = config.paths.evalRepos(),
-                    stopAfter = stopAfterStage,
-                    orchestratorFor = { entry ->
-                        val runners = Runners(
-                            config, entry.build, entry.sourceCompatibility, entry.targetCompatibility,
-                            backend, sharedBuilds
-                        )
-                        buildOrchestrator(
-                            config, runners, db, cas, stopAfterStage, agentSandbox,
-                            agentRunner = sharedAgentRunner, javac = sharedJavac
-                        )
-                    }
-                )
-            }
+            val familyOutcomes = runFamiliesGeneralization(
+                families = selectedFamilies,
+                sampleSeed = seed,
+                jobs = config.triage.jobs,
+                evalReposDir = config.paths.evalRepos(),
+                stopAfter = stopAfterStage,
+                orchestratorFor = { entry ->
+                    val runners = Runners(
+                        config, entry.build, entry.sourceCompatibility, entry.targetCompatibility,
+                        backend, sharedBuilds
+                    )
+                    buildOrchestrator(
+                        config, runners, db, cas, stopAfterStage, agentSandbox,
+                        agentRunner = sharedAgentRunner, javac = sharedJavac
+                    )
+                }
+            )
             familyOutcomes.forEach { famOutcome ->
                 printOutcome(famOutcome.sourceOutcome)
                 famOutcome.targetOutcomes.forEach { printOutcome(it) }
