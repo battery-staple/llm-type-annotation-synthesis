@@ -305,6 +305,7 @@ object FileOps {
                 val first = relative.getName(0).toString()
                 if (Files.isSymbolicLink(path)) return@forEach
                 if (first in DEFAULT_EXCLUDED_DIRS) return@forEach
+                if (isCompiledTestOutput(relativeStr)) return@forEach
                 if (relative.any { it.toString() in AGENT_CONFIG_NAMES }) return@forEach
                 if (relativeStr in excludedRelativePaths) return@forEach
                 if (excludeTests && isUnderTestRoots(relativeStr, testRoots)) {
@@ -344,6 +345,39 @@ object FileOps {
             }
         }
         makeGradleWrapperExecutable(destination)
+    }
+
+    /**
+     * True for build output compiled or copied from test sources, at any depth:
+     * `<sub>/build/classes/<lang>/<testSet>`, `build/resources/<testSet>`,
+     * `build/test-results`, `build/reports`, `build/tmp/<compileTest...>`,
+     * `build/kotlin/<compileTest...>`, `build/generated/sources/<kind>/<lang>/<testSet>`
+     * and Maven's `target/test-classes`, `target/surefire-reports`,
+     * `target/generated-test-sources`. The harness compiles the unredacted C-1
+     * tests in the worktree (the repair compile gate runs `testClasses`), so
+     * these files would show an agent the tests the test-view redactor hides.
+     * Everything else under a nested `build/` stays, notably `build/checker-cache`
+     * and main classes. A top-level `build/` is already dropped whole, and a
+     * `build` directory below a `src` segment is a source package, never output.
+     */
+    internal fun isCompiledTestOutput(relative: String): Boolean {
+        val segments = relative.replace('\\', '/').split('/')
+        fun testish(index: Int) = index < segments.size && segments[index].contains("test", ignoreCase = true)
+        for ((i, segment) in segments.withIndex()) {
+            // A `build` or `target` package inside a source tree is source, not output.
+            if (segment == "src") return false
+            val next = segments.getOrNull(i + 1) ?: continue
+            when (segment) {
+                "build" -> when (next) {
+                    "classes" -> if (testish(i + 3)) return true
+                    "resources", "tmp", "kotlin" -> if (testish(i + 2)) return true
+                    "test-results", "reports" -> return true
+                    "generated" -> if (testish(i + 5)) return true
+                }
+                "target" -> if (next in setOf("test-classes", "surefire-reports", "generated-test-sources")) return true
+            }
+        }
+        return false
     }
 
     fun mirrorTreeInto(sourceRoot: File, destinationRoot: File, excludedRelativePaths: Set<String> = emptySet()) {

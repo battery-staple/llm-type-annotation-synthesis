@@ -42,6 +42,55 @@ class WorkspaceExportTest {
         }
     }
 
+    /**
+     * The repair compile gate runs `testClasses` on the unredacted C-1 tests in
+     * the worktree. Their nested build output must not reach the agent, while
+     * main classes and the checker cache (raw diagnostics, intentionally
+     * visible) must.
+     */
+    @Test
+    fun `export drops compiled test output in nested build dirs but keeps main classes and checker cache`() {
+        val root = Files.createTempDirectory("export-test-output").toFile()
+        try {
+            val source = root.resolve("repo")
+            val dropped = listOf(
+                "agrona/build/classes/java/test/org/agrona/HiddenTest.class",
+                "agrona/build/classes/kotlin/integrationTest/org/agrona/HiddenIT.class",
+                "agrona/build/resources/test/testdata/hidden.bin",
+                "agrona/build/test-results/test/TEST-org.agrona.HiddenTest.xml",
+                "agrona/build/reports/tests/test/index.html",
+                "agrona/build/tmp/compileTestJava/previous-compilation-data.bin",
+                "agrona/build/kotlin/compileTestKotlin/cacheable/caches.bin",
+                "agrona/build/generated/sources/annotationProcessor/java/test/Gen.java",
+                "module/target/test-classes/HiddenTest.class",
+                "module/target/surefire-reports/TEST-HiddenTest.xml",
+            )
+            val kept = listOf(
+                "agrona/src/main/java/org/agrona/App.java",
+                "agrona/build/classes/java/main/org/agrona/App.class",
+                "agrona/build/classes/java/main/org/agrona/testing/TestUtil.class",
+                "agrona/build/classes/java/generated/org/agrona/collections/IntArrayList.class",
+                "agrona/build/checker-cache/diagnostics.txt",
+                "agrona/build/generated-src/org/agrona/collections/IntArrayList.java",
+                "agrona/src/main/java/org/agrona/build/reports/Report.java",
+                "buildSrc/src/main/java/org/agrona/build/test-results/Gen.java",
+            )
+            (dropped + kept).forEach { rel ->
+                source.resolve(rel).apply { parentFile.mkdirs() }.writeText(rel)
+            }
+            val destination = root.resolve("workspace")
+            FileOps.exportSanitized(source, destination)
+
+            val exported = destination.walkTopDown().filter { it.isFile }
+                .map { it.relativeTo(destination).invariantSeparatorsPath }.toSet()
+            assertEquals(kept.toSet(), exported)
+            assertFalse(destination.resolve("agrona/build/test-results").exists())
+            assertFalse(destination.resolve("agrona/build/classes/java/test").exists())
+        } finally {
+            FileOps.deleteRecursively(root)
+        }
+    }
+
     @Test
     fun `export and mirror drop harness-owned stub files at any depth`() {
         val root = Files.createTempDirectory("export-astubs").toFile()
