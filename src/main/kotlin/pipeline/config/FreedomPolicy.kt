@@ -139,13 +139,14 @@ object FeatureCatalog {
             label = "@RequiresQualifier contracts",
             group = CONTRACT_GROUP,
             ruleText = "- @RequiresQualifier preconditions are declarative: do not emit application source or " +
-                "attach contracts to qualifier declarations during synthesis. In `placement_guide.md`, record " +
-                "the target with a generic description (no repository symbols) together with the target method " +
-                "or constructor signature and the exact parameter position the precondition applies to. " +
-                "The application stage applies the recorded contract to that declaration.",
-            applicationRuleText = "- @RequiresQualifier preconditions: the placement policy gives each target " +
-                "method or constructor signature and the parameter position the precondition applies to. " +
-                "Add the contract to that declaration.",
+                "attach contracts to qualifier declarations during synthesis. In `placement_guide.md`, describe " +
+                "the broad semantic category of operations that require the qualifier (no repository symbols, and " +
+                "do not narrow the rule to a single disguised method signature from the diff) along with which " +
+                "semantic role (receiver, parameter role, or field) the precondition applies to. " +
+                "The application stage applies the recorded contract to matching declarations.",
+            applicationRuleText = "- @RequiresQualifier preconditions: the placement policy describes the " +
+                "semantic category of target operations and which receiver, parameter role, or field the " +
+                "precondition applies to. Add the contract to matching declarations.",
             validatorRuleId = "contract.requires_qualifier",
             nameHints = listOf("org.checkerframework.framework.qual.RequiresQualifier")
         ),
@@ -156,17 +157,18 @@ object FeatureCatalog {
             label = "@EnsuresQualifier contracts",
             group = CONTRACT_GROUP,
             ruleText = "- @EnsuresQualifier postconditions are declarative: do not emit application source or " +
-                "attach contracts to qualifier declarations during synthesis. In `placement_guide.md`, record " +
-                "the target with a generic description (no repository symbols) together with the target method " +
-                "or constructor signature and the exact field or parameter expression (`this.field`, `#1`, ...) " +
-                "the postcondition establishes — NEVER the return value (`result`/`#result` is invalid and causes " +
+                "attach contracts to qualifier declarations during synthesis. In `placement_guide.md`, describe " +
+                "the broad semantic category of operations that establish the qualifier (no repository symbols, " +
+                "and do not narrow the rule to a single disguised method signature from the diff) along with which " +
+                "field or parameter role (`this.field`, parameter, ...) the postcondition establishes — NEVER the " +
+                "return value (`result`/`#result` is invalid and causes `flowexpr.parse.error`; return-value " +
+                "qualifiers must be placed directly as type-use annotations on the return type). " +
+                "The application stage applies the recorded contract to matching declarations.",
+            applicationRuleText = "- @EnsuresQualifier postconditions: the placement policy describes the " +
+                "semantic category of target operations and which field or parameter role (`this.field`, `#1`, ...) " +
+                "is established on exit — NEVER the return value (`result`/`#result` causes " +
                 "`flowexpr.parse.error`; return-value qualifiers must be placed directly as type-use annotations on " +
-                "the return type). The application stage applies the recorded contract to that declaration.",
-            applicationRuleText = "- @EnsuresQualifier postconditions: the placement policy gives each target " +
-                "method or constructor signature and the field or parameter expression (`this.field`, `#1`, ...) " +
-                "that the method establishes on exit — NEVER the return value (`result`/`#result` causes " +
-                "`flowexpr.parse.error`; return-value qualifiers must be placed directly as type-use annotations on " +
-                "the return type). Add the contract to that declaration.",
+                "the return type). Add the contract to matching declarations.",
             validatorRuleId = "contract.ensures_qualifier",
             nameHints = listOf("org.checkerframework.framework.qual.EnsuresQualifier")
         ),
@@ -178,18 +180,18 @@ object FeatureCatalog {
             group = CONTRACT_GROUP,
             ruleText = "- @EnsuresQualifierIf conditional postconditions are declarative: do not emit application " +
                 "source or attach contracts to qualifier declarations during synthesis. In `placement_guide.md`, " +
-                "record the target with a generic description (no repository symbols) together with the target " +
-                "`boolean`-returning method signature (valid ONLY on `boolean`-returning methods — NEVER on " +
-                "constructors or non-boolean methods), the `result` (`true` or `false`, representing the method's " +
-                "boolean return value), and the field or parameter `expression` (`this.field`, `#1`, ...; never " +
-                "the return value) that holds when that boolean result is returned. The application stage applies " +
-                "the recorded contract to that declaration.",
+                "describe the broad semantic category of `boolean`-returning predicate operations (valid ONLY on " +
+                "`boolean`-returning methods — NEVER on constructors or non-boolean methods; no repository symbols " +
+                "and do not narrow to a single disguised method signature), the `result` (`true` or `false`, " +
+                "representing the boolean return value), and the field or parameter role (`this.field`, parameter, ...; " +
+                "never the return value) that holds when that boolean result is returned. The application stage " +
+                "applies the recorded contract to matching declarations.",
             applicationRuleText = "- @EnsuresQualifierIf conditional postconditions: valid ONLY on " +
                 "`boolean`-returning methods (never constructors or non-boolean methods). The placement policy " +
-                "gives each target `boolean`-returning method signature, the boolean `result` (`true` or `false`, " +
-                "the method's boolean return value), and the field or parameter `expression` (`this.field`, `#1`, " +
-                "...; never the return value) that holds when that result is returned. Add " +
-                "`@EnsuresQualifierIf(result = ..., expression = ..., qualifier = ...)` to that declaration.",
+                "describes the semantic category of `boolean`-returning predicates, the boolean `result` (`true` " +
+                "or `false`), and the field or parameter role (`this.field`, `#1`, ...; never the return value) " +
+                "that holds when that result is returned. Add " +
+                "`@EnsuresQualifierIf(result = ..., expression = ..., qualifier = ...)` to matching declarations.",
             validatorRuleId = "contract.ensures_qualifier_if",
             nameHints = listOf("org.checkerframework.framework.qual.EnsuresQualifierIf")
         ),

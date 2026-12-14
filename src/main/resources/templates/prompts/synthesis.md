@@ -85,6 +85,8 @@ harness validates the guide even when the Java sources are already present.
      if you use a non-root default, be careful with locations the Checker Framework
      implicitly defaults to top (such as `catch` exception parameters and implicit
      upper bounds).
+   - Keep the lattice minimal: model only the core domain/invariant confusion,
+     not incidental auxiliary concepts from surrounding lines of the diff.
 
 2. **A declarative `placement_guide.md`** in the current working directory with
    exactly these five sections (exact headings required):
@@ -114,6 +116,10 @@ harness validates the guide even when the Java sources are already present.
 
 Rules must be semantic and generic (identifier conflation, untrusted vs vetted
 values). Never name concrete repository symbols, files, or the regression test.
+Assume this lattice and guide will be applied to other unseen bugs in the same
+bug class across the same or different codebases: describe broad semantic roles
+and operation categories rather than narrowing source/sink rules to a single
+operation or disguised method signature from the diff.
 
 ## If you chose builtin_checker
 
