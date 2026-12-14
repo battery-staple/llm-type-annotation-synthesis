@@ -73,17 +73,28 @@ class Fixture:
             self.conn.execute("INSERT INTO v_evaluation_verdicts VALUES (?,?,?,?)", (rid, verdict, reg_passed, 0))
         return rid
 
-    def session(self, rid, stage, termination, timed_out=0, exit_code=0, agent_msg=None, steps=5):
+    def session(self, rid, stage, termination, timed_out=0, exit_code=0, agent_msg=None, steps=5, step_id=None):
         n = 1 + self.conn.execute("SELECT COUNT(*) FROM discarded_attempts WHERE run_id=? AND stage=?",
                                   (rid, stage)).fetchone()[0]
         start, end = self.ts(), self.ts()
         self.conn.execute("INSERT INTO discarded_attempts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                          (f"{rid}-{stage}-{n}", rid, f"{rid}-{stage}", stage, 1, n, start, end, termination.lower(),
-                           "CHECKER", "fb", agent_msg, exit_code, timed_out, steps, end))
+                          (f"{rid}-{stage}-{n}", rid, step_id or f"{rid}-{stage}", stage, 1, n, start, end,
+                           termination.lower(), "CHECKER", "fb", agent_msg, exit_code, timed_out, steps, end))
 
-    def retry(self, rid, stage, msg, will_retry=0, error_class="RuntimeException"):
+    def retry(self, rid, stage, msg, will_retry=0, error_class="RuntimeException", step_id=None):
         self.conn.execute("INSERT INTO retry_events VALUES (?,?,?,?,?,?,?)",
-                          (rid, f"{rid}-{stage}", stage, will_retry, error_class, msg, self.ts()))
+                          (rid, step_id or f"{rid}-{stage}", stage, will_retry, error_class, msg, self.ts()))
+
+    def earlier_attempt(self, rid, stage):
+        """Turn the run's `stage` step into stage attempt 2 and add a failed attempt 1 (its own step_id)
+        before it. Returns attempt 1's step_id."""
+        row = self.conn.execute("SELECT step_number, started_at FROM step_trajectories WHERE step_id=?",
+                                (f"{rid}-{stage}",)).fetchone()
+        self.conn.execute("UPDATE step_trajectories SET attempt_number=2 WHERE step_id=?", (f"{rid}-{stage}",))
+        sid = f"{rid}-{stage}-attempt1"
+        self.conn.execute("INSERT INTO step_trajectories VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                          (sid, rid, row[0], 1, stage, "k", 0, 0, None, row[1], row[1], row[1]))
+        return sid
 
     def harness(self, rid, stage, exit_code, timed_out=0, table="subprocess_metrics", compile_failed=0):
         if table == "test_runs":
@@ -527,6 +538,34 @@ class ClassifyTest(unittest.TestCase):
         self.summary("b", "existing tests fail on annotated tree")
         self.assertEqual(self.cls("b").bucket, ner.NEG_HALTED)
 
+    def test_sessions_and_startup_rows_of_an_earlier_stage_attempt_do_not_leak(self):
+        # Abstraction attempt 1 timed out (session row), attempt 2 never started: provider, not a halt.
+        self.fx.run("a", "x-b1", "failed", failed_stage="abstraction")
+        a1 = self.fx.earlier_attempt("a", "abstraction")
+        self.fx.session("a", "abstraction", "TIMEOUT", timed_out=1, step_id=a1)
+        self.fx.retry("a", "abstraction", "abstraction agent timed out without writing bug_abstraction.md",
+                      will_retry=1, step_id=a1)
+        self.summary("a", "agent exited with code 1: stderr:\nconnection refused")
+        self.assertEqual((self.cls("a").bucket, self.cls("a").tag), (ner.IND_PROVIDER, "startup_failure"))
+        # Startup retries exhausted on application attempt 1, then a substantive halt on attempt 2.
+        self.fx.run("b", "x-b2", "failed", failed_stage="application")
+        b1 = self.fx.earlier_attempt("b", "application")
+        self.fx.retry("b", "application", "agent exited with code 1: stderr:\nECONNRESET",
+                      error_class="AgentStartupTransientFailure", step_id=b1)
+        self.fx.retry("b", "application", "application failed after 1 agent sessions", will_retry=1, step_id=b1)
+        self.fx.session("b", "application", "NORMAL_EXIT")
+        self.summary("b", "existing tests fail on annotated tree")
+        self.assertEqual(self.cls("b").bucket, ner.NEG_HALTED)
+
+    def test_unknown_retry_class_fails_loudly(self):
+        self.fx.run("a", "x-b1", "failed", failed_stage="repair")
+        self.fx.retry("a", "repair", "x", error_class="SomeNewInStageLabel")
+        with self.assertRaisesRegex(ValueError, "SomeNewInStageLabel"):
+            self.cls("a")
+        self.fx.run("b", "x-b2", "failed", failed_stage="repair")
+        self.fx.retry("b", "repair", "boom", error_class="IllegalStateException")
+        self.assertEqual(self.cls("b").bucket, ner.NEG_HALTED)
+
     def test_reg_test_passed_is_read_from_view(self):
         self.fx.run("a", "x-b1", "success", "suite_failure", reg_passed=1)
         row = ner._q(self.fx.conn, "SELECT * FROM evaluation_runs WHERE run_id='a'")[0]
@@ -562,6 +601,44 @@ class SelectionTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "has no later run"):
             ner.select_runs(fx.conn, [BATCH, "v2"], None, [], superseded={"old": "x", "new": "y"})
 
+    def test_superseded_runs_are_reported_with_their_own_classification(self):
+        fx = self.fx
+        fx.run("old", "agrona-b1", "failed", failed_stage="application")      # a determinate negative
+        fx.session("old", "application", "TIMEOUT", timed_out=1)
+        fx.retry("old", "application", "application failed after 2 agent sessions: agent timed out")
+        fx.run("int", "agrona-b2", "interrupted", failed_stage="repair")      # indeterminate
+        fx.run("new", "agrona-b1", "success", "full_success", batch="v2")
+        fx.run("new2", "agrona-b2", "success", "fixer_incomplete", batch="v2")
+        sup = {"old": "timeout on old checker", "int": "interrupted by the switch"}
+        chosen = ner.select_runs(fx.conn, [BATCH, "v2"], None, [], superseded=sup)
+        with self.assertRaisesRegex(ValueError, "determinate.*old"):
+            ner.describe_superseded(fx.conn, None, [], sup, chosen)
+        recs = {r["run_id"]: r for r in ner.describe_superseded(fx.conn, None, [], sup, chosen,
+                                                                 allow_determinate=True)}
+        self.assertEqual((recs["old"]["bucket"], recs["old"]["replaced_by"], recs["old"]["replacement_bucket"]),
+                         (ner.NEG_TIMEOUT, "new", ner.POS))
+        self.assertEqual(recs["old"]["superseded_because"], "timeout on old checker")
+        self.assertEqual((recs["int"]["bucket"], recs["int"]["replaced_by"]), (ner.IND_INTERRUPTED, "new2"))
+        self.assertEqual(len(ner.describe_superseded(fx.conn, None, [], {"int": "x"}, chosen)), 1)
+        buf = io.StringIO()
+        ner.print_superseded(list(recs.values()), buf.write)
+        self.assertIn("timeout on old checker", buf.getvalue())
+
+    def test_superseded_replacement_must_be_considered(self):
+        fx = self.fx
+        fx.run("r1", "agrona-b1", "interrupted", failed_stage="repair")
+        fx.run("r2", "agrona-b1", "failed", failed_stage="application")
+        fx.run("r3", "agrona-b1", "interrupted", failed_stage="repair", batch="v2")
+        fx.run("r4", "agrona-b1", "success", "full_success", batch="v2")
+        # r2 superseded: its replacement r3 is run 2 of [r1, r3, r4], so it is considered.
+        ner.select_runs(fx.conn, [BATCH, "v2"], None, [], superseded={"r2": "x"})
+        fx.run("q1", "agrona-b2", "interrupted", failed_stage="repair")
+        fx.run("q2", "agrona-b2", "interrupted", failed_stage="repair")
+        fx.run("q3", "agrona-b2", "failed", failed_stage="application")
+        fx.run("q4", "agrona-b2", "success", "full_success", batch="v2")
+        with self.assertRaisesRegex(ValueError, "past the first 2"):
+            ner.select_runs(fx.conn, [BATCH, "v2"], None, [], superseded={"q3": "x"})
+
     def test_superseded_file_needs_reasons(self):
         p = self.dir / "sup.json"
         p.write_text(json.dumps({"r1": " "}))
@@ -569,6 +646,9 @@ class SelectionTest(unittest.TestCase):
             ner.load_superseded(p)
         p.write_text(json.dumps(["r1"]))
         with self.assertRaises(SystemExit):
+            ner.load_superseded(p)
+        p.write_text('{"r1": "a", "r1": "b"}')
+        with self.assertRaisesRegex(SystemExit, "duplicate"):
             ner.load_superseded(p)
         p.write_text(json.dumps({"r1": "timeout on old checker"}))
         self.assertEqual(ner.load_superseded(p), {"r1": "timeout on old checker"})
@@ -725,6 +805,7 @@ class StatsTest(unittest.TestCase):
 
     def test_build_items_review_regressions(self):
         ev = ner.RunEvidence("r", "x-b1", "success", None, None, verdict="suite_failure")
+        ev.in_stage_retries = [{"error_class": "FlakyTestRetryPassedAfterCrash"}, {"error_class": "FlakyTestAbsorbed"}]
         chosen = {"x-b1": (ev, ner.Classification(ner.NEG_WRONG, "suite_failure", "verification",
                                                    tag="suite_failure"), 1)}
         idmap = {"x-b1": {"id": "one"}, "x-b2": {"id": "two"}}
@@ -734,6 +815,7 @@ class StatsTest(unittest.TestCase):
         labels = {"one": {"label": "low", "in_frame": True}, "two": {"label": "low", "in_frame": True}}
         items, rows = ner.build_items(chosen, labels, idmap, {"suite_failure_indeterminate": ["x-b1"]})
         by = {i.bench: i for i in items}
+        self.assertEqual({r["benchmark"]: r["worker_crash_retries"] for r in rows}, {"one": 1, "two": 0})
         self.assertEqual(by["one"].bucket, ner.IND_SUITE_FLAKY)  # opaque id accepted
         self.assertEqual(by["two"].bucket, ner.NOT_RUN)
         self.assertIsNone(by["one"].prior_runs)  # unknown, not 0
