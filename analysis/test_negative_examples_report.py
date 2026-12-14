@@ -691,6 +691,8 @@ class SelectionTest(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "abstraction steps"):
             ner.check_batch_pipeline(fx.conn, [BATCH, "v2"], {})
         ner.check_batch_pipeline(fx.conn, [BATCH, "v2"], {BATCH: "old", "v2": "new"})
+        with self.assertRaisesRegex(SystemExit, "different pipeline versions"):
+            ner.check_batch_pipeline(fx.conn, [BATCH, "v2"], {BATCH: "same", "v2": "same"})
         ner.check_batch_pipeline(fx.conn, ["v2"], {})
 
     def test_superseded_replacement_must_be_considered(self):

@@ -1266,8 +1266,8 @@ def parse_batch_pipeline(specs: Sequence[str], batch_ids: Sequence[str]) -> dict
 
 def check_batch_pipeline(conn: sqlite3.Connection, batch_ids: Sequence[str], batch_pipeline: dict[str, str]) -> None:
     """Only the origin/main pipeline writes an `abstraction` step by default. Batches that differ in that
-    without --batch-pipeline would be treated as one version by the recurrence rule: refuse that."""
-    if batch_pipeline or not batch_ids:
+    must carry different --batch-pipeline labels, or the recurrence rule would treat them as one version."""
+    if not batch_ids:
         return
     placeholders = ",".join("?" for _ in batch_ids)
     with_abstraction = {r["batch_id"] for r in _q(
@@ -1275,9 +1275,16 @@ def check_batch_pipeline(conn: sqlite3.Connection, batch_ids: Sequence[str], bat
               f"WHERE s.step_name = 'abstraction' AND r.batch_id IN ({placeholders})", tuple(batch_ids))}
     with_runs = {r["batch_id"] for r in _q(
         conn, f"SELECT DISTINCT batch_id FROM evaluation_runs WHERE batch_id IN ({placeholders})", tuple(batch_ids))}
-    if with_abstraction and with_runs - with_abstraction:
+    without = with_runs - with_abstraction
+    if not (with_abstraction and without):
+        return
+    if not batch_pipeline:
         raise SystemExit(f"batches {sorted(with_abstraction)} have abstraction steps and "
-                         f"{sorted(with_runs - with_abstraction)} do not: give --batch-pipeline for every batch")
+                         f"{sorted(without)} do not: give --batch-pipeline for every batch")
+    shared = {batch_pipeline[b] for b in with_abstraction} & {batch_pipeline[b] for b in without}
+    if shared:
+        raise SystemExit(f"--batch-pipeline label(s) {sorted(shared)} cover batches with abstraction steps "
+                         f"and batches without: they are different pipeline versions")
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
