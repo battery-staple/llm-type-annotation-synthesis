@@ -397,7 +397,7 @@ abstract class CheckerCachedTask extends org.gradle.api.DefaultTask {
     @org.gradle.api.tasks.OutputFile
     abstract org.gradle.api.file.RegularFileProperty getJavacJvmArgsFile()
 
-    private static String quoteArg(String arg) {
+    static String quoteArg(String arg) {
         if (arg.isEmpty() || arg.any { it == ' ' || it == '\t' || it == '"' || it == '\\' || it == '#' }) {
             return '"' + arg.replace('\\', '\\\\').replace('"', '\\"') + '"'
         }
@@ -449,7 +449,7 @@ abstract class CheckerCachedTask extends org.gradle.api.DefaultTask {
         javacArgs.addAll(stubArgs.getOrElse([]))
         javacArgs.addAll(sourceList)
 
-        argsOut.setText(javacArgs.collect { quoteArg(it) }.join('\n') + '\n', 'UTF-8')
+        argsOut.setText(javacArgs.collect { CheckerCachedTask.quoteArg(it) }.join('\n') + '\n', 'UTF-8')
 
         def jvmFlags = forkJvmArgsList.collect { "-J${it}".toString() } + ["-J-Xmx${forkMaxHeapSize}".toString()]
         jvmArgsOut.setText(jvmFlags.join('\n') + '\n', 'UTF-8')
