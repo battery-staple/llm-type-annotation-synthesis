@@ -80,7 +80,6 @@ cheat.
   supplies the required checker and qualifier classpath and enforces the
   checker-run limit. Plain `./gradlew` does **not** see the synthesised
   qualifiers and will report spurious "cannot find symbol" errors.
-- Do not run the test suite.
 - Do not read or search tooling, logs, snapshots, temporary fixtures, or any
   other checkout outside this workspace. Your only inputs are the files in this
   workspace and the diagnostics above.
