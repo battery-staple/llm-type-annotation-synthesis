@@ -345,8 +345,12 @@ class GradleBuildRunner(
         val cacheArgs = if ("--no-build-cache" in extraGradleArgs || "--build-cache" in extraGradleArgs ||
             "--no-build-cache" in args || "--build-cache" in args
         ) emptyList() else listOf("--build-cache")
+        // Ephemeral Docker containers cannot reuse daemons across container
+        // namespaces and would otherwise contend on /gradle-home/daemon and
+        // journal locks; host builds still reuse a short-lived daemon.
+        val daemonArg = if (backend is DockerBackend) "--no-daemon" else "-Dorg.gradle.daemon.idletimeout=180000"
         val spec = ExecSpec(
-            command = args + cacheArgs + "-Dorg.gradle.daemon.idletimeout=180000" + extraGradleArgs + backendArgs,
+            command = args + cacheArgs + daemonArg + extraGradleArgs + backendArgs,
             cwd = worktreeDir.absoluteFile,
             environment = env,
             mounts = buildMounts(worktreeDir, args, env, writableDirs),

@@ -66,6 +66,9 @@ internal fun classifyPrewarmFailure(
     if (SETTINGS_FILE_MISSING.containsMatchIn(prefix)) {
         return PrewarmFailure(PrewarmFailureClass.DETERMINISTIC_BUILD_CONFIG, "settings file does not exist")
     }
+    if ("timeout waiting to lock" in prefix) {
+        return PrewarmFailure(PrewarmFailureClass.TRANSIENT_NETWORK, "timeout waiting to lock")
+    }
     if ("could not create service of type" in prefix) {
         return PrewarmFailure(PrewarmFailureClass.DETERMINISTIC_BUILD_CONFIG, "could not create service of type")
     }
