@@ -649,19 +649,49 @@ class SelectionTest(unittest.TestCase):
         self.assertEqual((rec["would_have_counted"], rec["bucket"], rec["tag"]),
                          (True, ner.NEG_HALTED, "baseline_recurred"))
 
+    def test_superseding_the_first_run_of_a_recurrence_pair_needs_the_flag(self):
+        fx, wt = self.fx, self.dir / "wt"
+        self._baseline_failure("r1", "agrona-b1", wt)
+        self._baseline_failure("r2", "agrona-b1", wt)          # r2 counts as baseline_recurred
+        fx.run("r3", "agrona-b1", "success", "full_success", batch="v2")
+        pipes = {BATCH: "old", "v2": "new"}
+        sup = {"r1": "harness bug"}
+        chosen = ner.select_runs(fx.conn, [BATCH, "v2"], wt, [], superseded=sup, batch_pipeline=pipes)
+        self.assertEqual((chosen["agrona-b1"][0].run_id, chosen["agrona-b1"][1].bucket), ("r3", ner.POS))
+        with self.assertRaisesRegex(ValueError, "changes a determinate outcome.*baseline_recurred"):
+            ner.describe_superseded(fx.conn, [BATCH, "v2"], wt, [], sup, chosen, batch_pipeline=pipes)
+        rec = ner.describe_superseded(fx.conn, [BATCH, "v2"], wt, [], sup, chosen, allow_determinate=True,
+                                      batch_pipeline=pipes)[0]
+        self.assertEqual((rec["would_have_counted"], rec["before_run"], rec["before_tag"], rec["counted_run"]),
+                         (False, "r2", "baseline_recurred", "r3"))
+
     def test_recurrence_rule_does_not_pair_runs_of_different_pipelines(self):
         fx, wt = self.fx, self.dir / "wt"
         self._baseline_failure("r1", "agrona-b1", wt)
         self._baseline_failure("r2", "agrona-b1", wt, batch="v2")
         same = ner.select_runs(fx.conn, [BATCH, "v2"], wt, [])["agrona-b1"]
         self.assertEqual((same[0].run_id, same[1].tag), ("r2", "baseline_recurred"))
-        split = ner.select_runs(fx.conn, [BATCH, "v2"], wt, [], batch_pipeline={"v2": "origin-main"})["agrona-b1"]
+        split = ner.select_runs(fx.conn, [BATCH, "v2"], wt, [],
+                                batch_pipeline={BATCH: "old", "v2": "origin-main"})["agrona-b1"]
         self.assertEqual((split[0].run_id, split[1].bucket, split[1].tag),
                          ("r2", ner.IND_HARNESS, "baseline_checker"))
-        self.assertEqual(ner.parse_batch_pipeline(["v2=origin-main"], [BATCH, "v2"]), {"v2": "origin-main"})
+        self.assertEqual(ner.parse_batch_pipeline(["v2=new", f"{BATCH}=old"], [BATCH, "v2"]),
+                         {"v2": "new", BATCH: "old"})
         for bad in (["v2"], ["nope=x"], ["v2=a", "v2=b"], ["=x"]):
             with self.assertRaises(SystemExit):
-                ner.parse_batch_pipeline(bad, [BATCH, "v2"])
+                ner.parse_batch_pipeline(bad + [f"{BATCH}=old"], [BATCH, "v2"])
+        with self.assertRaisesRegex(SystemExit, "label every batch"):
+            ner.parse_batch_pipeline(["v2=new"], [BATCH, "v2"])
+
+    def test_batches_of_different_pipelines_need_labels(self):
+        fx = self.fx
+        fx.run("r1", "agrona-b1", "success", "fixer_incomplete")                      # no abstraction step
+        fx.conn.execute("DELETE FROM step_trajectories WHERE step_id='r1-abstraction'")
+        fx.run("r2", "agrona-b2", "success", "fixer_incomplete", batch="v2")          # has one
+        with self.assertRaisesRegex(SystemExit, "abstraction steps"):
+            ner.check_batch_pipeline(fx.conn, [BATCH, "v2"], {})
+        ner.check_batch_pipeline(fx.conn, [BATCH, "v2"], {BATCH: "old", "v2": "new"})
+        ner.check_batch_pipeline(fx.conn, ["v2"], {})
 
     def test_superseded_replacement_must_be_considered(self):
         fx = self.fx

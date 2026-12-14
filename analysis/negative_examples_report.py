@@ -563,11 +563,13 @@ def describe_superseded(conn: sqlite3.Connection, batch_ids: Sequence[str], work
 
     A run that selection without superseding would have counted is classified as selection would have
     (the recurrence rule included), so `would_have_counted` and the bucket show exactly what was set aside.
-    A superseded run whose classification is determinate (a TP/FP/TN/FN outcome) is refused unless
-    `allow_determinate`: setting such a run aside is a judgement that the outcome came from a pipeline
-    error, and it must be made deliberately.
+    The guard is per benchmark: where the outcome selection gives without superseding is determinate
+    (a TP/FP/TN/FN) and superseding changes the counted run or its classification, the change is refused
+    unless `allow_determinate`. Setting a determinate outcome aside is a judgement that it came from a
+    pipeline error, and it must be made deliberately. This also covers superseding the first run of a
+    recurrence pair, which changes how the run after it is classified.
     """
-    out, refused = [], []
+    out, refused = [], {}
     unsuperseded = select_runs(conn, batch_ids, worktrees, oom_events, build_timeout_ms,
                                batch_pipeline=batch_pipeline) if superseded else {}
     for rid, why in superseded.items():
@@ -580,6 +582,13 @@ def describe_superseded(conn: sqlite3.Connection, batch_ids: Sequence[str], work
         would_have_counted = would is not None and would[0].run_id == rid
         cls = would[1] if would_have_counted else classify(ev, oom_events, build_timeout_ms)
         counted = chosen.get(ev.benchmark_id)
+        if would is not None and would[1].predicted is not None and (
+                counted is None or counted[0].run_id != would[0].run_id
+                or (counted[1].bucket, counted[1].tag) != (would[1].bucket, would[1].tag)):
+            refused[ev.benchmark_id] = (f"{ev.benchmark_id}: {would[0].run_id[:8]} {would[1].bucket}"
+                                        f"{'/' + would[1].tag if would[1].tag else ''} -> "
+                                        f"{counted[0].run_id[:8] if counted else None} "
+                                        f"{counted[1].bucket if counted else None}")
         out.append({"run_id": rid, "benchmark_id": ev.benchmark_id, "batch_id": ev.batch_id,
                     "superseded_because": why, "status": ev.status, "verdict": ev.verdict,
                     "would_have_counted": would_have_counted,
@@ -588,12 +597,14 @@ def describe_superseded(conn: sqlite3.Connection, batch_ids: Sequence[str], work
                     # the run that counts for the benchmark now; normally the later replacement
                     "counted_run": counted[0].run_id if counted else None,
                     "counted_run_is_later": bool(counted) and (counted[0].started_at or "") > (ev.started_at or ""),
-                    "counted_bucket": counted[1].bucket if counted else None})
-        if cls.predicted is not None:
-            refused.append(f"{rid} ({ev.benchmark_id}: {cls.bucket}, {cls.reason[:80]})")
+                    "counted_bucket": counted[1].bucket if counted else None,
+                    # what counted for the benchmark before superseding
+                    "before_run": would[0].run_id if would else None,
+                    "before_bucket": would[1].bucket if would else None,
+                    "before_tag": would[1].tag if would else None})
     if refused and not allow_determinate:
-        raise ValueError("superseded run(s) with a determinate classification; pass --allow-determinate-superseded "
-                         "to set them aside deliberately: " + "; ".join(refused))
+        raise ValueError("superseding changes a determinate outcome; pass --allow-determinate-superseded "
+                         "to set it aside deliberately: " + "; ".join(refused.values()))
     return out
 
 
@@ -1085,12 +1096,15 @@ def print_superseded(superseded_runs: Sequence[dict], out: Optional[Callable[[st
         out("- none\n")
         return
     out("| run | benchmark | batch | would have counted | its bucket | its reason | superseded because "
-        "| run that counts | its bucket |\n|---|---|---|---|---|---|---|---|---|\n")
+        "| counted before | counted now |\n|---|---|---|---|---|---|---|---|---|\n")
     for s in superseded_runs:
-        counted = (s["counted_run"] or "")[:8] + ("" if s["counted_run_is_later"] else " (earlier)")
+        before = f"{(s['before_run'] or '')[:8]} {s['before_bucket'] or ''}" + (
+            f"/{s['before_tag']}" if s["before_tag"] else "")
+        counted = f"{(s['counted_run'] or '')[:8]}{'' if s['counted_run_is_later'] else ' (earlier)'} " \
+                  f"{s['counted_bucket'] or ''}"
         cells = [s["run_id"][:8], s["benchmark_id"], (s["batch_id"] or "")[:8],
                  "yes" if s["would_have_counted"] else "no", s["bucket"], (s["reason"] or "")[:70],
-                 s["superseded_because"][:70], counted, s["counted_bucket"] or ""]
+                 s["superseded_because"][:70], before, counted]
         out("| " + " | ".join(str(c).replace("|", "/").replace("\n", " ") for c in cells) + " |\n")
 
 
@@ -1243,7 +1257,27 @@ def parse_batch_pipeline(specs: Sequence[str], batch_ids: Sequence[str]) -> dict
         if bid in out:
             raise SystemExit(f"--batch-pipeline: {bid} given twice")
         out[bid] = label
+    missing = [b for b in batch_ids if b not in out]
+    if out and missing:
+        # an unlabelled batch would silently form its own version and lose (or gain) recurrence pairs
+        raise SystemExit(f"--batch-pipeline: label every batch once any is labelled; missing {missing}")
     return out
+
+
+def check_batch_pipeline(conn: sqlite3.Connection, batch_ids: Sequence[str], batch_pipeline: dict[str, str]) -> None:
+    """Only the origin/main pipeline writes an `abstraction` step by default. Batches that differ in that
+    without --batch-pipeline would be treated as one version by the recurrence rule: refuse that."""
+    if batch_pipeline or not batch_ids:
+        return
+    placeholders = ",".join("?" for _ in batch_ids)
+    with_abstraction = {r["batch_id"] for r in _q(
+        conn, f"SELECT DISTINCT r.batch_id FROM evaluation_runs r JOIN step_trajectories s ON s.run_id = r.run_id "
+              f"WHERE s.step_name = 'abstraction' AND r.batch_id IN ({placeholders})", tuple(batch_ids))}
+    with_runs = {r["batch_id"] for r in _q(
+        conn, f"SELECT DISTINCT batch_id FROM evaluation_runs WHERE batch_id IN ({placeholders})", tuple(batch_ids))}
+    if with_abstraction and with_runs - with_abstraction:
+        raise SystemExit(f"batches {sorted(with_abstraction)} have abstraction steps and "
+                         f"{sorted(with_runs - with_abstraction)} do not: give --batch-pipeline for every batch")
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -1276,6 +1310,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         oom = load_oom_events([Path(p) for p in args.oom_log])
         superseded = load_superseded(Path(args.superseded)) if args.superseded else {}
         batch_pipeline = parse_batch_pipeline(args.batch_pipeline, batch_ids)
+        check_batch_pipeline(conn, batch_ids, batch_pipeline)
         try:
             chosen = select_runs(conn, batch_ids, Path(args.worktrees), oom, args.build_timeout_ms, superseded,
                                  batch_pipeline)
@@ -1298,10 +1333,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     covariates = (json.loads(Path(args.covariates).read_text(encoding="utf-8"))["covariates"]
                   if args.covariates else None)
     res = analyse(items, covariates)
+    selection = {"batch_ids": batch_ids, "batch_pipeline": batch_pipeline,
+                 "superseded_file": args.superseded, "allow_determinate_superseded": args.allow_determinate_superseded}
     print_report(res, rows)
     print_superseded(superseded_runs)
+    sys.stdout.write(f"\nSelection settings: {json.dumps(selection)}\n")
     if args.json_out:
-        Path(args.json_out).write_text(json.dumps({"result": res, "runs": rows, "superseded": superseded_runs},
+        Path(args.json_out).write_text(json.dumps({"result": res, "runs": rows, "superseded": superseded_runs,
+                                                   "selection": selection},
                                                   indent=1, default=str), encoding="utf-8")
     return 0
 
