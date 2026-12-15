@@ -170,15 +170,13 @@ class BenchmarkFamilyManifestTest {
                 "resilience4j-bulkhead-from-mutation",
                 "roaringbitmap-xor-shared-containers",
                 "roaringbitmap-cow-shared-write",
-                "roaringbitmap-cow-trim-shared",
-                "roaringbitmap-cow-replace-shared",
-                "roaringbitmap-self-inplace-op"
+                "roaringbitmap-cow-trim-shared"
             ),
             (listOf(combined.sourceBenchmark) + combined.targetBenchmarks)
                 .map { it.benchmarkId.canonical }
                 .toSet()
         )
-        assertEquals(6, combined.targetBenchmarks.size)
+        assertEquals(4, combined.targetBenchmarks.size)
         assertNull(BenchmarkManifestLoader.resolveFamily(families, "roaringbitmap-owned-vs-shared-container"))
     }
 }
