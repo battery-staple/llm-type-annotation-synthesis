@@ -6,6 +6,8 @@ import mu.KotlinLogging
 import pipeline.cas.CacheKeys
 import pipeline.cas.CasEngine
 import pipeline.cas.StageArtifactWriter
+import pipeline.db.DiscardCheck
+import pipeline.ports.AgentRunResult
 import pipeline.ports.AgentRunner
 import pipeline.util.FileOps
 import pipeline.util.Hashing
@@ -92,6 +94,8 @@ class AbstractionStage(
                 sampleTemperature = ctx.sampleTemperature,
             )
             try {
+                val maxSteps = minOf(ctx.config.agent.steps.synthesis, MAX_ABSTRACTION_STEPS)
+                val attemptStartedMs = System.currentTimeMillis()
                 val outcome = runAgentWithStartupRetry(
                     ctx = ctx,
                     stage = StageName.ABSTRACTION,
@@ -100,7 +104,7 @@ class AbstractionStage(
                     cwd = workspace,
                     agentRole = "synthesis-abstractor",
                     model = ctx.config.model.synthesisModel,
-                    maxSteps = minOf(ctx.config.agent.steps.synthesis, MAX_ABSTRACTION_STEPS),
+                    maxSteps = maxSteps,
                     timeoutSeconds = ctx.config.agent.timeoutMs / 1000,
                     seed = ctx.sampleIndex.toLong(),
                     temperature = ctx.sampleTemperature,
@@ -121,13 +125,39 @@ class AbstractionStage(
                     throw StageHaltException(failure)
                 }
                 val abstractionFile = workspace.resolve(ARTIFACT_NAME)
-                val abstractedText = when {
-                    abstractionFile.isFile -> abstractionFile.readText().trim()
-                    else -> outcome.transcript
-                        .lastOrNull { it.eventType == AgentEventType.MESSAGE && !it.content.isNullOrBlank() }
-                        ?.content?.trim()
-                        .orEmpty()
-                }.ifBlank {
+                val fileText = if (abstractionFile.isFile) abstractionFile.readText().trim() else null
+                // The fallbacks below are only sound for a session that ended
+                // normally. After a timeout, a step-cap kill or a non-zero exit
+                // (a provider error, say) the last transcript message is stderr
+                // or a half-finished thought, and the description fallback
+                // would hide the failure. Without the artifact such a session
+                // fails the stage instead, uncached, so a rerun repeats it.
+                val sessionFailure = abstractionSessionFailure(outcome.result)
+                if (fileText.isNullOrEmpty() && sessionFailure != null) {
+                    val message = "abstraction agent $sessionFailure without writing $ARTIFACT_NAME"
+                    DiscardedAttemptRecorder.record(
+                        ctx, StageName.ABSTRACTION, 1, attemptStartedMs, prompt,
+                        outcome.transcript, outcome.result, maxSteps,
+                        DiscardCheck.OTHER, message,
+                        patchOmittedReason = "abstraction writes into a scratch workspace, not a worktree",
+                    )
+                    recorder.record(
+                        pipeline.db.TelemetryProjection(
+                            agentTurns = AgentTelemetry.turns(ctx, StageName.ABSTRACTION, fullTranscript),
+                        ),
+                    )
+                    FileOps.deleteRecursively(stagingDir)
+                    return StageResult.TransientFailure(
+                        RuntimeException(message),
+                        stepsTaken,
+                        fullTranscript.toList(),
+                    )
+                }
+                val lastMessage = outcome.transcript
+                    .lastOrNull { it.eventType == AgentEventType.MESSAGE && !it.content.isNullOrBlank() }
+                    ?.content?.trim()
+                    .orEmpty()
+                val abstractedText = (fileText ?: lastMessage).ifBlank {
                     logger.warn { "synthesis-abstractor produced empty $ARTIFACT_NAME; falling back to benchmark description" }
                     bug.bugDescription
                 }
@@ -165,6 +195,18 @@ class AbstractionStage(
     }
 
     companion object {
+        /**
+         * Why an abstraction session did not end normally, or null when it did.
+         * The step cap is checked before the exit code because a capped session
+         * is killed (exit 130 or 137) and the exit code alone would misname it.
+         */
+        internal fun abstractionSessionFailure(result: AgentRunResult): String? = when {
+            result.timedOut -> "timed out"
+            result.stepCapped -> "hit its step cap"
+            result.exitCode != 0 -> "exited with code ${result.exitCode}"
+            else -> null
+        }
+
         const val TEMPLATE_NAME = "synthesis_abstract.md"
         const val ARTIFACT_NAME = "bug_abstraction.md"
         const val TRANSCRIPT_ARTIFACT_NAME = "abstraction_transcript.json"
