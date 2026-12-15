@@ -3,7 +3,7 @@ new file mode 100644
 index 00000000..00000000
 --- /dev/null
 +++ b/src/test/java/net/sf/jsqlparser/util/deparser/ExpressionContextRegressionTest.java
-@@ -0,0 +1,53 @@
+@@ -0,0 +1,57 @@
 +/*-
 + * #%L
 + * JSQLParser library
