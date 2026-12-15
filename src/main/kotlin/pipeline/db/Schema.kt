@@ -23,7 +23,9 @@ SELECT
     COALESCE(llm.total_prompt_tokens, 0) AS total_prompt_tokens,
     COALESCE(llm.total_completion_tokens, 0) AS total_completion_tokens,
     COALESCE(llm.total_reasoning_tokens, 0) AS total_reasoning_tokens,
-    -- total_tokens already includes reasoning — never add it a second time.
+    COALESCE(llm.total_cache_read_tokens, 0) AS total_cache_read_tokens,
+    COALESCE(llm.total_cache_write_tokens, 0) AS total_cache_write_tokens,
+    -- total_tokens already includes reasoning and prompt-cache reads/writes — never add them a second time.
     COALESCE(llm.total_tokens, 0) AS total_tokens,
     COALESCE(st.unmetered_steps, 0) AS unmetered_steps,
     COALESCE(c.checker_invocations, 0) AS checker_invocations,
@@ -39,6 +41,8 @@ LEFT JOIN (
     SELECT step_id, SUM(prompt_tokens) AS total_prompt_tokens,
            SUM(completion_tokens) AS total_completion_tokens,
            SUM(reasoning_tokens) AS total_reasoning_tokens,
+           SUM(cache_read_tokens) AS total_cache_read_tokens,
+           SUM(cache_write_tokens) AS total_cache_write_tokens,
            SUM(total_tokens) AS total_tokens
     FROM llm_invocations
     WHERE step_id IS NOT NULL
@@ -362,6 +366,8 @@ CREATE TABLE IF NOT EXISTS llm_invocations (
     completion_tokens INTEGER NOT NULL,
     total_tokens INTEGER NOT NULL,
     reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
     latency_ms INTEGER NOT NULL,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );

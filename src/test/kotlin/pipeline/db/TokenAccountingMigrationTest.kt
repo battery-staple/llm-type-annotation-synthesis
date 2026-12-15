@@ -50,12 +50,18 @@ class TokenAccountingMigrationTest {
             // Reopening must stay idempotent.
             SQLiteDatabaseManager(file).use { database ->
                 assertColumn(database, "llm_invocations", "reasoning_tokens")
+                assertColumn(database, "llm_invocations", "cache_read_tokens")
+                assertColumn(database, "llm_invocations", "cache_write_tokens")
                 assertColumn(database, "step_trajectories", "unmetered_steps")
 
                 database.jdbc.createStatement().use { statement ->
-                    statement.executeQuery("SELECT reasoning_tokens, total_tokens, latency_ms FROM llm_invocations WHERE call_id='legacy-call'").use { rs ->
+                    statement.executeQuery(
+                        "SELECT reasoning_tokens, cache_read_tokens, cache_write_tokens, total_tokens, latency_ms FROM llm_invocations WHERE call_id='legacy-call'"
+                    ).use { rs ->
                         assertTrue(rs.next())
                         assertEquals(0, rs.getInt("reasoning_tokens"), "legacy spend was not reasoning-labeled")
+                        assertEquals(0, rs.getInt("cache_read_tokens"))
+                        assertEquals(0, rs.getInt("cache_write_tokens"))
                         assertEquals(15, rs.getInt("total_tokens"))
                         assertEquals(25L, rs.getLong("latency_ms"))
                     }
@@ -72,6 +78,8 @@ class TokenAccountingMigrationTest {
                     }
                 }
                 assertTrue("total_reasoning_tokens" in viewColumns, "view columns: $viewColumns")
+                assertTrue("total_cache_read_tokens" in viewColumns, "view columns: $viewColumns")
+                assertTrue("total_cache_write_tokens" in viewColumns, "view columns: $viewColumns")
                 assertTrue("unmetered_steps" in viewColumns, "view columns: $viewColumns")
 
                 database.jdbc.createStatement().use { statement ->
@@ -95,8 +103,9 @@ class TokenAccountingMigrationTest {
                             LlmInvocationRecord(
                                 callId = "new-call", runId = RunId("run"), stepId = "new-step", repoId = null,
                                 stage = "synthesis", turnIndex = 1, modelName = "new-model",
-                                promptTokens = 10, completionTokens = 5, totalTokens = 22,
-                                latencyMs = 25, reasoningTokens = 7
+                                promptTokens = 10, completionTokens = 5, totalTokens = 522,
+                                latencyMs = 25, reasoningTokens = 7,
+                                cacheReadTokens = 400, cacheWriteTokens = 100
                             )
                         )
                     )
@@ -104,11 +113,13 @@ class TokenAccountingMigrationTest {
 
                 database.jdbc.createStatement().use { statement ->
                     statement.executeQuery(
-                        "SELECT total_tokens, total_reasoning_tokens, unmetered_steps FROM v_step_summaries WHERE step_id='new-step'"
+                        "SELECT total_tokens, total_reasoning_tokens, total_cache_read_tokens, total_cache_write_tokens, unmetered_steps FROM v_step_summaries WHERE step_id='new-step'"
                     ).use { rs ->
                         assertTrue(rs.next())
-                        assertEquals(22, rs.getInt("total_tokens"), "total already includes reasoning")
+                        assertEquals(522, rs.getInt("total_tokens"), "total already includes reasoning and cache")
                         assertEquals(7, rs.getInt("total_reasoning_tokens"))
+                        assertEquals(400, rs.getInt("total_cache_read_tokens"))
+                        assertEquals(100, rs.getInt("total_cache_write_tokens"))
                         assertEquals(2, rs.getInt("unmetered_steps"))
                     }
                 }
@@ -143,6 +154,8 @@ class TokenAccountingMigrationTest {
                     statement.executeQuery("SELECT sql FROM sqlite_master WHERE type='view' AND name='v_step_summaries'").use { rs ->
                         assertTrue(rs.next(), "v_step_summaries was dropped by the shutdown hook")
                         assertTrue(rs.getString(1).contains("total_reasoning_tokens"))
+                        assertTrue(rs.getString(1).contains("total_cache_read_tokens"))
+                        assertTrue(rs.getString(1).contains("total_cache_write_tokens"))
                         assertTrue(rs.getString(1).contains("unmetered_steps"))
                     }
                 }
@@ -155,6 +168,52 @@ class TokenAccountingMigrationTest {
                     statement.executeQuery("SELECT sql FROM sqlite_master WHERE type='view' AND name='v_step_summaries'").use { rs ->
                         assertTrue(rs.next(), "stale view was not rebuilt")
                         assertTrue(rs.getString(1).contains("total_reasoning_tokens"))
+                        assertTrue(rs.getString(1).contains("total_cache_read_tokens"))
+                    }
+                }
+            }
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
+    fun `intermediate database with reasoning_tokens gains cache columns and rebuilt view`() = runBlocking {
+        Class.forName("org.sqlite.JDBC")
+        val file: File = Files.createTempFile("pipeline-intermediate-token-accounting", ".db").toFile()
+        try {
+            DriverManager.getConnection("jdbc:sqlite:${file.absolutePath}").use { connection ->
+                connection.createStatement().use { statement ->
+                    statement.execute(
+                        """CREATE TABLE step_trajectories (
+                             step_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, step_number INTEGER NOT NULL,
+                             attempt_number INTEGER NOT NULL DEFAULT 1, step_name TEXT NOT NULL,
+                             cache_hit BOOLEAN NOT NULL DEFAULT 0, success BOOLEAN NOT NULL,
+                             cas_key TEXT, unmetered_steps INTEGER NOT NULL DEFAULT 0)"""
+                    )
+                    statement.execute(
+                        """CREATE TABLE llm_invocations (
+                             call_id TEXT PRIMARY KEY, run_id TEXT, step_id TEXT, repo_id TEXT,
+                             stage TEXT NOT NULL, session_index INTEGER NOT NULL DEFAULT 1,
+                             turn_index INTEGER, model_name TEXT NOT NULL, prompt_tokens INTEGER NOT NULL,
+                             completion_tokens INTEGER NOT NULL, total_tokens INTEGER NOT NULL,
+                             reasoning_tokens INTEGER NOT NULL DEFAULT 0, latency_ms INTEGER NOT NULL)"""
+                    )
+                    statement.execute(
+                        "CREATE VIEW v_step_summaries AS SELECT step_id, 0 AS total_reasoning_tokens, unmetered_steps FROM step_trajectories"
+                    )
+                }
+            }
+
+            SQLiteDatabaseManager(file).use { database ->
+                assertColumn(database, "llm_invocations", "cache_read_tokens")
+                assertColumn(database, "llm_invocations", "cache_write_tokens")
+                database.jdbc.createStatement().use { statement ->
+                    statement.executeQuery("SELECT sql FROM sqlite_master WHERE type='view' AND name='v_step_summaries'").use { rs ->
+                        assertTrue(rs.next())
+                        val sql = rs.getString(1)
+                        assertTrue("total_cache_read_tokens" in sql, sql)
+                        assertTrue("total_cache_write_tokens" in sql, sql)
                     }
                 }
             }

@@ -1354,6 +1354,8 @@ object AgentTelemetry {
                 completionTokens = usage.completionTokens,
                 totalTokens = usage.totalTokens,
                 reasoningTokens = usage.reasoningTokens,
+                cacheReadTokens = usage.cacheReadTokens,
+                cacheWriteTokens = usage.cacheWriteTokens,
                 latencyMs = event.latencyMs ?: 0L,
                 sessionIndex = indexes[i]
             )
@@ -1381,6 +1383,8 @@ object AgentTelemetry {
         completionTokens = usage.completionTokens,
         totalTokens = usage.totalTokens,
         reasoningTokens = usage.reasoningTokens,
+        cacheReadTokens = usage.cacheReadTokens,
+        cacheWriteTokens = usage.cacheWriteTokens,
         latencyMs = latencyMs,
         sessionIndex = sessionIndex
     )

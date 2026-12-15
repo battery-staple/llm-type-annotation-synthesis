@@ -154,4 +154,31 @@ class OpenCodeSingleShotLlmClientTest {
         assertEquals(SingleShotFailure.NO_MESSAGE, crashed.reason)
         assertTrue(crashed.message!!.contains("no final text message"), crashed.message)
     }
+
+    @Test
+    fun `triage aggregates prompt cache tokens across step finishes`() = runBlocking {
+        val classification = """{"isBugfix":true,"bugfixScore":0.9,"category":"bugfix","rationale":"ok","regressionTest":{"testClass":"com.example.FooTest","testMethod":"testBar"}}"""
+        val transcript = listOf(
+            event(AgentEventType.INITIAL_PROMPT, 0),
+            AgentTranscriptEvent(
+                timestamp = "2026-01-01T00:00:01Z",
+                eventType = AgentEventType.STEP_FINISH,
+                turnIndex = 1,
+                tokenUsage = pipeline.stages.TokenUsage(10, 5, 118, 3, cacheReadTokens = 80, cacheWriteTokens = 20)
+            ),
+            AgentTranscriptEvent(
+                timestamp = "2026-01-01T00:00:02Z",
+                eventType = AgentEventType.STEP_FINISH,
+                turnIndex = 2,
+                tokenUsage = pipeline.stages.TokenUsage(12, 8, 224, 4, cacheReadTokens = 200, cacheWriteTokens = 0)
+            ),
+            event(AgentEventType.MESSAGE, 2, classification)
+        )
+        val client = OpenCodeSingleShotLlmClient(agentRunner = RecordingRunner(result(0, transcript)))
+        val response = client.classifyCommit("prompt", "model", 0.0)
+        assertEquals(
+            pipeline.stages.TokenUsage(22, 13, 342, 7, cacheReadTokens = 280, cacheWriteTokens = 20),
+            response.usage
+        )
+    }
 }

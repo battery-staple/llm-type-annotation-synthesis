@@ -111,9 +111,14 @@ def table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
         return set()
 
 
+def llm_column_expr(conn: sqlite3.Connection, col: str) -> str:
+    """Column name on llm_invocations, or 0 for databases written before it existed."""
+    return col if col in table_columns(conn, "llm_invocations") else "0"
+
+
 def llm_reasoning_expr(conn: sqlite3.Connection) -> str:
     """Reasoning-token column, or 0 for databases written before it existed."""
-    return "reasoning_tokens" if "reasoning_tokens" in table_columns(conn, "llm_invocations") else "0"
+    return llm_column_expr(conn, "reasoning_tokens")
 
 
 def invocation_total(inv: dict[str, Any]) -> int:
@@ -125,12 +130,16 @@ def invocation_total(inv: dict[str, Any]) -> int:
         row_int(inv, "prompt_tokens")
         + row_int(inv, "completion_tokens")
         + row_int(inv, "reasoning_tokens")
+        + row_int(inv, "cache_read_tokens")
+        + row_int(inv, "cache_write_tokens")
     )
 
 
 def normalize_invocation(row: Any) -> dict[str, Any]:
     inv = dict(row)
     inv["reasoning_tokens"] = row_int(inv, "reasoning_tokens")
+    inv["cache_read_tokens"] = row_int(inv, "cache_read_tokens")
+    inv["cache_write_tokens"] = row_int(inv, "cache_write_tokens")
     if not row_int(inv, "total_tokens"):
         inv["total_tokens"] = invocation_total(inv)
     return inv
@@ -142,10 +151,10 @@ def token_accounting(
     """Aggregate llm_invocations exactly once for every consumer of run totals.
 
     ``total_tokens`` is the provider-reported total (which already includes
-    reasoning for new runs); the prompt/completion/reasoning breakdown is kept
-    alongside it so the viewer can label the total explicitly. ``by_stage`` also
-    covers invocations with no step_id (triage calls), which a step-only sum
-    would miss.
+    reasoning and prompt-cache reads/writes for new runs); the breakdown is
+    kept alongside it so the viewer can label the total explicitly.
+    ``by_stage`` also covers invocations with no step_id (triage calls), which
+    a step-only sum would miss.
     """
 
     def empty_bucket() -> dict[str, int]:
@@ -154,6 +163,8 @@ def token_accounting(
             "prompt_tokens": 0,
             "completion_tokens": 0,
             "reasoning_tokens": 0,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0,
             "total_tokens": 0,
             "total_latency_ms": 0,
         }
@@ -165,6 +176,8 @@ def token_accounting(
         prompt = row_int(inv, "prompt_tokens")
         completion = row_int(inv, "completion_tokens")
         reasoning = row_int(inv, "reasoning_tokens")
+        cache_read = row_int(inv, "cache_read_tokens")
+        cache_write = row_int(inv, "cache_write_tokens")
         tokens = invocation_total(inv)
         latency = row_int(inv, "latency_ms")
         stage = str(inv.get("stage") or "unknown")
@@ -174,6 +187,8 @@ def token_accounting(
             bucket["prompt_tokens"] += prompt
             bucket["completion_tokens"] += completion
             bucket["reasoning_tokens"] += reasoning
+            bucket["cache_read_tokens"] += cache_read
+            bucket["cache_write_tokens"] += cache_write
             bucket["total_tokens"] += tokens
             bucket["total_latency_ms"] += latency
     return total
@@ -1377,6 +1392,14 @@ def fetch_runs_list(
         reasoning_view_col = (
             "vs.total_reasoning_tokens" if "total_reasoning_tokens" in view_cols else "NULL AS total_reasoning_tokens"
         )
+        cache_read_view_col = (
+            "vs.total_cache_read_tokens" if "total_cache_read_tokens" in view_cols else "NULL AS total_cache_read_tokens"
+        )
+        cache_write_view_col = (
+            "vs.total_cache_write_tokens"
+            if "total_cache_write_tokens" in view_cols
+            else "NULL AS total_cache_write_tokens"
+        )
 
         steps_by_run: dict[str, list[dict[str, Any]]] = {}
         for s in rows_to_dicts(
@@ -1388,7 +1411,7 @@ def fetch_runs_list(
                     SUBSTR(st.compiler_diagnostics, 1, 120) AS compiler_diagnostics,
                     {unmetered_col},
                     vs.turns_taken, vs.total_prompt_tokens, vs.total_completion_tokens,
-                    vs.total_tokens, {reasoning_view_col},
+                    vs.total_tokens, {reasoning_view_col}, {cache_read_view_col}, {cache_write_view_col},
                     vs.checker_invocations, vs.test_invocations, vs.checker_diagnostic_count
                 FROM step_trajectories st
                 LEFT JOIN v_step_summaries vs ON st.step_id = vs.step_id
@@ -1403,6 +1426,8 @@ def fetch_runs_list(
         # token_accounting(), avoiding fetching tens of thousands of raw rows
         # into Python on every list load.
         reasoning_expr = llm_reasoning_expr(conn)
+        cache_read_expr = llm_column_expr(conn, "cache_read_tokens")
+        cache_write_expr = llm_column_expr(conn, "cache_write_tokens")
         llm_by_run: dict[str, dict[str, Any]] = {}
         for row in conn.execute(
             f"""
@@ -1413,12 +1438,16 @@ def fetch_runs_list(
                 SUM(COALESCE(prompt_tokens, 0)) AS prompt_tokens,
                 SUM(COALESCE(completion_tokens, 0)) AS completion_tokens,
                 SUM(COALESCE({reasoning_expr}, 0)) AS reasoning_tokens,
+                SUM(COALESCE({cache_read_expr}, 0)) AS cache_read_tokens,
+                SUM(COALESCE({cache_write_expr}, 0)) AS cache_write_tokens,
                 SUM(
                     CASE
                         WHEN COALESCE(total_tokens, 0) != 0 THEN total_tokens
                         ELSE COALESCE(prompt_tokens, 0)
                            + COALESCE(completion_tokens, 0)
                            + COALESCE({reasoning_expr}, 0)
+                           + COALESCE({cache_read_expr}, 0)
+                           + COALESCE({cache_write_expr}, 0)
                     END
                 ) AS total_tokens,
                 SUM(COALESCE(latency_ms, 0)) AS total_latency_ms
@@ -1438,6 +1467,8 @@ def fetch_runs_list(
                 "prompt_tokens": row_int(row, "prompt_tokens"),
                 "completion_tokens": row_int(row, "completion_tokens"),
                 "reasoning_tokens": row_int(row, "reasoning_tokens"),
+                "cache_read_tokens": row_int(row, "cache_read_tokens"),
+                "cache_write_tokens": row_int(row, "cache_write_tokens"),
                 "total_tokens": row_int(row, "total_tokens"),
                 "total_latency_ms": row_int(row, "total_latency_ms"),
             }
@@ -1447,6 +1478,8 @@ def fetch_runs_list(
                 "prompt_tokens",
                 "completion_tokens",
                 "reasoning_tokens",
+                "cache_read_tokens",
+                "cache_write_tokens",
                 "total_tokens",
                 "total_latency_ms",
             ):
@@ -1571,6 +1604,14 @@ def fetch_run_detail(
         reasoning_view_col = (
             "vs.total_reasoning_tokens" if "total_reasoning_tokens" in view_cols else "NULL AS total_reasoning_tokens"
         )
+        cache_read_view_col = (
+            "vs.total_cache_read_tokens" if "total_cache_read_tokens" in view_cols else "NULL AS total_cache_read_tokens"
+        )
+        cache_write_view_col = (
+            "vs.total_cache_write_tokens"
+            if "total_cache_write_tokens" in view_cols
+            else "NULL AS total_cache_write_tokens"
+        )
         steps = rows_to_dicts(
             conn.execute(
                 f"""
@@ -1581,6 +1622,8 @@ def fetch_run_detail(
                     vs.total_completion_tokens,
                     vs.total_tokens,
                     {reasoning_view_col},
+                    {cache_read_view_col},
+                    {cache_write_view_col},
                     vs.checker_invocations,
                     vs.test_invocations,
                     vs.checker_diagnostic_count
@@ -1682,6 +1725,8 @@ def fetch_run_detail(
                 step_accounting["prompt_tokens"] = row_int(step, "total_prompt_tokens")
                 step_accounting["completion_tokens"] = row_int(step, "total_completion_tokens")
                 step_accounting["reasoning_tokens"] = row_int(step, "total_reasoning_tokens")
+                step_accounting["cache_read_tokens"] = row_int(step, "total_cache_read_tokens")
+                step_accounting["cache_write_tokens"] = row_int(step, "total_cache_write_tokens")
                 step_accounting["total_tokens"] = row_int(step, "total_tokens")
             step_accounting["unmetered_steps"] = max(0, row_int(step, "unmetered_steps"))
             step["token_accounting"] = step_accounting

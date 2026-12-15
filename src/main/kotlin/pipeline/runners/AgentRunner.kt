@@ -15,6 +15,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -283,9 +284,14 @@ class CoroutineOpenCodeRunner(
                     cumPrompt += usage?.promptTokens ?: 0
                     cumCompletion += usage?.completionTokens ?: 0
                     val elapsed = (System.nanoTime() - startedNanos) / 1_000_000_000L
+                    val cacheSuffix = if ((usage?.cacheReadTokens ?: 0) > 0 || (usage?.cacheWriteTokens ?: 0) > 0) {
+                        " cache_r=${usage?.cacheReadTokens ?: 0} cache_w=${usage?.cacheWriteTokens ?: 0}"
+                    } else {
+                        ""
+                    }
                     log.info {
                         "agent[$agentRole] turn $turnIndex/$maxSteps done tools=$toolsThisTurn " +
-                            "tokens in=${usage?.promptTokens ?: 0} out=${usage?.completionTokens ?: 0} " +
+                            "tokens in=${usage?.promptTokens ?: 0} out=${usage?.completionTokens ?: 0}$cacheSuffix " +
                             "(cum in=$cumPrompt out=$cumCompletion) elapsed=${elapsed / 60}m${"%02d".format(elapsed % 60)}s"
                     }
                 }
@@ -615,29 +621,53 @@ class CoroutineOpenCodeRunner(
         return events
     }
 
+    private fun JsonObject?.intOrNull(key: String): Int? =
+        (this?.get(key) as? JsonPrimitive)?.contentOrNull?.toIntOrNull()
+
     private fun parseTokenUsage(part: JsonObject?): TokenUsage? {
         val tokens = part?.get("tokens") as? JsonObject ?: return null
-        val prompt = tokens["input"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 0
-        val completion = tokens["output"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 0
-        // `tokens.total` ordinarily covers prompt + completion only; reasoning
-        // is reported separately and must be added to the real spend.
-        val baseTotal = tokens["total"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: (prompt + completion)
+        val prompt = tokens.intOrNull("input") ?: 0
+        val completion = tokens.intOrNull("output") ?: 0
         val reasoning =
-            tokens["reasoning"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
-                ?: part["reasoning_tokens"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
+            tokens.intOrNull("reasoning")
+                ?: part.intOrNull("reasoning_tokens")
                 ?: 0
+        val cache = tokens["cache"] as? JsonObject
+        val cacheRead =
+            cache.intOrNull("read")
+                ?: tokens.intOrNull("cache_read")
+                ?: tokens.intOrNull("cache_read_tokens")
+                ?: part.intOrNull("cache_read_tokens")
+                ?: 0
+        val cacheWrite =
+            cache.intOrNull("write")
+                ?: tokens.intOrNull("cache_write")
+                ?: tokens.intOrNull("cache_write_tokens")
+                ?: part.intOrNull("cache_write_tokens")
+                ?: 0
+        val rawTotal = tokens.intOrNull("total")
+        val accounted = prompt + completion + reasoning + cacheRead + cacheWrite
+        // When prompt-cache tokens are present, providers vary on whether `tokens.total`
+        // omits cache/reasoning or already sums all components; taking maxOf avoids
+        // both undercounting and double-counting. Without cache, preserve `tokens.total + reasoning`.
+        val total = if (cacheRead + cacheWrite > 0) {
+            maxOf(rawTotal ?: 0, accounted)
+        } else {
+            (rawTotal ?: (prompt + completion)) + reasoning
+        }
         return TokenUsage(
             promptTokens = prompt,
             completionTokens = completion,
-            totalTokens = baseTotal + reasoning,
-            reasoningTokens = reasoning
+            totalTokens = total,
+            reasoningTokens = reasoning,
+            cacheReadTokens = cacheRead,
+            cacheWriteTokens = cacheWrite
         )
     }
 
     private fun parseReasoningTokens(part: JsonObject?): Int? {
         val tokens = part?.get("tokens") as? JsonObject
-        return tokens?.get("reasoning")?.jsonPrimitive?.contentOrNull?.toIntOrNull()
-            ?: part?.get("reasoning_tokens")?.jsonPrimitive?.contentOrNull?.toIntOrNull()
+        return tokens.intOrNull("reasoning") ?: part.intOrNull("reasoning_tokens")
     }
 
     private fun lineMetadata(line: String): OpenCodeLineMetadata {

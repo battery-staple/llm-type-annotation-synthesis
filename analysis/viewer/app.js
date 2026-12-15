@@ -267,7 +267,7 @@
   }
 
   function zeroTokens() {
-    return { calls: 0, prompt: 0, completion: 0, reasoning: 0, total: 0, latency: 0, unmetered: 0 };
+    return { calls: 0, prompt: 0, completion: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 0, latency: 0, unmetered: 0 };
   }
 
   function tokenAccounting(run) {
@@ -275,12 +275,16 @@
     const prompt = asNum(a.prompt_tokens);
     const completion = asNum(a.completion_tokens);
     const reasoning = asNum(a.reasoning_tokens);
+    const cacheRead = asNum(a.cache_read_tokens);
+    const cacheWrite = asNum(a.cache_write_tokens);
     return {
       calls: asNum(a.llm_calls),
       prompt,
       completion,
       reasoning,
-      total: numOrNull(a.total_tokens) ?? prompt + completion + reasoning,
+      cacheRead,
+      cacheWrite,
+      total: numOrNull(a.total_tokens) ?? prompt + completion + reasoning + cacheRead + cacheWrite,
       latency: asNum(a.total_latency_ms),
       unmetered: asNum(a.unmetered_steps),
       byStage: a.by_stage || {},
@@ -292,12 +296,16 @@
     const prompt = numOrNull(a.prompt_tokens) ?? numOrNull(step?.total_prompt_tokens) ?? 0;
     const completion = numOrNull(a.completion_tokens) ?? numOrNull(step?.total_completion_tokens) ?? 0;
     const reasoning = numOrNull(a.reasoning_tokens) ?? numOrNull(step?.total_reasoning_tokens) ?? 0;
+    const cacheRead = numOrNull(a.cache_read_tokens) ?? numOrNull(step?.total_cache_read_tokens) ?? 0;
+    const cacheWrite = numOrNull(a.cache_write_tokens) ?? numOrNull(step?.total_cache_write_tokens) ?? 0;
     return {
       calls: numOrNull(a.llm_calls) ?? numOrNull(step?.llm_calls) ?? 0,
       prompt,
       completion,
       reasoning,
-      total: numOrNull(a.total_tokens) ?? numOrNull(step?.total_tokens) ?? prompt + completion + reasoning,
+      cacheRead,
+      cacheWrite,
+      total: numOrNull(a.total_tokens) ?? numOrNull(step?.total_tokens) ?? prompt + completion + reasoning + cacheRead + cacheWrite,
       latency: numOrNull(a.total_latency_ms) ?? 0,
       unmetered: numOrNull(a.unmetered_steps) ?? numOrNull(step?.unmetered_steps) ?? 0,
     };
@@ -316,6 +324,8 @@
         prompt: asNum(row.prompt_tokens),
         completion: asNum(row.completion_tokens),
         reasoning: asNum(row.reasoning_tokens),
+        cacheRead: asNum(row.cache_read_tokens),
+        cacheWrite: asNum(row.cache_write_tokens),
         total: asNum(row.total_tokens),
         latency: asNum(row.total_latency_ms),
         unmetered,
@@ -328,10 +338,13 @@
   }
 
   function tokensTooltip(t) {
+    const cacheRead = asNum(t.cacheRead);
+    const cacheWrite = asNum(t.cacheWrite);
     const breakdown =
       `Total LLM tokens: ${fmtNum(t.total)} ` +
-      `(prompt ${fmtNum(t.prompt)} + completion ${fmtNum(t.completion)} + reasoning ${fmtNum(t.reasoning)}). ` +
-      `Reasoning is included in the total`;
+      `(prompt ${fmtNum(t.prompt)} + completion ${fmtNum(t.completion)} + reasoning ${fmtNum(t.reasoning)}` +
+      ` + cache read ${fmtNum(cacheRead)} + cache write ${fmtNum(cacheWrite)}). ` +
+      `Reasoning and cache tokens are included in the total`;
     // Legacy step rows can contribute a token total without a call count; never
     // claim "across 0 recorded calls" next to a non-zero total.
     return t.calls > 0
@@ -2208,7 +2221,7 @@
       ${familyHeaderHtml}
       ${latticeSourceHtml}
       <span>Duration: <strong>${runDuration}</strong></span>
-      <span title="${esc(tokensTooltip(runTokens))}">Tokens: <strong>${tokensHtml(runTokens)}</strong> <span class="muted">(${esc(fmtNum(runTokens.prompt))} + ${esc(fmtNum(runTokens.completion))} + ${esc(fmtNum(runTokens.reasoning))} reasoning)</span></span>
+      <span title="${esc(tokensTooltip(runTokens))}">Tokens: <strong>${tokensHtml(runTokens)}</strong> <span class="muted">(${esc(fmtNum(runTokens.prompt))} + ${esc(fmtNum(runTokens.completion))} + ${esc(fmtNum(runTokens.reasoning))} reasoning + ${esc(fmtNum(runTokens.cacheRead))} cache read + ${esc(fmtNum(runTokens.cacheWrite))} cache write)</span></span>
       ${unmeteredBadge(runTokens)}
       <span title="Sum of latency_ms recorded for each LLM call.${esc(legacyLatencyWarning(r, runTokens))}">LLM Latency (sum of calls): <strong>${esc(fmtNum(runTokens.latency))} ms</strong>${legacyLatencyWarning(r, runTokens) ? " <span class=\"badge badge-yellow\">legacy inflation possible</span>" : ""}</span>
       ${r.remaining_type_errors !== null && r.remaining_type_errors !== undefined ? `<span>Remaining Errors: <strong>${esc(r.remaining_type_errors)}</strong></span>` : ""}
@@ -3562,7 +3575,9 @@
       prompt: t.llmCalls.reduce((a, c) => a + asNum(c.prompt_tokens), 0),
       completion: t.llmCalls.reduce((a, c) => a + asNum(c.completion_tokens), 0),
       reasoning: t.llmCalls.reduce((a, c) => a + asNum(c.reasoning_tokens), 0),
-      total: t.llmCalls.reduce((a, c) => a + (asNum(c.total_tokens) || asNum(c.prompt_tokens) + asNum(c.completion_tokens) + asNum(c.reasoning_tokens)), 0),
+      cacheRead: t.llmCalls.reduce((a, c) => a + asNum(c.cache_read_tokens), 0),
+      cacheWrite: t.llmCalls.reduce((a, c) => a + asNum(c.cache_write_tokens), 0),
+      total: t.llmCalls.reduce((a, c) => a + (asNum(c.total_tokens) || asNum(c.prompt_tokens) + asNum(c.completion_tokens) + asNum(c.reasoning_tokens) + asNum(c.cache_read_tokens) + asNum(c.cache_write_tokens)), 0),
     };
     const lat = t.llmCalls.reduce((a, c) => a + asNum(c.latency_ms), 0);
     const tools = [...new Set(t.events.map((e) => e.toolName).filter(Boolean))];
