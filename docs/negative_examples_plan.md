@@ -1070,3 +1070,18 @@ unless stated. Details and timestamps: `logs/negatives-2026-12-14/summary.txt`.
    benchmarks: these 5, the 4 interrupted at the stop and 27 never started;
    43 determinate outcomes are kept (17 old binary, 26 v2;
    `logs/negatives-2026-12-14/v3_kept.json`).
+8. **Provider route change for the rest of v3 (2026-12-15 ~17:00Z).** The
+   v3 batch 80b50913 hit the OpenCode Go weekly usage limit (HTTP 429
+   `GoUsageLimitError`) from ~07:56Z; its 27 affected runs are provider
+   failures (rule 12 class), added to `superseded.json` and rerun. The rerun
+   ("v3b", 28 benchmarks: those 27 plus agrona-b950, whose v3 run was rule-13
+   indeterminate) uses the same binary and config except the model route:
+   `commandcode/deepseek/deepseek-v4.1-flash` (the same model,
+   deepseek-v4.1-flash, served through the user's CommandCode account
+   instead of OpenCode Go) and `agent_egress_hosts: ["api.commandcode.ai"]`,
+   the only host OpenCode 2.3.2 contacted for this provider (checked through
+   a logging proxy, on the host and in image `lltas-runtime:0.3`). The
+   serving stack behind a provider can differ (quantization, sampling
+   defaults, context limits), so v3b outcomes are reported with their
+   provider, and the report labels the v3b batch `v3` (same binary, so the
+   §7.1 suite adjustment applies to it too).
