@@ -754,6 +754,41 @@ class DiffAwareAstGuardTest {
     }
 
     @Test
+    fun `comments attached to declaration annotations pass`() {
+        val base = """
+            package com.example;
+
+            public class Foo {
+                @Deprecated
+                public String greet(String name) {
+                    return "hello " + name;
+                }
+
+                public Object identity(Object y) {
+                    Object x = y;
+                    return x;
+                }
+            }
+        """.trimIndent()
+        val dir = GitRepos.tempDir("diffaware-annotated-comment")
+        GitRepos.init(dir, mapOf(fooPath to base, testPath to baselineTest))
+        modify(dir, fooPath, base.replace(
+            "public String greet(String name) {",
+            "// clarified comment\n    public String greet(String name) {"
+        ))
+
+        val result = DiffAwareAstGuard.validate(
+            dir, mainChange(dir), "HEAD", LocalAnnotationPolicy.FROZEN
+        )
+
+        assertTrue(
+            result.valid,
+            "a comment attached to a locked declaration annotation must not look like " +
+                "annotation tampering, got: ${result.violations}"
+        )
+    }
+
+    @Test
     fun `anti-cheat guards still fire inside static initializer blocks`() {
         val base = """
             package com.example;

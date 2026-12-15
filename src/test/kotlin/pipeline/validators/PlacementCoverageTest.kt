@@ -223,6 +223,37 @@ class PlacementCoverageTest {
     }
 
     @Test
+    fun `a comment mentioning a qualifier does not cover the target`() {
+        val root = createTempDirectory("coverage-comment").toFile()
+        try {
+            File(root, "src").mkdirs()
+            File(root, "src/App.java").writeText(
+                """
+                class App {
+                    // CanonicalOrder.class is mentioned here only in a comment
+                    @Other
+                    void buggy() { fixed(); }
+                }
+                """.trimIndent()
+            )
+            val target = CoverageTarget("src/App.java", "App", "buggy", 0)
+
+            val evaluation = PlacementCoverage.evaluate(
+                root,
+                listOf("src/App.java"),
+                listOf(target),
+                setOf("CanonicalOrder"),
+            )
+
+            assertFalse(evaluation.passed)
+            assertTrue(evaluation.covered.isEmpty())
+            assertEquals(listOf(target), evaluation.uncovered)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
     fun `annotating a sibling overload does not cover the target overload`() {
         val root = createTempDirectory("coverage-wrong-overload").toFile()
         try {

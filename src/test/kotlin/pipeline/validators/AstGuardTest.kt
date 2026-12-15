@@ -75,6 +75,51 @@ class AstGuardTest {
     }
 
     @Test
+    fun `comments next to annotated declarations are ignored by the structural comparison`() {
+        val baseline = """
+            package com.example;
+
+            public class Foo {
+                @Override
+                // keeps talking to the old overload
+                public String toString() {
+                    return "foo";
+                }
+
+                // field comment
+                private String value;
+            }
+        """.trimIndent()
+        val dir = repoWith(mapOf(fooPath to baseline))
+        modify(dir, fooPath, """
+            package com.example;
+
+            import com.example.qual.Positive;
+
+            public class Foo {
+                @Override
+                // keeps talking to the old overload
+                public @Positive String toString() {
+                    return "foo";
+                }
+
+                // field comment
+                private @Positive String value;
+            }
+        """.trimIndent())
+
+        val result = AstGuard.validate(
+            dir, listOf(ChangedPath("M", fooPath)), lattice()
+        )
+
+        assertTrue(
+            result.valid,
+            "comments attached to annotated declarations must not look like executable edits, " +
+                "got: ${result.violations}"
+        )
+    }
+
+    @Test
     fun `changing a statement is rejected`() {
         val dir = repoWith(mapOf(fooPath to baselineFoo))
         modify(dir, fooPath, """

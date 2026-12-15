@@ -156,6 +156,12 @@ object PlacementCoverage {
             val file = File(worktree, target.filePath)
             if (!file.isFile) continue
             val cu = runCatching { StaticJavaParser.parse(file) }.getOrNull() ?: continue
+            // Comments are not qualifier placements, but JavaParser can attach
+            // a leading comment to an annotation and include it in the
+            // annotation's text. Strip comments before scanning so a comment
+            // mentioning `SomeQualifier.class` cannot satisfy coverage.
+            cu.allComments.forEach { it.remove() }
+            cu.removeComment()
             val type = findType(cu, target.typeName) ?: continue
             val member = findMember(type, target) ?: continue
             if (hasQualifier(member, qualifierSimpleNames)) covered += target

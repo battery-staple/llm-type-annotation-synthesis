@@ -246,7 +246,7 @@ object DiffAwareAstGuard {
     ): Set<String> {
         val cleanText = readBaseline(worktree, cleanRef, relPath) ?: return emptySet()
         val clean = try {
-            StaticJavaParser.parse(cleanText)
+            StaticJavaParser.parse(cleanText).also(::stripComments)
         } catch (e: Exception) {
             return emptySet()
         }
@@ -266,7 +266,7 @@ object DiffAwareAstGuard {
         which: String
     ): CompilationUnit? {
         return try {
-            StaticJavaParser.parse(text)
+            StaticJavaParser.parse(text).also(::stripComments)
         } catch (e: Exception) {
             violations += RepairViolation(
                 GuardrailViolationCategory.SIGNATURE_TAMPERING, "signature_guard",
@@ -274,6 +274,18 @@ object DiffAwareAstGuard {
             )
             null
         }
+    }
+
+    /**
+     * Comments are not executable, but JavaParser binds them to whichever node
+     * starts at the next token. A comment adjacent to a declaration annotation
+     * can therefore become part of that annotation's [Node.toString] output and
+     * make a comment-only edit look like annotation tampering. Strip comments
+     * before every guard; the declaration digest already does this on its own.
+     */
+    private fun stripComments(cu: CompilationUnit) {
+        cu.allComments.forEach { it.remove() }
+        cu.removeComment()
     }
 
     // --- Guard 1: declaration & suppression lock ---
@@ -541,8 +553,7 @@ object DiffAwareAstGuard {
         appAddedAnnotationNames: Set<String>
     ): CompilationUnit {
         val copy = cu.clone()
-        copy.allComments.forEach { it.remove() }
-        copy.removeComment()
+        stripComments(copy)
         if (appAddedAnnotationNames.isNotEmpty()) {
             copy.findAll(AnnotationExpr::class.java)
                 .filter { simpleAnnotationName(it.toString()) in appAddedAnnotationNames }

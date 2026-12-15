@@ -705,6 +705,11 @@ object QualifierDiscovery {
 
     private fun discoverInFile(file: File): List<QualifierInfo> {
         val cu: CompilationUnit = StaticJavaParser.parse(file)
+        // Meta-annotation arguments are read through Node.toString(). A comment
+        // attached to the annotation would participate in those strings, so a
+        // comment mentioning TYPE_USE could masquerade as an annotation target.
+        cu.allComments.forEach { it.remove() }
+        cu.removeComment()
         val pkg = cu.packageDeclaration.map { it.nameAsString }.orElse("")
         return cu.findAll(AnnotationDeclaration::class.java).mapNotNull { declaration ->
             val target = declaration.annotations.firstOrNull { it.nameAsString.endsWith("Target") }

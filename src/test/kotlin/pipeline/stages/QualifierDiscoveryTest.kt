@@ -59,6 +59,18 @@ class QualifierDiscoveryTest {
         assertTrue(poly.typeUse)
     }
 
+    @Test
+    fun `comments do not change a qualifier's declared target`() = withSources { dir ->
+        write(
+            dir, "Commented",
+            "@SubtypeOf({})",
+            target = "// TYPE_USE\n@Target(ElementType.METHOD)",
+        )
+
+        val info = QualifierDiscovery.discover(dir).single()
+        assertFalse(info.typeUse, "a comment must not make a METHOD-targeted qualifier type-use")
+    }
+
     private fun write(
         dir: File,
         name: String,

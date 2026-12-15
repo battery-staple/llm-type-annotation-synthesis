@@ -244,7 +244,7 @@ object AstGuard {
 
             val modifiedText = file.readText()
             val modified: CompilationUnit = try {
-                StaticJavaParser.parse(modifiedText)
+                StaticJavaParser.parse(modifiedText).also(::stripComments)
             } catch (e: Exception) {
                 violations += AstViolation(
                     GuardrailViolationCategory.EXECUTABLE_EDIT, relPath, null,
@@ -262,7 +262,7 @@ object AstGuard {
                 continue
             }
             val original: CompilationUnit = try {
-                StaticJavaParser.parse(originalText)
+                StaticJavaParser.parse(originalText).also(::stripComments)
             } catch (e: Exception) {
                 violations += AstViolation(
                     GuardrailViolationCategory.EXECUTABLE_EDIT, relPath, null,
@@ -367,6 +367,20 @@ object AstGuard {
     }
 
     // --- internal helpers ---
+
+    /**
+     * Comments are not executable, and JavaParser binds a leading line comment
+     * to whichever node starts at the next token. Adding an allowlisted
+     * annotation can therefore attach an existing comment to that annotation;
+     * removing the annotation later in [stripForComparison] would drop or
+     * relocate the comment and make an annotation-only edit look structural.
+     * Strip comments before every check so their placement cannot affect
+     * annotation matching or the final tree comparison.
+     */
+    private fun stripComments(cu: CompilationUnit) {
+        cu.allComments.forEach { it.remove() }
+        cu.removeComment()
+    }
 
     private fun readOriginal(worktree: File, relPath: String): String? {
         val result = Git.run(worktree, "show", "HEAD:$relPath")
