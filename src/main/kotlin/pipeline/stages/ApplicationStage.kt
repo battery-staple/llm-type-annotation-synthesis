@@ -904,6 +904,7 @@ internal fun coverageTargetsJson(targets: List<CoverageTarget>): JsonArray =
                 put("type", JsonPrimitive(target.typeName))
                 put("member", JsonPrimitive(target.memberName))
                 put("parameter_count", JsonPrimitive(target.parameterCount))
+                put("parameter_types", JsonArray(target.parameterTypes.map { JsonPrimitive(it) }))
             }
         }
     )

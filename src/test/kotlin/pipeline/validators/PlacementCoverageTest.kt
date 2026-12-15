@@ -135,4 +135,121 @@ class PlacementCoverageTest {
             root.deleteRecursively()
         }
     }
+
+    @Test
+    fun `deriveTargets records parameter types so overloads stay distinct`() {
+        val source = """
+            class IntHashSet {
+                boolean remove(Object value) { return remove((int)value); }
+                boolean remove(int value) { old(); return true; }
+                boolean retainAll(Collection<?> coll) { return false; }
+                boolean retainAll(IntHashSet coll) { old(); return true; }
+            }
+        """.trimIndent()
+        val diff = """
+            diff --git a/src/IntHashSet.java b/src/IntHashSet.java
+            --- a/src/IntHashSet.java
+            +++ b/src/IntHashSet.java
+            @@ -3,1 +3,1 @@
+            -    boolean remove(int value) { old(); return true; }
+            +    boolean remove(int value) { fixed(); return true; }
+            @@ -5,1 +5,1 @@
+            -    boolean retainAll(IntHashSet coll) { old(); return true; }
+            +    boolean retainAll(IntHashSet coll) { fixed(); return true; }
+        """.trimIndent()
+
+        val targets = PlacementCoverage.deriveTargets(diff) { source }
+
+        assertEquals(2, targets.size)
+        assertEquals("remove", targets[0].memberName)
+        assertEquals(listOf("int"), targets[0].parameterTypes)
+        assertEquals("retainAll", targets[1].memberName)
+        assertEquals(listOf("IntHashSet"), targets[1].parameterTypes)
+        assertEquals(1, targets[0].parameterCount)
+        assertTrue(targets[0].key != targets[1].key)
+    }
+
+    @Test
+    fun `annotating the derived overload covers it despite an earlier unannotated overload`() {
+        val parent = """
+            class IntHashSet {
+                boolean remove(Object value) { return remove((int)value); }
+                boolean remove(int value) { old(); return true; }
+                boolean retainAll(Collection<?> coll) { return false; }
+                boolean retainAll(IntHashSet coll) { old(); return true; }
+            }
+        """.trimIndent()
+        val diff = """
+            diff --git a/src/IntHashSet.java b/src/IntHashSet.java
+            --- a/src/IntHashSet.java
+            +++ b/src/IntHashSet.java
+            @@ -3,1 +3,1 @@
+            -    boolean remove(int value) { old(); return true; }
+            +    boolean remove(int value) { fixed(); return true; }
+            @@ -5,1 +5,1 @@
+            -    boolean retainAll(IntHashSet coll) { old(); return true; }
+            +    boolean retainAll(IntHashSet coll) { fixed(); return true; }
+        """.trimIndent()
+        val root = createTempDirectory("coverage-overload").toFile()
+        try {
+            File(root, "src").mkdirs()
+            File(root, "src/IntHashSet.java").writeText(
+                """
+                class IntHashSet {
+                    boolean remove(Object value) { return false; }
+                    boolean remove(final @synthesis.qual.MembershipValue int value) { fixed(); return true; }
+                    boolean retainAll(Collection<?> coll) { return false; }
+                    boolean retainAll(final @synthesis.qual.MembershipValue IntHashSet coll) { fixed(); return true; }
+                }
+                """.trimIndent()
+            )
+            val targets = PlacementCoverage.deriveTargets(diff) { parent }
+
+            val evaluation = PlacementCoverage.evaluate(
+                root,
+                listOf("src/IntHashSet.java"),
+                targets,
+                setOf("MembershipValue"),
+            )
+
+            assertTrue(evaluation.passed)
+            assertEquals(listOf("int"), targets[0].parameterTypes)
+            assertEquals(listOf("IntHashSet"), targets[1].parameterTypes)
+            assertEquals(targets, evaluation.covered)
+            assertTrue(evaluation.uncovered.isEmpty())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `annotating a sibling overload does not cover the target overload`() {
+        val root = createTempDirectory("coverage-wrong-overload").toFile()
+        try {
+            File(root, "src").mkdirs()
+            File(root, "src/IntHashSet.java").writeText(
+                """
+                class IntHashSet {
+                    @synthesis.qual.MembershipValue
+                    boolean remove(Object value) { return false; }
+                    boolean remove(int value) { return true; }
+                }
+                """.trimIndent()
+            )
+            val target = CoverageTarget("src/IntHashSet.java", "IntHashSet", "remove", 1, parameterTypes = listOf("int"))
+
+            val evaluation = PlacementCoverage.evaluate(
+                root,
+                listOf("src/IntHashSet.java"),
+                listOf(target),
+                setOf("MembershipValue"),
+            )
+
+            assertFalse(evaluation.passed)
+            assertTrue(evaluation.covered.isEmpty())
+            assertEquals(listOf(target), evaluation.uncovered)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
 }
