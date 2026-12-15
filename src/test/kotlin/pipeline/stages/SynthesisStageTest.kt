@@ -75,6 +75,26 @@ class SynthesisStageTest {
     }
 
     @Test
+    fun `synthesis prompt omits benchmark identity, commit hashes, and description`() = runBlocking {
+        withFixture(AllowedCheckers.CUSTOM_ONLY) { fixture ->
+            val result = fixture.stage.execute(fixture.context, SynthesisInput(bug))
+            assertIs<StageResult.Success<SynthesizedLattice>>(result)
+            val prompt = fixture.agent.prompts.single()
+            listOf(
+                bug.benchmarkId.canonical,
+                bug.commitHash.toString(),
+                bug.parentHash.toString(),
+                bug.bugDescription,
+            ).forEach { leaked ->
+                assertFalse(leaked in prompt, "synthesis prompt leaked '$leaked':\n$prompt")
+            }
+            listOf("Benchmark:", "Fixed commit:", "Description:").forEach { label ->
+                assertFalse(label in prompt, "synthesis prompt leaked '$label':\n$prompt")
+            }
+        }
+    }
+
+    @Test
     fun `checker canary crash is retried and no bundle is published`() = runBlocking {
         val crashScript = """
             echo 'error: Root is not a key in the directSuperMap.  Does it have a @SubtypeOf annotation?'

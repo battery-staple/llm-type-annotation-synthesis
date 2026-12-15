@@ -229,6 +229,10 @@ class SynthesisStage(
         var stepsTaken = 0
         val timeoutSeconds = ctx.config.agent.timeoutMs / 1000
 
+        // The synthesis agent is deliberately blind to the benchmark identity,
+        // commit hashes, and the human bug description. It sees only the
+        // abstracted bug-class invariant (two-step mode) or the production diff
+        // (single-step mode), plus the checker policy.
         val bugInputSection = if (input.bugAbstraction != null) {
             buildString {
                 appendLine("## Abstract bug-class invariant")
@@ -260,10 +264,6 @@ class SynthesisStage(
             template,
             mapOf(
                 "builtin_checker_policy_warning" to builtinQualifierWarning,
-                "benchmark_id" to bug.benchmarkId.canonical,
-                "commit_hash" to bug.commitHash.toString(),
-                "parent_hash" to bug.parentHash.toString(),
-                "description" to bug.bugDescription,
                 "bug_input_section" to bugInputSection,
                 "allowed_checkers" to allowedCheckersName(ctx.config.synthesis.allowedCheckers),
                 "custom_processor" to ctx.config.checker.processor,

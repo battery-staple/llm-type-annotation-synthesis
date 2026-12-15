@@ -15,10 +15,6 @@ class SynthesisPromptTest {
     private fun render(config: ProjectConfig): String = PromptTemplates.render(
         template,
         mapOf(
-            "benchmark_id" to "demo",
-            "commit_hash" to "a".repeat(40),
-            "parent_hash" to "b".repeat(40),
-            "description" to "A demo bug",
             "bug_input_section" to "## Abstract bug-class invariant\n\nA generic invariant.",
             "allowed_checkers" to "all",
             "custom_processor" to "example.CustomChecker",
@@ -27,6 +23,37 @@ class SynthesisPromptTest {
             "builtin_checker_policy_warning" to "",
         ) + config.effectiveFreedomPolicy().promptVariables(),
     )
+
+    @Test
+    fun `synthesis prompt carries no benchmark identity or commit metadata`() {
+        val base = ProjectConfig()
+        val prompt = PromptTemplates.renderStrict(
+            template,
+            mapOf(
+                "benchmark_id" to "CANARY_BENCHMARK",
+                "commit_hash" to "CANARY_COMMIT",
+                "parent_hash" to "CANARY_PARENT",
+                "description" to "CANARY_DESCRIPTION",
+                "bug_input_section" to "## Abstract bug-class invariant\n\nA generic invariant.",
+                "allowed_checkers" to "all",
+                "custom_processor" to "example.CustomChecker",
+                "builtin_checker" to "example.BuiltinChecker",
+                "builtin_checker_name" to "Built-in",
+                "builtin_checker_policy_warning" to "",
+            ) + base.effectiveFreedomPolicy().promptVariables(),
+        )
+
+        listOf("Benchmark:", "Fixed commit:", "Description:").forEach { label ->
+            assertFalse(label in prompt, "synthesis prompt leaked '$label':\n$prompt")
+        }
+        listOf("CANARY_BENCHMARK", "CANARY_COMMIT", "CANARY_PARENT", "CANARY_DESCRIPTION").forEach { canary ->
+            assertFalse(canary in prompt, "synthesis prompt leaked '$canary':\n$prompt")
+        }
+        listOf("benchmark_id", "commit_hash", "parent_hash", "description").forEach { key ->
+            assertFalse("{{$key}}" in template, "synthesis template still renders {{$key}}")
+        }
+        assertFalse("{{" in prompt || "}}" in prompt, prompt)
+    }
 
     @Test
     fun `level 0 prompt keeps the original qualifier rule text`() {

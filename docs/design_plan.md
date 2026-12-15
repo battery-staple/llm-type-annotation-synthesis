@@ -139,7 +139,7 @@ Rather than executing the pipeline as a rigid, monolithic script, the orchestrat
 - **Execution Paradigm**: Agent (Multi-turn iterative loop using OpenCode).
 - **Formal Inputs**:
   - Target repository source tree at clean commit $C-1$.
-  - Bug context: Diff of commit $C$ (filtered to production paths; test-file hunks removed), commit message, PR title and description.
+  - Bug context: in two-step mode, a repository-agnostic bug-class invariant distilled from the production diff; in single-step mode, the diff of commit $C$ (filtered to production paths; test-file hunks removed). Benchmark identity, commit/parent hashes, commit message, PR text, and the bug description are never synthesis inputs.
   - Stage configuration: `synthesis.freedom_level` (ceiling preset, default `"level0"`), `synthesis.feature_levels` (optional per-feature threshold overrides), `synthesis.allowed_checkers`, `model.synthesis`, turn budget, prompt template (`synthesis.md`). The two policy keys resolve to one `EffectiveFreedomPolicy`; see `docs/freedom_levels.md`.
   - Stochastic sample seed: `sample_index`.
   - The regression test coordinate, test patch, and test file contents are not synthesis inputs.

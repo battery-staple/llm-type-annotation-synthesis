@@ -71,13 +71,11 @@ class AbstractionStage(
                 )
             }
             val bug = input.bugContext
+            // The abstractor is blind to the benchmark identity, commit hashes,
+            // and the human bug description; only the production diff is given.
             val prompt = PromptTemplates.renderStrict(
                 template,
                 mapOf(
-                    "benchmark_id" to bug.benchmarkId.canonical,
-                    "commit_hash" to bug.commitHash.toString(),
-                    "parent_hash" to bug.parentHash.toString(),
-                    "description" to bug.bugDescription,
                     "commit_diff" to bug.commitDiff,
                 ),
             )
@@ -128,8 +126,14 @@ class AbstractionStage(
                         ?.content?.trim()
                         .orEmpty()
                 }.ifBlank {
-                    logger.warn { "synthesis-abstractor produced empty $ARTIFACT_NAME; falling back to benchmark description" }
-                    bug.bugDescription
+                    // Never fall back to bug.bugDescription: that is benchmark
+                    // metadata, and SynthesisStage is deliberately blind to it.
+                    logger.warn { "synthesis-abstractor produced empty $ARTIFACT_NAME" }
+                    return StageResult.TransientFailure(
+                        RuntimeException("synthesis-abstractor produced empty $ARTIFACT_NAME"),
+                        stepsTaken,
+                        fullTranscript.toList(),
+                    )
                 }
                 writer.writeText(ARTIFACT_NAME, abstractedText)
                 writer.writeText(

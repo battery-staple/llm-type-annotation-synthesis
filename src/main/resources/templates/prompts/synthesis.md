@@ -4,11 +4,8 @@ Choose the soundest checker strategy for capturing one latent bug pattern. When
 using a custom hierarchy, obey every rule rendered below from the effective
 freedom policy for this run.
 
-## Bug context
+## Synthesis policy context
 
-- Benchmark: {{benchmark_id}}
-- Fixed commit: {{commit_hash}} (you only see its parent {{parent_hash}} plus the diff below)
-- Description: {{description}}
 - Capabilities enabled: {{capabilities_enabled}}
 - Capabilities disabled: {{capabilities_disabled}}
 - Restrictions enforced: {{restrictions_enforced}}

@@ -27,6 +27,12 @@ pre-extension form.
 
 ### Synthesis (`synthesis.md`, `SynthesisStage`)
 
+- The synthesis agent is blind to benchmark identity, commit/parent hashes, and
+  the human bug description. The template renders only the checker policy and
+  either the two-step abstract bug-class invariant or the single-step production
+  diff. The abstractor prompt (`synthesis_abstract.md`, `AbstractionStage`)
+  receives only the production diff; a blank abstraction is a transient failure
+  rather than a fallback to the benchmark description.
 - Capability/restriction lists are rendered from the policy. Enabled-only
   capability lists may carry a suffix naming late features actually enabled by
   ceiling or override:
@@ -172,7 +178,8 @@ thresholds, or a bounded ablation; it must never become an off-switch for them.
 | :--- | :--- |
 | `src/test/kotlin/pipeline/stages/PromptTemplatesTest.kt` | Strict substitution, unknown/value-introduced placeholder errors, lenient `render()`. |
 | `src/test/kotlin/pipeline/config/FreedomPolicyTest.kt` | Ceiling/feature enablement, byte-identical L0–L2 lists and enabled-only late suffix, declarative contract/dependent rules, `requiredProcessor` hints, strict source-shape rule without guards, config-only overrides. |
-| `src/test/kotlin/pipeline/stages/SynthesisPromptTest.kt` | Level-specific rule rendering, feature promotion without template edits, strict source shape unless guards enabled, empty guard section below L4 and ids/signatures only at L4 (`guard-decision.json` reference). |
+| `src/test/kotlin/pipeline/stages/SynthesisPromptTest.kt` | Level-specific rule rendering, feature promotion without template edits, strict source shape unless guards enabled, empty guard section below L4 and ids/signatures only at L4 (`guard-decision.json` reference), no benchmark identity/commit/description. |
+| `src/test/kotlin/pipeline/stages/AbstractionPromptTest.kt` | The abstractor prompt renders only the production diff; no benchmark identity, commit hashes, or bug description. |
 | `src/test/kotlin/pipeline/stages/ApplicationPromptTest.kt` | Legacy mutation strings at L0–L2, policy-driven poly/guard rules, no unresolved placeholders, exactly-one literal-only call wording and helper ban, no `CertifiedGuards` reference when disabled, budgeted checker self-check and contract-expression rules, semantic (not merely provable) field qualifiers and the narrowed self-check. |
 | `src/test/kotlin/pipeline/stages/BoundaryRulesSectionTest.kt` | Boundary section empty below L3 or when explicitly disabled; pre-supplied stub rules in both prompts; no new rule text. |
 | `src/test/kotlin/pipeline/stages/GuardTemplatesTest.kt` | Deterministic emission, id/signature catalog, literal-only arguments, source/catalog digests, harness-emitted source round-trip, feature-gated helper validation. |

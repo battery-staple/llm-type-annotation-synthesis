@@ -4,12 +4,6 @@ Read the production diff below and distill ONLY the abstract, repository-agnosti
 bug-class invariant in 2 to 5 concise sentences. Write the result to
 `bug_abstraction.md` in the current working directory.
 
-## Bug context
-
-- Benchmark: {{benchmark_id}}
-- Fixed commit: {{commit_hash}} (parent {{parent_hash}})
-- Description: {{description}}
-
 ## Production diff (parent vs fixed commit, production paths only)
 
 ```diff
