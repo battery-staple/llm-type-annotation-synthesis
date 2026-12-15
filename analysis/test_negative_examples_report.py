@@ -937,6 +937,37 @@ class StatsTest(unittest.TestCase):
         self.assertEqual(res["sensitivity"]["flake_suspect_excluded"]["FPR"]["n"], 0)
 
 
+    def test_patch_tests_only_adjustment(self):
+        def ev_of(run, bench, verdict, reg):
+            e = ner.RunEvidence(run, bench, "success", None, None, verdict=verdict)
+            e.reg_test_passed = reg
+            return e
+        sf = ner.Classification(ner.NEG_WRONG, "suite_failure", "verification", tag="suite_failure")
+        chosen = {"x-b1": (ev_of("r1", "x-b1", "suite_failure", 1), sf, 1),
+                  "x-b2": (ev_of("r2", "x-b2", "suite_failure", 0), sf, 1),
+                  "x-b3": (ev_of("r3", "x-b3", "type_success_runtime_fail", 0),
+                           ner.Classification(ner.NEG_WRONG, "type_success_runtime_fail", "verification",
+                                              tag="type_success_runtime_fail"), 1)}
+        idmap = {"x-b1": {"id": "one"}, "x-b2": {"id": "two"}, "x-b3": {"id": "three"}}
+        labels = {k: {"label": "low", "in_frame": True} for k in ("one", "two", "three")}
+        key = ner.PATCH_TESTS_ONLY_KEY
+        items, rows = ner.build_items(chosen, labels, idmap, {key: ["r1"]})
+        by = {i.bench: i for i in items}
+        self.assertEqual((by["one"].bucket, by["one"].predicted), (ner.POS, "positive"))
+        self.assertEqual((by["two"].bucket, by["two"].predicted), (ner.NEG_WRONG, "negative"))
+        self.assertEqual({r["benchmark"]: r["patch_tests_only_adjusted"] for r in rows if r["run_id"]},
+                         {"one": True, "two": False, "three": False})
+        self.assertEqual(ner.analyse(items)["rates"]["FPR"]["k"], 1)
+        for bad in (["r2"],            # T_reg failed
+                    ["r3"],            # not a suite_failure
+                    ["r9"],            # not a chosen run
+                    ["x-b1"]):         # a benchmark id, not a run id
+            with self.assertRaises(ValueError):
+                ner.build_items(chosen, labels, idmap, {key: bad})
+        with self.assertRaises(ValueError):  # contradicts the suite recheck adjustment
+            ner.build_items(chosen, labels, idmap, {key: ["r1"], "suite_failure_indeterminate": ["one"]})
+
+
 class OomLogTest(unittest.TestCase):
     def test_parse_json_and_text_lines(self):
         with tempfile.TemporaryDirectory() as tmp:

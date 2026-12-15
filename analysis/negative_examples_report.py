@@ -11,7 +11,8 @@ Inputs:
   --labels      docs/negative_examples/labels.json  (original id -> label record)
   --idmap       docs/negative_examples/id_map.json  (opaque id -> original id)
   --oom-log     docker events log(s): JSON lines ({{json .}}) or "<unix time> <name> oom" lines
-  --adjustments post-batch adjustments JSON: {"flake_suspect": [...], "suite_failure_indeterminate": [...]}
+  --adjustments post-batch adjustments JSON: {"flake_suspect": [...], "suite_failure_indeterminate": [...],
+                "suite_failure_patch_tests_only": [run ids]}
   --worktrees   .worktrees (for run_<id>/incomplete_summary.json)
   --json-out    optional path for the machine-readable result
 """
@@ -53,6 +54,7 @@ UNCLASSIFIED = "unclassified"  # counted as indeterminate; suspect infrastructur
 OUT_OF_FRAME = "out_of_frame"
 NOT_RUN = "not_run"  # in frame, never run (stopping rule); never imputed
 IND_SUITE_FLAKY = "ind_suite_flaky"  # suite_failure whose suite also fails at clean C-1 on recheck
+PATCH_TESTS_ONLY_KEY = "suite_failure_patch_tests_only"  # adjustments key; run ids (plan 11, deviation 6)
 TOY_BENCHMARK = "synthetic-id-swap"
 
 NEGATIVE_BUCKETS = {NEG_HALTED, NEG_WRONG, NEG_TIMEOUT}
@@ -818,6 +820,10 @@ def build_items(chosen: dict, labels: dict, idmap: dict,
     """Join runs to labels; apply the pre-registered post-batch adjustments (plan sections 6.5 and 8).
 
     adjustments = {"flake_suspect": [ids], "suite_failure_indeterminate": [ids]}, ids original or opaque.
+    "suite_failure_patch_tests_only" lists RUN ids (plan section 11, deviation 6): v3 runs whose
+    verification reset the tests to C-1 before the pre-existing suite, so a test the fix modified ran
+    in its C-1 form. A listed run must be the chosen run, a suite_failure with T_reg passed; it counts
+    as full_success (`negative_examples_suite_patch_tests.py` derives the list from test_executions).
     Every benchmark in the id map needs a label entry with a boolean in_frame, so that a benchmark
     with no run is reported as not run rather than dropped.
     """
@@ -827,10 +833,18 @@ def build_items(chosen: dict, labels: dict, idmap: dict,
         raise ValueError(f"labels lack a boolean in_frame for {len(no_frame)} benchmark(s): {no_frame[:10]}")
     adjustments = adjustments or {}
     known = set(idmap) | {meta.get("id", o) for o, meta in idmap.items()}
-    unknown_keys = set(adjustments) - {"flake_suspect", "suite_failure_indeterminate"}
+    unknown_keys = set(adjustments) - {"flake_suspect", "suite_failure_indeterminate",
+                                       PATCH_TESTS_ONLY_KEY}
     if unknown_keys:
         raise ValueError(f"adjustments: unknown key(s) {sorted(unknown_keys)}")
+    patch_only = set(adjustments.get(PATCH_TESTS_ONLY_KEY, []))
+    chosen_runs = {ev.run_id: opaque for opaque, (ev, _cls, _n) in chosen.items()}
+    not_chosen = sorted(patch_only - set(chosen_runs))
+    if not_chosen:
+        raise ValueError(f"adjustments {PATCH_TESTS_ONLY_KEY}: run id(s) not among the chosen runs {not_chosen}")
     for key, ids in adjustments.items():
+        if key == PATCH_TESTS_ONLY_KEY:
+            continue
         unknown = sorted(set(ids) - known)
         if unknown:
             raise ValueError(f"adjustments {key}: unknown benchmark id(s) {unknown}")
@@ -843,6 +857,16 @@ def build_items(chosen: dict, labels: dict, idmap: dict,
         bucket, predicted, reason = cls.bucket, cls.predicted, cls.reason
         if lab.get("in_frame") is False:
             bucket, predicted = OUT_OF_FRAME, None
+        elif ev.run_id in patch_only:
+            if cls.tag != "suite_failure" or ev.reg_test_passed != 1:
+                raise ValueError(f"adjustments {PATCH_TESTS_ONLY_KEY}: run {ev.run_id} is not a suite_failure "
+                                 f"with T_reg passed (bucket {cls.bucket}, tag {cls.tag}, "
+                                 f"reg_test_passed {ev.reg_test_passed})")
+            if orig in suite_ind or opaque in suite_ind:
+                raise ValueError(f"adjustments: {orig} is both {PATCH_TESTS_ONLY_KEY} and suite_failure_indeterminate")
+            bucket, predicted = POS, "positive"
+            reason = ("suite_failure whose only failing pre-existing-suite tests are tests the test patch adds "
+                      "or modifies (v3 verification ran them in their C-1 form): counted as full_success")
         elif (orig in suite_ind or opaque in suite_ind) and cls.tag == "suite_failure":
             bucket, predicted = IND_SUITE_FLAKY, None
             reason = "suite_failure; the same suite tests fail at clean C-1 on recheck"
@@ -852,7 +876,7 @@ def build_items(chosen: dict, labels: dict, idmap: dict,
         item.run_id = ev.run_id
         items.append(item)
         rows.append({"opaque_id": opaque, "benchmark": orig, "run_id": ev.run_id, "batch_id": ev.batch_id,
-                     "runs_in_batch": nruns,
+                     "runs_in_batch": nruns, "patch_tests_only_adjusted": ev.run_id in patch_only,
                      "status": ev.status, "verdict": ev.verdict, "bucket": bucket, "tag": cls.tag,
                      "predicted": predicted, "failing_stage": cls.failing_stage, "reason": reason,
                      "label": item.label, "p_fit": item.p_fit, "stratum": item.stratum,
@@ -1294,7 +1318,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--labels", required=True)
     ap.add_argument("--idmap", required=True)
     ap.add_argument("--oom-log", action="append", default=[], help="docker events log (repeatable)")
-    ap.add_argument("--adjustments", help="post-batch adjustments JSON (flake_suspect, suite_failure_indeterminate)")
+    ap.add_argument("--adjustments", help="post-batch adjustments JSON (flake_suspect, suite_failure_indeterminate, suite_failure_patch_tests_only)")
     ap.add_argument("--build-timeout-ms", type=int, default=DEFAULT_BUILD_TIMEOUT_MS)
     ap.add_argument("--worktrees", default=".worktrees")
     ap.add_argument("--subtypes", help="output of negative_examples_subtypes.py (after the audit)")
