@@ -358,18 +358,240 @@ class GradleBuildRunner(
         // namespaces and would otherwise contend on /gradle-home/daemon and
         // journal locks; host builds still reuse a short-lived daemon.
         val daemonArg = if (backend is DockerBackend) "--no-daemon" else "-Dorg.gradle.daemon.idletimeout=180000"
-        val spec = ExecSpec(
-            command = args + cacheArgs + daemonArg + extraGradleArgs + backendArgs,
-            cwd = worktreeDir.absoluteFile,
-            environment = env,
-            mounts = buildMounts(worktreeDir, args, env, writableDirs),
-        )
-        backend.run(spec, timeoutSeconds)
+        val fullCommand = args + cacheArgs + daemonArg + extraGradleArgs + backendArgs
+        if (backend is DockerBackend) {
+            val mapped = buildDockerExecSpec(worktreeDir, fullCommand, env, writableDirs)
+            val raw = backend.run(mapped.spec, timeoutSeconds)
+            raw.copy(
+                stdout = remapContainerPaths(raw.stdout, mapped.containerToHost),
+                stderr = remapContainerPaths(raw.stderr, mapped.containerToHost),
+            )
+        } else {
+            val spec = ExecSpec(
+                command = fullCommand,
+                cwd = worktreeDir.absoluteFile,
+                environment = env,
+                mounts = buildMounts(worktreeDir, args, env, writableDirs),
+            )
+            backend.run(spec, timeoutSeconds)
+        }
     } }
 }
 
+internal const val DOCKER_BUILD_WORKSPACE = "/workspace"
+internal const val DOCKER_BUILD_HARNESS_ROOT = "/lltas-harness"
+
 /** Environment variables that name harness files a build reads (single paths). */
 private val HARNESS_PATH_VARIABLES = listOf("CHECKERFRAMEWORK_HOME", "CUSTOM_QUAL_JAR_PATH")
+
+internal data class DockerBuildSpec(
+    val spec: ExecSpec,
+    val containerToHost: List<Pair<String, String>>,
+)
+
+/**
+ * Translates a Gradle invocation into space-free container paths for Docker
+ * builds: [worktreeDir] is mounted at [DOCKER_BUILD_WORKSPACE] (with `--workdir`
+ * set to it), `--init-script` and harness path variables are mounted under
+ * [DOCKER_BUILD_HARNESS_ROOT], and `Git.externalGitDirs(worktreeDir)` stay at
+ * their original paths so the worktree's `.git` `gitdir:` pointer resolves.
+ */
+internal fun buildDockerExecSpec(
+    worktreeDir: File,
+    command: List<String>,
+    env: Map<String, String>,
+    writableDirs: List<File> = emptyList(),
+): DockerBuildSpec {
+    val hostWorktreeFile = worktreeDir.absoluteFile
+    val hostWorktreePath = hostWorktreeFile.toPath().normalize()
+    val canonicalWorktreePath = runCatching { worktreeDir.canonicalFile.toPath() }.getOrNull()
+
+    val mounts = mutableListOf<Mount>()
+    mounts += Mount(hostWorktreePath.toFile(), readOnly = false, target = DOCKER_BUILD_WORKSPACE)
+    Git.externalGitDirs(worktreeDir).forEach { mounts += Mount(it, readOnly = true) }
+
+    val roMounts = linkedMapOf<java.nio.file.Path, String>()
+    val rwMounts = linkedMapOf<java.nio.file.Path, String>()
+    val usedTargets = mutableSetOf(DOCKER_BUILD_WORKSPACE)
+    val containerToHost = mutableListOf(DOCKER_BUILD_WORKSPACE to worktreeDir.absolutePath)
+
+    fun uniqueTarget(base: String): String {
+        if (usedTargets.add(base)) return base
+        var suffix = 2
+        while (!usedTargets.add("$base-$suffix")) suffix++
+        return "$base-$suffix"
+    }
+
+    fun mountReadOnly(hostFile: File, subdir: String, preserveName: Boolean): String {
+        val abs = hostFile.absoluteFile
+        val norm = abs.toPath().normalize()
+        roMounts[norm]?.let { return it }
+        val candidate = if (preserveName) {
+            "$DOCKER_BUILD_HARNESS_ROOT/$subdir/${sanitizeContainerSegment(norm.fileName?.toString().orEmpty())}"
+        } else {
+            "$DOCKER_BUILD_HARNESS_ROOT/$subdir"
+        }
+        val target = uniqueTarget(candidate)
+        roMounts[norm] = target
+        mounts += Mount(norm.toFile(), readOnly = true, target = target)
+        containerToHost += target to abs.path
+        return target
+    }
+
+    var writableIdx = 0
+    writableDirs.forEach { dir ->
+        val abs = dir.absoluteFile
+        val norm = abs.toPath().normalize()
+        if (norm == hostWorktreePath) return@forEach
+        if (norm !in rwMounts) {
+            val target = uniqueTarget("$DOCKER_BUILD_HARNESS_ROOT/writable-${writableIdx++}")
+            rwMounts[norm] = target
+            mounts += Mount(norm.toFile(), readOnly = false, target = target)
+            containerToHost += target to abs.path
+        }
+    }
+
+    var initIdx = 0
+    val rewrittenCommand = mutableListOf<String>()
+    var i = 0
+    while (i < command.size) {
+        val arg = command[i]
+        when {
+            arg == "--init-script" && i + 1 < command.size -> {
+                val rawPath = command[i + 1]
+                rewrittenCommand += arg
+                rewrittenCommand += if (rawPath.isNotBlank()) {
+                    mountReadOnly(File(rawPath), "init-${initIdx++}", preserveName = true)
+                } else {
+                    rawPath
+                }
+                i += 2
+            }
+            arg.startsWith("--init-script=") -> {
+                val rawPath = arg.removePrefix("--init-script=")
+                val mapped = if (rawPath.isNotBlank()) {
+                    mountReadOnly(File(rawPath), "init-${initIdx++}", preserveName = true)
+                } else {
+                    rawPath
+                }
+                rewrittenCommand += "--init-script=$mapped"
+                i += 1
+            }
+            else -> {
+                rewrittenCommand += arg
+                i += 1
+            }
+        }
+    }
+
+    val hostToContainerPrefixes: List<Pair<java.nio.file.Path, String>> = buildList {
+        rwMounts.forEach { (hostPath, target) -> add(hostPath to target) }
+        add(hostWorktreePath to DOCKER_BUILD_WORKSPACE)
+        if (canonicalWorktreePath != null && canonicalWorktreePath != hostWorktreePath) {
+            add(canonicalWorktreePath to DOCKER_BUILD_WORKSPACE)
+        }
+    }.sortedByDescending { it.first.toString().length }
+
+    fun rewriteHostPathIfMapped(value: String): String {
+        if (!value.startsWith("/")) return value
+        val norm = runCatching { File(value).toPath().normalize() }.getOrNull() ?: return value
+        val (prefix, containerPrefix) = hostToContainerPrefixes.firstOrNull { (prefix, _) ->
+            norm.startsWith(prefix)
+        } ?: return value
+        val rel = prefix.relativize(norm).toString().replace('\\', '/')
+        return if (rel.isEmpty()) containerPrefix else "$containerPrefix/$rel"
+    }
+
+    var cpIdx = 0
+    var stubIdx = 0
+    val rewrittenEnv = linkedMapOf<String, String>()
+    env.forEach { (key, value) ->
+        rewrittenEnv[key] = when (key) {
+            "CHECKERFRAMEWORK_HOME" ->
+                if (value.isBlank()) value else mountReadOnly(File(value), "checker-framework", preserveName = false)
+            "CUSTOM_QUAL_JAR_PATH" ->
+                if (value.isBlank()) value else mountReadOnly(File(value), "quals", preserveName = true)
+            "CF_EXTRA_CLASSPATH" ->
+                value.split(File.pathSeparator)
+                    .filter { it.isNotBlank() }
+                    .joinToString(File.pathSeparator) { entry ->
+                        mountReadOnly(File(entry), "classpath-${cpIdx++}", preserveName = true)
+                    }
+            "CF_ASTUBS" ->
+                value.split(File.pathSeparator)
+                    .filter { it.isNotBlank() }
+                    .joinToString(File.pathSeparator) { entry ->
+                        mountReadOnly(File(entry), "astubs-${stubIdx++}", preserveName = true)
+                    }
+            else -> rewriteHostPathIfMapped(value)
+        }
+    }
+
+    val spec = ExecSpec(
+        command = rewrittenCommand,
+        cwd = hostWorktreeFile,
+        environment = rewrittenEnv,
+        mounts = mounts,
+        container = pipeline.ports.ContainerOptions(workdir = DOCKER_BUILD_WORKSPACE),
+    )
+    return DockerBuildSpec(spec = spec, containerToHost = containerToHost)
+}
+
+private fun sanitizeContainerSegment(name: String): String {
+    val cleaned = name.map { ch ->
+        if (ch.isLetterOrDigit() || ch == '.' || ch == '_' || ch == '-') ch else '_'
+    }.joinToString("").trim('.')
+    return cleaned.ifEmpty { "item" }
+}
+
+private fun isPathTokenChar(ch: Char): Boolean =
+    ch.isLetterOrDigit() || ch == '_' || ch == '-' || ch == '.'
+
+private fun isContainerPathBoundary(text: String, start: Int, end: Int): Boolean {
+    if (start > 0) {
+        val prev = text[start - 1]
+        if (isPathTokenChar(prev)) return false
+        // Reject `/foo/workspace` (nested dir), but allow `file:///workspace`.
+        if (prev == '/' && !(start >= 2 && text[start - 2] == '/')) return false
+    }
+    if (end < text.length) {
+        val next = text[end]
+        if (next != '/' && isPathTokenChar(next)) return false
+    }
+    return true
+}
+
+/**
+ * Rewrites container path prefixes (such as `/workspace/...` and
+ * `/lltas-harness/...`) in tool output back to their host paths so diagnostic
+ * normalization, relative-path resolution, and logs behave identically to local
+ * builds.
+ */
+internal fun remapContainerPaths(text: String, containerToHost: List<Pair<String, String>>): String {
+    if (text.isEmpty() || containerToHost.isEmpty()) return text
+    val sorted = containerToHost.sortedByDescending { it.first.length }
+    val out = StringBuilder(text.length)
+    var i = 0
+    while (i < text.length) {
+        val slash = text.indexOf('/', i)
+        if (slash < 0) {
+            out.append(text, i, text.length)
+            break
+        }
+        out.append(text, i, slash)
+        val match = sorted.firstOrNull { (prefix, _) ->
+            text.startsWith(prefix, startIndex = slash) && isContainerPathBoundary(text, slash, slash + prefix.length)
+        }
+        if (match != null) {
+            out.append(match.second)
+            i = slash + match.first.length
+        } else {
+            out.append('/')
+            i = slash + 1
+        }
+    }
+    return out.toString()
+}
 
 /**
  * What a build container sees (plan section 3.2): the worktree, writable; the

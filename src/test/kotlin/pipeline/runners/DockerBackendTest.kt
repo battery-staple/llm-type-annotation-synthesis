@@ -15,6 +15,7 @@ import pipeline.ports.Mount
 import pipeline.stages.CheckerCategory
 import pipeline.stages.CheckerConfig
 import pipeline.stages.Fqcn
+import pipeline.stages.GuardrailsMode
 import pipeline.util.FileOps
 import pipeline.util.Git
 
@@ -264,19 +265,181 @@ class DockerBackendTest {
             assertTrue("JAVA_HOME=/opt/java/25" in envs, "runtime_jdk selects the image JDK: $envs")
             assertTrue("GRADLE_USER_HOME=/gradle-home" in envs, "$envs")
             assertFalse(envs.any { it.contains("/host/") }, "host JAVA_HOME / GRADLE_USER_HOME must not reach the container: $envs")
-            assertTrue("CUSTOM_QUAL_JAR_PATH=${jar.absolutePath}" in envs, "harness paths are same-path: $envs")
+            assertTrue("CUSTOM_QUAL_JAR_PATH=/lltas-harness/quals/custom_quals.jar" in envs, "harness jar uses container path: $envs")
+            assertTrue("CHECKERFRAMEWORK_HOME=/lltas-harness/checker-framework" in envs, "CF home uses container path: $envs")
+            assertEquals("/workspace", args[args.indexOf("--workdir") + 1])
 
             val mounts = args.withIndex().filter { it.value == "--mount" }.map { args[it.index + 1] }
-            assertTrue("type=bind,source=${worktree.absolutePath},target=${worktree.absolutePath}" in mounts, "$mounts")
-            assertTrue("type=bind,source=${jar.absolutePath},target=${jar.absolutePath},readonly" in mounts, "$mounts")
-            assertTrue("type=bind,source=${cfHome.absolutePath},target=${cfHome.absolutePath},readonly" in mounts, "$mounts")
+            assertTrue("type=bind,source=${worktree.absolutePath},target=/workspace" in mounts, "$mounts")
+            assertTrue("type=bind,source=${jar.absolutePath},target=/lltas-harness/quals/custom_quals.jar,readonly" in mounts, "$mounts")
+            assertTrue("type=bind,source=${cfHome.absolutePath},target=/lltas-harness/checker-framework,readonly" in mounts, "$mounts")
             val initScript = root.resolve("run/.pipeline-init/checker.init.gradle").absolutePath
-            assertTrue("type=bind,source=$initScript,target=$initScript,readonly" in mounts, "$mounts")
+            assertTrue("type=bind,source=$initScript,target=/lltas-harness/init-0/checker.init.gradle,readonly" in mounts, "$mounts")
             assertFalse(mounts.any { it.contains("source=${root.resolve("cache").absolutePath},") }, "only the jar, not its directory: $mounts")
+
+            val initArgIndex = args.indexOf("--init-script")
+            assertTrue(initArgIndex >= 0, "expected --init-script in $args")
+            assertEquals("/lltas-harness/init-0/checker.init.gradle", args[initArgIndex + 1])
 
             assertTrue("-Porg.gradle.java.installations.auto-download=false" in args, "$args")
             assertTrue("-Porg.gradle.java.installations.auto-detect=false" in args, "$args")
             assertTrue("-Porg.gradle.java.installations.paths=/opt/java/8,/opt/java/21,/opt/java/25" in args, "$args")
+        } finally {
+            FileOps.deleteRecursively(root)
+        }
+    }
+
+    @Test
+    fun `spaces in worktree and harness paths are hidden from Gradle inside docker while external git dirs stay at host paths`() = runBlocking {
+        val root = tempDir("docker-spaces").canonicalFile
+        try {
+            val spacedBase = root.resolve("CS 6158/project dir").apply { mkdirs() }
+            val fake = FakeDocker(root.resolve("bin"))
+
+            val seed = root.resolve("seed").apply { mkdirs(); resolve("A.java").writeText("class A {}") }
+            fun git(dir: File, vararg args: String) = Git.requireOk(Git.run(dir, *args), args.joinToString(" "))
+            git(seed, "init", "-q")
+            git(seed, "add", ".")
+            git(seed, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "c")
+            val mirror = spacedBase.resolve("eval-repos/repo.git")
+            git(root, "clone", "-q", "--mirror", seed.path, mirror.path)
+            val worktree = spacedBase.resolve(".worktrees/run 1/repo")
+            git(mirror, "worktree", "add", "-q", "--detach", worktree.path, "HEAD")
+
+            val cfHome = spacedBase.resolve("vendor/checker framework").apply { mkdirs() }
+            val jar = spacedBase.resolve("cache dir/my quals.jar").apply { parentFile.mkdirs(); writeText("jar") }
+            val extraJar1 = spacedBase.resolve("extra libs/dep one.jar").apply { parentFile.mkdirs(); writeText("j1") }
+            val extraJar2 = spacedBase.resolve("extra libs/dep two.jar").apply { parentFile.mkdirs(); writeText("j2") }
+            val stub1 = spacedBase.resolve("stub dir/first stub.astub").apply { parentFile.mkdirs(); writeText("") }
+            val stub2 = spacedBase.resolve("stub dir/second.astub").apply { parentFile.mkdirs(); writeText("") }
+            val probeInit = spacedBase.resolve("preflight harness/probe.init.gradle").apply { parentFile.mkdirs(); writeText("") }
+            val writableDir = probeInit.parentFile
+            val reportFile = writableDir.resolve("probe-report.json")
+
+            val config = ProjectConfig().let {
+                it.copy(environment = it.environment.copy(checkerFrameworkHome = cfHome.path))
+            }
+            val runner = GradleBuildRunner(
+                config, BuildSection(runtimeJdk = "21"), "17", "17",
+                backend = DockerBackend(image, "6g", 4.0, docker = fake.executable.path, owner = ContainerOwner(8, "t", "scope")),
+            )
+
+            // Also verify buildDockerExecSpec handles CF_EXTRA_CLASSPATH and CF_ASTUBS together.
+            val envWithAll = runner.checkerEnv(
+                processor = "org.example.Checker",
+                quals = listOf(Fqcn("q.Top")),
+                checkerCategory = CheckerCategory.CUSTOM_QUALIFIER_HIERARCHY,
+                guardrailsMode = GuardrailsMode.LENIENT,
+                customQualsJar = jar,
+                extraClasspath = listOf(extraJar1, extraJar2),
+                astubs = listOf(stub1, stub2),
+            ) + mapOf(
+                "LLTAS_PREFLIGHT_REPORT" to reportFile.absolutePath,
+                "LLTAS_PREFLIGHT_PROJECT" to ":",
+            )
+            val built = buildDockerExecSpec(
+                worktreeDir = worktree,
+                command = listOf("./gradlew", ":help", "--init-script", probeInit.absolutePath),
+                env = envWithAll,
+                writableDirs = listOf(writableDir),
+            )
+            val fullArgs = DockerBackend(image, "6g", 4.0, docker = "docker", owner = ContainerOwner(8, "t", "scope"))
+                .runArgs(built.spec, "n")
+
+            assertEquals("/workspace", fullArgs[fullArgs.indexOf("--workdir") + 1])
+            val mounts = fullArgs.withIndex().filter { it.value == "--mount" }.map { fullArgs[it.index + 1] }
+            assertTrue("type=bind,source=${worktree.absolutePath},target=/workspace" in mounts, "$mounts")
+            assertTrue("type=bind,source=${mirror.absolutePath},target=${mirror.absolutePath},readonly" in mounts, "external git dir must stay at host path: $mounts")
+            assertTrue("type=bind,source=${writableDir.absolutePath},target=/lltas-harness/writable-0" in mounts, "$mounts")
+            assertTrue("type=bind,source=${probeInit.absolutePath},target=/lltas-harness/init-0/probe.init.gradle,readonly" in mounts, "$mounts")
+
+            // Every non-git mount target must be space-free.
+            val nonGitTargets = mounts.filterNot { "source=${mirror.absolutePath}," in it }
+                .map { it.substringAfter("target=").substringBefore(",") }
+            assertTrue(nonGitTargets.all { ' ' !in it }, "expected no spaces in container mount targets: $nonGitTargets")
+
+            val envs = fullArgs.withIndex().filter { it.value == "--env" }.map { fullArgs[it.index + 1] }
+                .associate { it.substringBefore('=') to it.substringAfter('=') }
+            assertEquals("/lltas-harness/checker-framework", envs["CHECKERFRAMEWORK_HOME"])
+            assertEquals("/lltas-harness/quals/my_quals.jar", envs["CUSTOM_QUAL_JAR_PATH"])
+            assertEquals("/lltas-harness/classpath-0/dep_one.jar:/lltas-harness/classpath-1/dep_two.jar", envs["CF_EXTRA_CLASSPATH"])
+            assertEquals("/lltas-harness/astubs-0/first_stub.astub:/lltas-harness/astubs-1/second.astub", envs["CF_ASTUBS"])
+            assertEquals("/lltas-harness/writable-0/probe-report.json", envs["LLTAS_PREFLIGHT_REPORT"])
+            assertEquals(":", envs["LLTAS_PREFLIGHT_PROJECT"])
+            assertTrue(envs.values.none { ' ' in it }, "expected no spaces in container env values: $envs")
+
+            // Run via GradleBuildRunner.runTasks as well to verify end-to-end Docker execution args.
+            val checker = CheckerConfig(jar, "org.example.Checker", CheckerCategory.CUSTOM_QUALIFIER_HIERARCHY, listOf(Fqcn("q.Top")))
+            val taskResult = runner.runTasks(
+                worktreeDir = worktree,
+                tasks = listOf("help"),
+                checker = checker,
+                extraInitScripts = listOf(probeInit),
+                extraEnv = mapOf("LLTAS_PREFLIGHT_REPORT" to reportFile.absolutePath),
+                writableDirs = listOf(writableDir),
+            )
+            assertTrue(taskResult.success, taskResult.output)
+            val runCmdArgs = fake.calls().single()
+            assertEquals("/workspace", runCmdArgs[runCmdArgs.indexOf("--workdir") + 1])
+            val gradleCmdStart = runCmdArgs.indexOf(image.id) + 1
+            val gradleArgs = runCmdArgs.subList(gradleCmdStart, runCmdArgs.size)
+            assertTrue(gradleArgs.none { ' ' in it }, "Gradle args inside container must have no spaces: $gradleArgs")
+        } finally {
+            FileOps.deleteRecursively(root)
+        }
+    }
+
+    @Test
+    fun `docker build output remaps container worktree paths back to host paths for diagnostics and logs`() = runBlocking {
+        val root = tempDir("docker-remap").canonicalFile
+        try {
+            val worktree = root.resolve("CS 6158/.worktrees/run_1/wt").apply { mkdirs() }
+            val cfHome = root.resolve("CS 6158/cf").apply { mkdirs() }
+            val jar = root.resolve("CS 6158/quals.jar").apply { writeText("jar") }
+            val dockerStdout = listOf(
+                "> Task :checkerPass FAILED",
+                "/workspace/src/main/java/A.java:12: error: [argument] incompatible argument",
+                "/workspace/src/main/java/workspace/B.java:5: warning: [cast] redundant cast",
+                "file:///workspace/build/reports/tests/test/index.html",
+                "/workspace2/unrelated/C.java:3: error: [nullness] untouched",
+                "checkerPass failed with exit code 1",
+            ).joinToString("\n")
+            val fake = FakeDocker(root.resolve("bin"), runExit = 1, runStdout = dockerStdout)
+            val config = ProjectConfig().let {
+                it.copy(environment = it.environment.copy(checkerFrameworkHome = cfHome.path))
+            }
+            val runner = GradleBuildRunner(
+                config, BuildSection(runtimeJdk = "21"), "17", "17",
+                backend = DockerBackend(image, "6g", 4.0, docker = fake.executable.path, owner = ContainerOwner(11, "t", "scope")),
+            )
+
+            val checkerResult = runner.runChecker(
+                worktreeDir = worktree,
+                checkerHome = cfHome,
+                customQualsJar = jar,
+                processor = "org.example.Checker",
+                quals = listOf(Fqcn("q.Top")),
+                checkerCategory = CheckerCategory.CUSTOM_QUALIFIER_HIERARCHY,
+                guardrailsMode = GuardrailsMode.LENIENT,
+            )
+            assertTrue(checkerResult.success, "checker-reported errors must count as completed: ${checkerResult.diagnosticsLog.readText()}")
+            assertEquals(2, checkerResult.errorCount)
+            assertEquals(1, checkerResult.warningCount)
+            assertEquals(
+                listOf("src/main/java/A.java", "src/main/java/workspace/B.java", "/workspace2/unrelated/C.java"),
+                checkerResult.diagnostics.map { it.filePath },
+            )
+
+            val logText = checkerResult.diagnosticsLog.readText()
+            assertTrue("${worktree.absolutePath}/src/main/java/A.java:12: error:" in logText, logText)
+            assertTrue("${worktree.absolutePath}/src/main/java/workspace/B.java:5: warning:" in logText, logText)
+            assertTrue("file://${worktree.absolutePath}/build/reports/tests/test/index.html" in logText, logText)
+            assertTrue("/workspace2/unrelated/C.java:3: error:" in logText, logText)
+            assertFalse("/workspace/src/" in logText, "container /workspace prefix must be remapped: $logText")
+
+            // DeclarationValidity key normalization works directly on the resulting diagnostics.
+            assertEquals("src/main/java/A.java", checkerResult.diagnostics[0].key(worktree).filePath)
+            assertEquals("src/main/java/workspace/B.java", checkerResult.diagnostics[1].key(worktree).filePath)
         } finally {
             FileOps.deleteRecursively(root)
         }
@@ -354,16 +517,21 @@ class DockerBackendTest {
     }
 }
 
-/** Records each invocation's arguments (one call per file); `run` sleeps [runSeconds], prints [runStderr], exits [runExit]. */
+/** Records each invocation's arguments (one call per file); `run` sleeps [runSeconds], prints [runStdout]/[runStderr], exits [runExit]. */
 private class FakeDocker(
     dir: File,
     runSeconds: Int = 0,
     runExit: Int = 0,
+    runStdout: String = "",
     runStderr: String = "",
     /** Output of each successive `ps`; the last one repeats. */
     psOutputs: List<List<String>> = listOf(emptyList()),
 ) {
     private val log = dir.resolve("calls").apply { mkdirs() }
+    private val stdoutFile = dir.resolve("run-stdout").apply {
+        parentFile.mkdirs()
+        writeText(if (runStdout.isEmpty() || runStdout.endsWith("\n")) runStdout else "$runStdout\n")
+    }
 
     init {
         psOutputs.forEachIndexed { i, lines -> dir.resolve("ps-output-$i").writeText(lines.joinToString("") { it + "\n" }) }
@@ -378,6 +546,7 @@ private class FakeDocker(
             printf '%s\n' "${'$'}@" > "${'$'}f"
             if [ "${'$'}1" = "run" ]; then
               sleep $runSeconds
+              [ -s "${stdoutFile.absolutePath}" ] && cat "${stdoutFile.absolutePath}"
               [ -n "$runStderr" ] && echo "$runStderr" >&2
               exit $runExit
             fi
