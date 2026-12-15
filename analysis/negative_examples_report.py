@@ -55,6 +55,7 @@ OUT_OF_FRAME = "out_of_frame"
 NOT_RUN = "not_run"  # in frame, never run (stopping rule); never imputed
 IND_SUITE_FLAKY = "ind_suite_flaky"  # suite_failure whose suite also fails at clean C-1 on recheck
 PATCH_TESTS_ONLY_KEY = "suite_failure_patch_tests_only"  # adjustments key; run ids (plan 11, deviation 6)
+PATCH_TESTS_ONLY_PIPELINE = "v3"  # the --batch-pipeline label whose verification ran C-1 test sources
 TOY_BENCHMARK = "synthetic-id-swap"
 
 NEGATIVE_BUCKETS = {NEG_HALTED, NEG_WRONG, NEG_TIMEOUT}
@@ -816,7 +817,8 @@ def _item(orig: str, lab: dict, predicted: Optional[str], bucket: str, verdict: 
 
 
 def build_items(chosen: dict, labels: dict, idmap: dict,
-                adjustments: Optional[dict] = None) -> tuple[list[Item], list[dict]]:
+                adjustments: Optional[dict] = None,
+                batch_pipeline: Optional[dict[str, str]] = None) -> tuple[list[Item], list[dict]]:
     """Join runs to labels; apply the pre-registered post-batch adjustments (plan sections 6.5 and 8).
 
     adjustments = {"flake_suspect": [ids], "suite_failure_indeterminate": [ids]}, ids original or opaque.
@@ -824,6 +826,8 @@ def build_items(chosen: dict, labels: dict, idmap: dict,
     verification reset the tests to C-1 before the pre-existing suite, so a test the fix modified ran
     in its C-1 form. A listed run must be the chosen run, a suite_failure with T_reg passed; it counts
     as full_success (`negative_examples_suite_patch_tests.py` derives the list from test_executions).
+    Its batch must carry the --batch-pipeline label PATCH_TESTS_ONLY_PIPELINE: earlier versions ran
+    the patched tests, so a failure there is genuine.
     Every benchmark in the id map needs a label entry with a boolean in_frame, so that a benchmark
     with no run is reported as not run rather than dropped.
     """
@@ -842,6 +846,12 @@ def build_items(chosen: dict, labels: dict, idmap: dict,
     not_chosen = sorted(patch_only - set(chosen_runs))
     if not_chosen:
         raise ValueError(f"adjustments {PATCH_TESTS_ONLY_KEY}: run id(s) not among the chosen runs {not_chosen}")
+    batch_of = {ev.run_id: ev.batch_id for ev, _cls, _n in chosen.values()}
+    wrong_version = sorted(r for r in patch_only
+                           if (batch_pipeline or {}).get(batch_of[r]) != PATCH_TESTS_ONLY_PIPELINE)
+    if wrong_version:
+        raise ValueError(f"adjustments {PATCH_TESTS_ONLY_KEY}: run(s) {wrong_version} are not from a batch "
+                         f"labelled {PATCH_TESTS_ONLY_PIPELINE!r} with --batch-pipeline")
     for key, ids in adjustments.items():
         if key == PATCH_TESTS_ONLY_KEY:
             continue
@@ -1355,7 +1365,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     labels = json.loads(Path(args.labels).read_text(encoding="utf-8"))
     idmap = json.loads(Path(args.idmap).read_text(encoding="utf-8"))
     adjustments = json.loads(Path(args.adjustments).read_text(encoding="utf-8")) if args.adjustments else None
-    items, rows = build_items(chosen, labels, idmap, adjustments)
+    try:
+        items, rows = build_items(chosen, labels, idmap, adjustments, batch_pipeline)
+    except ValueError as e:
+        raise SystemExit(f"adjustments: {e}")
     if args.subtypes:
         subtypes = json.loads(Path(args.subtypes).read_text(encoding="utf-8"))["subtypes"]
         for it, row in zip(items, rows):

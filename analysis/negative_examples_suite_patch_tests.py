@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""List v3 suite_failure runs whose only failing suite tests are tests the test patch touches.
+"""List v3 suite_failure runs whose only failing suite tests are test methods the test patch changes.
 
 Plan section 11, deviation 6. From 41af6f7 on, verification resets the worktree to C-1 plus the
 annotation and repair patches before the pre-existing suite, and no longer excludes T_reg or the
@@ -9,22 +9,24 @@ repair can fail it. Older pipeline versions ran the patched tests and excluded T
 patch-added tests by name.
 
 A run qualifies when it is a suite_failure with T_reg passed, and every failing pre-existing-suite
-test (test_executions of its last `pre_existing_suite` test run) is T_reg or a method whose
-declaration span (its annotations included, so changed @CsvSource rows count) contains a line the
-run's own test_patch.diff / test_support.diff adds or removes. The patches are read from the triage
-stage bundle the run used (.cache/stages/triage/<cas_key>/), C-1 file contents from the benchmark
-repo at parent_hash.
+test (test_executions of the test run the verdict view uses) is a method that the run's own
+test_patch.diff / test_support.diff changes: the method, keyed by its (nested) class and name,
+has different text in C-1 and in C, ignoring comments and whitespace, with its annotations (a
+changed @CsvSource row counts). T_reg is excused only by the same rule. The patches come from the
+triage stage bundle the run used (.cache/stages/triage/<cas_key>/), C-1 file contents from the
+benchmark repo at parent_hash.
 
-Not excused (listed for review instead): a failing method that is not found in its class's file
-(inherited, generated, or a display name that is not a method name), and a method whose behaviour
-changed only through a patched helper it calls.
+Never excused (listed for review instead): a failing method not found in its own class's file
+(inherited, generated), a display name that is not `name`, `name(...)` or `name(...)[i]`, and a
+method whose behaviour changed only through a patched helper it calls. The details list every
+excused test with its failure message for a manual check before the list is used.
 
-Usage (read-only; only when no pipeline process runs):
+Usage (read-only; only when no pipeline process runs; exactly one v3 batch):
   negative_examples_suite_patch_tests.py --db data/pipeline.db --batch <v3 batch id> \
       --benchmarks benchmarks.yaml --idmap docs/negative_examples/id_map.json \
       --cache .cache/stages --out logs/.../suite_patch_tests.json
-Writes {"suite_failure_patch_tests_only": [run ids], "details": {...}}; the first key is the
-report's --adjustments key, merged by hand with any other adjustments.
+Writes {"suite_failure_patch_tests_only": [run ids], "batch": id, "details": {...}}; the first
+key is the report's --adjustments key (the report accepts it only for batches labelled v3).
 """
 from __future__ import annotations
 
@@ -34,30 +36,58 @@ import re
 import sqlite3
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import Callable, Optional
 
 KEY = "suite_failure_patch_tests_only"
-FAILED = ("FAILED", "ERROR", "failed", "error")
+FAILED = ("FAILED", "ERROR")  # TelemetryProjector writes TestStatus.name
 
 HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 METHOD_RE = re.compile(
-    r"^[ \t]*(?:@[\w$.]+(?:\([^()\n]*\))?[ \t]+)*(?:(?:public|protected|private|static|final|synchronized|abstract|default|native|strictfp)\s+)*"
+    r"^[ \t]*(?:@[\w$.]+(?:\([^()\n]*\))?[ \t]+)*"
+    r"(?:(?:public|protected|private|static|final|synchronized|abstract|default|native|strictfp)\s+)*"
     r"(?:<[^>]*>\s*)?[\w$.\[\]<>?, ]+?\s+([A-Za-z_$][\w$]*)\s*\([^;{}]*\)\s*(?:throws\s+[\w$., ]+)?\s*\{",
     re.MULTILINE)
+CLASS_RE = re.compile(r"\b(?:class|interface|enum|record)\s+([A-Za-z_$][\w$]*)[^;{]*\{")
 CONTROL = {"if", "for", "while", "switch", "catch", "synchronized", "return", "new", "else", "try", "do"}
+ANNOTATION_LINE_RE = re.compile(r"^(?:@[\w$.]+\s*)+(?:\(.*)?$")
+PACKAGE_RE = re.compile(r"^\s*package\s+([\w.]+)\s*;", re.MULTILINE)
+DISPLAY_RE = re.compile(r"^([A-Za-z_$][\w$]*)(?:\([^()]*\))?(?:\[[^\]]*\])?$")
 
 
 # --- unified diff -----------------------------------------------------------------------------
 
+def _lines(text: str) -> list[str]:
+    """Split on \\n only (not form feed or other separators splitlines() knows); drop a CR."""
+    out = text.split("\n")
+    if out and out[-1] == "":
+        out.pop()
+    return [l[:-1] if l.endswith("\r") else l for l in out]
+
+
 def parse_patch(text: str) -> dict[str, dict]:
     """{path: {"old_path", "new_path", "hunks": [(old_start, [lines])], "new_file", "deleted"}}.
 
-    Keyed by the new path (the old path for a deletion). Lines keep their ' ', '+', '-' prefix.
+    Keyed by the new path (the old path for a deletion). Hunk bodies are read by the line counts in
+    the hunk header, so a content line that starts with `--- ` or `+++ ` is not taken for a header.
     """
     files: dict[str, dict] = {}
     cur = None
-    for line in text.splitlines():
+    old_left = new_left = 0
+    for line in _lines(text):
+        if old_left > 0 or new_left > 0:
+            tag = line[:1] if line else " "
+            if tag == "\\":
+                continue  # "\ No newline at end of file"
+            if tag not in " +-":
+                raise ValueError(f"malformed hunk line {line!r}")
+            cur["hunks"][-1][1].append(tag + line[1:])
+            if tag in " -":
+                old_left -= 1
+            if tag in " +":
+                new_left -= 1
+            continue
         if line.startswith("diff --git "):
             cur = {"old_path": None, "new_path": None, "hunks": [], "new_file": False, "deleted": False}
             m = re.match(r"diff --git a/(.*) b/(.*)$", line)
@@ -85,26 +115,19 @@ def parse_patch(text: str) -> dict[str, dict]:
             m = HUNK_RE.match(line)
             if m:
                 cur["hunks"].append((int(m.group(1)), []))
-        elif cur["hunks"] and line[:1] in (" ", "+", "-"):
-            cur["hunks"][-1][1].append(line)
-        elif cur["hunks"] and line == "":
-            cur["hunks"][-1][1].append(" ")
+                old_left = int(m.group(2)) if m.group(2) is not None else 1
+                new_left = int(m.group(4)) if m.group(4) is not None else 1
     return files
 
 
-def apply_file(old_text: str, entry: dict) -> tuple[str, set[int], set[int], set[int]]:
-    """(new text, removed old lines, added new lines, insertion points); line numbers are 1-based.
-
-    An insertion point p means lines were added between old lines p-1 and p.
-    """
-    old = old_text.splitlines()
+def apply_file(old_text: str, entry: dict) -> str:
+    """The new file text; raises ValueError when a context or removed line does not match."""
+    old = _lines(old_text)
     new: list[str] = []
-    changed_old: set[int] = set()
-    changed_new: set[int] = set()
-    inserted: set[int] = set()
     pos = 1  # next old line to copy
     for start, lines in entry["hunks"]:
-        start = max(start, 1) if lines and any(l[0] in " -" for l in lines) else start + 1
+        has_old = any(l[0] in " -" for l in lines)
+        start = start if has_old else start + 1  # "-N,0": insert after old line N
         while pos < start:
             new.append(old[pos - 1])
             pos += 1
@@ -114,26 +137,19 @@ def apply_file(old_text: str, entry: dict) -> tuple[str, set[int], set[int], set
                 have = old[pos - 1] if pos - 1 < len(old) else None
                 if have is None or have.rstrip() != body.rstrip():
                     raise ValueError(f"patch does not apply at old line {pos}: expected {body!r}, found {have!r}")
-            if tag == " ":
-                new.append(old[pos - 1])
-                pos += 1
-            elif tag == "-":
-                changed_old.add(pos)
+                if tag == " ":
+                    new.append(have)
                 pos += 1
             else:
                 new.append(body)
-                changed_new.add(len(new))
-                inserted.add(pos)
-    while pos <= len(old):
-        new.append(old[pos - 1])
-        pos += 1
-    return "\n".join(new) + ("\n" if new else ""), changed_old, changed_new, inserted
+    new.extend(old[pos - 1:])
+    return "\n".join(new) + ("\n" if new else "")
 
 
-# --- Java method spans ----------------------------------------------------------------------
+# --- Java source --------------------------------------------------------------------------------
 
-def _strip_literals(text: str) -> str:
-    """Blank string/char literals and comments, keeping offsets and newlines."""
+def _scan(text: str, keep_strings: bool) -> str:
+    """Blank comments (and, unless keep_strings, string/char literal contents); offsets and newlines kept."""
     out = list(text)
     i, n = 0, len(text)
     while i < n:
@@ -154,99 +170,119 @@ def _strip_literals(text: str) -> str:
         elif text.startswith('"""', i):
             j = text.find('"""', i + 3)
             j = n if j < 0 else j + 3
-            for k in range(i + 3, max(i + 3, j - 3)):
-                if out[k] != "\n":
-                    out[k] = " "
+            if not keep_strings:
+                for k in range(i + 3, max(i + 3, j - 3)):
+                    if out[k] != "\n":
+                        out[k] = " "
             i = j
         elif c in "\"'":
             j = i + 1
             while j < n and text[j] != c and text[j] != "\n":
                 j += 2 if text[j] == "\\" else 1
-            for k in range(i + 1, min(j, n)):
-                out[k] = " "
+            if not keep_strings:
+                for k in range(i + 1, min(j, n)):
+                    out[k] = " "
             i = j + 1
         else:
             i += 1
     return "".join(out)
 
 
-def method_spans(text: str) -> list[tuple[str, int, int]]:
-    """[(name, first line, last line)] for every method/constructor with a body, 1-based, inclusive.
+def _matching_brace(clean: str, open_at: int) -> int:
+    depth = 0
+    for j in range(open_at, len(clean)):
+        if clean[j] == "{":
+            depth += 1
+        elif clean[j] == "}":
+            depth -= 1
+            if depth == 0:
+                return j
+    return len(clean) - 1
 
-    The span starts at the first annotation of the declaration when only annotations (and blank or
-    comment lines) separate it from the header, so a changed annotation argument (a @CsvSource row,
-    say) counts as a change to that method.
+
+def _annotation_start(lines: list[str], header_line: int) -> int:
+    """First line of the annotations directly above a declaration header (1-based)."""
+    k, paren, candidate = header_line - 1, 0, header_line
+    while k >= 1:
+        s = lines[k - 1].strip()
+        paren += s.count(")") - s.count("(")
+        if paren > 0:  # inside a multi-line annotation argument list
+            k -= 1
+            continue
+        if s == "":
+            k -= 1
+            continue
+        outside = s
+        while True:  # drop balanced (...) groups: annotation arguments
+            stripped = re.sub(r"\([^()]*\)", "", outside)
+            if stripped == outside:
+                break
+            outside = stripped
+        if ANNOTATION_LINE_RE.match(outside):
+            candidate = k
+            k -= 1
+            continue
+        break
+    return candidate
+
+
+def methods(text: str) -> dict[tuple[str, str], list[str]]:
+    """{(class path, method name): [normalized declaration text, ...]} for methods with a body.
+
+    The class path is the chain of named classes from the top-level one, joined by `$`
+    (Outer$Inner), as in JUnit report class names. A method declared inside another method's body
+    (an anonymous or local class) is not listed: its text is part of the enclosing method. The
+    text runs from the declaration's first annotation to its closing brace, with comments removed
+    and whitespace outside string literals dropped.
     """
-    clean = _strip_literals(text)
-    line_of = [0] * (len(clean) + 1)
-    ln = 1
+    clean = _scan(text, keep_strings=False)
+    no_comments = _scan(text, keep_strings=True)
+    starts = [0]
     for i, ch in enumerate(clean):
-        line_of[i] = ln
         if ch == "\n":
-            ln += 1
-    line_of[len(clean)] = ln
+            starts.append(i + 1)
+    line_of = lambda off: next(i for i in range(len(starts) - 1, -1, -1) if starts[i] <= off) + 1
     lines = clean.split("\n")
-    spans = []
+    classes = []  # (name, body start, body end)
+    for m in CLASS_RE.finditer(clean):
+        brace = m.end() - 1
+        classes.append((m.group(1), brace, _matching_brace(clean, brace)))
+    found = []
     for m in METHOD_RE.finditer(clean):
         name = m.group(1)
         if name in CONTROL:
             continue
         brace = m.end() - 1
-        depth, j = 0, brace
-        while j < len(clean):
-            if clean[j] == "{":
-                depth += 1
-            elif clean[j] == "}":
-                depth -= 1
-                if depth == 0:
-                    break
-            j += 1
-        header_line = line_of[m.start() + len(m.group(0)) - len(m.group(0).lstrip())]
-        start = header_line
-        # walk up over the declaration's annotations (balanced parentheses, possibly multi-line)
-        k = header_line - 1
-        paren = 0
-        candidate = header_line
-        while k >= 1:
-            s = lines[k - 1].strip()
-            was_inside = paren > 0
-            paren += s.count(")") - s.count("(")
-            if paren > 0:
-                k -= 1
-                continue
-            outside = s
-            while True:  # drop balanced (...) groups: an annotation's arguments
-                stripped = re.sub(r"\([^()]*\)", "", outside)
-                if stripped == outside:
-                    break
-                outside = stripped
-            # a single-line annotation has no braces or semicolon outside its arguments; the opener
-            # of a multi-line one (`@CsvSource({`) closes the parentheses counted above
-            if s.startswith("@") and (was_inside or not re.search(r"[{};]", outside)):
-                candidate = k
-                k -= 1
-                continue
-            if s == "":
-                k -= 1
-                continue
-            break
-        start = candidate
-        spans.append((name, start, line_of[min(j, len(clean))]))
-    return spans
+        end = _matching_brace(clean, brace)
+        header = m.start() + len(m.group(0)) - len(m.group(0).lstrip())
+        found.append((name, header, brace, end))
+    out: dict[tuple[str, str], list[str]] = {}
+    for name, header, brace, end in found:
+        if any(b < header and header < e for _n, _h, b, e in found if b != brace):
+            continue  # inside another method's body
+        owners = [c for c in classes if c[1] < header < c[2]]
+        if not owners:
+            continue
+        owners.sort(key=lambda c: c[1])
+        path = "$".join(c[0] for c in owners)
+        first = _annotation_start(lines, line_of(header))
+        body = no_comments[starts[first - 1]:end + 1]
+        out.setdefault((path, name), []).append(_normalize(body))
+    return out
 
 
-def touched_methods(old_text: str, entry: dict) -> set[str]:
-    """Names of methods whose span (old or new file) contains a changed line."""
-    new_text, removed, added, inserted = apply_file(old_text, entry)
-    names = set()
-    for name, a, b in method_spans(old_text):
-        # an insertion counts only strictly inside the span, not just above the declaration
-        if any(a <= c <= b for c in removed) or any(a <= p - 1 and p <= b for p in inserted):
-            names.add(name)
-    for name, a, b in method_spans(new_text):
-        if any(a <= c <= b for c in added):
-            names.add(name)
-    return names
+TOKEN_RE = re.compile(r'"""[\s\S]*?"""|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|\s+')
+
+
+def _normalize(code: str) -> str:
+    """Drop whitespace outside string and char literals (comments are already blanked)."""
+    return TOKEN_RE.sub(lambda m: "" if m.group(0).isspace() else m.group(0), code)
+
+
+def changed_methods(old_text: str, new_text: str) -> set[tuple[str, str]]:
+    """(class path, name) of methods added, removed, or whose text differs (overloads as a multiset)."""
+    a, b = methods(old_text), methods(new_text)
+    return {k for k in set(a) | set(b) if Counter(a.get(k, [])) != Counter(b.get(k, []))}
 
 
 def class_of_path(path: str) -> Optional[str]:
@@ -260,76 +296,57 @@ def class_of_path(path: str) -> Optional[str]:
     return None
 
 
-PACKAGE_RE = re.compile(r"^\s*package\s+([\w.]+)\s*;", re.MULTILINE)
-
-
-def class_of_source(path: str, text: str) -> Optional[str]:
-    """FQN from the file's package declaration and name; else from a java/ source root in the path."""
-    if not path.endswith(".java"):
-        return None
-    m = PACKAGE_RE.search(_strip_literals(text)) if text else None
-    stem = path.rsplit("/", 1)[-1][:-5]
+def package_of(path: str, text: str) -> Optional[str]:
+    """The package from the file's declaration, else from a java/ source root in the path."""
+    m = PACKAGE_RE.search(_scan(text, keep_strings=False)) if text else None
     if m:
-        return f"{m.group(1)}.{stem}"
-    return class_of_path(path)
+        return m.group(1)
+    fqn = class_of_path(path)
+    if fqn is None:
+        return None
+    return fqn.rsplit(".", 1)[0] if "." in fqn else ""
 
 
 def method_name_of(test_method: str) -> Optional[str]:
-    """JUnit report name -> Java method name ("shouldX(long, String)[1]" -> "shouldX")."""
-    m = re.match(r"\s*([A-Za-z_$][\w$]*)", test_method or "")
+    """JUnit report name -> Java method name: `name`, `name(long, String)`, `name(...)[1]`; else None."""
+    m = DISPLAY_RE.match((test_method or "").strip())
     return m.group(1) if m else None
 
 
 # --- per run --------------------------------------------------------------------------------
 
-def touched_by_class(patch_texts: list[str], read_old: Callable[[str], Optional[str]]) -> dict[str, set[str]]:
-    """{test class FQN: {method names}} for every Java file the patches change."""
-    out: dict[str, set[str]] = {}
+def touched_tests(patch_texts: list[str], read_old: Callable[[str], Optional[str]]) -> set[tuple[str, str]]:
+    """{(fully qualified class path, method name)} for every method the patches change."""
+    out: set[tuple[str, str]] = set()
     for text in patch_texts:
         for path, entry in parse_patch(text).items():
             if not path.endswith(".java"):
                 continue
             old = "" if entry["new_file"] else (read_old(entry["old_path"] or path) or "")
-            new_text = apply_file(old, entry)[0]
-            fqn = class_of_source(path, new_text or old)
-            if fqn is None:
+            new = "" if entry["deleted"] else apply_file(old, entry)
+            pkg = package_of(path, new or old)
+            if pkg is None:
                 continue
-            out.setdefault(fqn, set()).update(touched_methods(old, entry))
+            for cls, name in changed_methods(old, new):
+                out.add((f"{pkg}.{cls}" if pkg else cls, name))
     return out
 
 
-def judge(failing: list[dict], touched: dict[str, set[str]], reg_class: str, reg_method: str) -> dict:
+def judge(failing: list[dict], touched: set[tuple[str, str]]) -> dict:
     """{"qualifies": bool, "excused": [...], "not_excused": [...]} for one run's failing suite tests."""
     excused, not_excused = [], []
     for t in failing:
-        cls = t["test_class"]
-        top = cls.split("$")[0]
         name = method_name_of(t["test_method"])
-        tag = f"{cls}#{t['test_method']}"
-        if name is not None and top == reg_class.split("$")[0] and name == method_name_of(reg_method):
-            excused.append(tag + " (T_reg)")
-        elif name is not None and name in touched.get(top, set()):
-            excused.append(tag + " (patch-touched)")
-        else:
-            not_excused.append(tag)
+        entry = {"test": f"{t['test_class']}#{t['test_method']}",
+                 "failure": (t.get("failure_message") or "")[:300]}
+        (excused if name is not None and (t["test_class"], name) in touched else not_excused).append(entry)
     return {"qualifies": bool(failing) and not not_excused, "excused": excused, "not_excused": not_excused}
-
-
-def _benchmarks(path: Path) -> dict[str, dict]:
-    body = path.read_text().split("\nfamilies:")[0]
-    out = {}
-    for block in re.split(r"(?m)^  - id: ", body)[1:]:
-        bid = block.split("\n", 1)[0].strip().strip('"')
-        get = lambda k: (re.search(r"^\s+" + k + r':\s*"?([^"\n]*)"?', block, re.M) or [None, None])[1]
-        out[bid] = {"repo": get("repo_url"), "parent": get("parent_hash"),
-                    "reg_class": get("regression_test_class"), "reg_method": get("regression_test_method")}
-    return out
 
 
 def main(argv: Optional[list[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--db", required=True)
-    ap.add_argument("--batch", required=True, action="append")
+    ap.add_argument("--batch", required=True, help="the v3 batch id (exactly one)")
     ap.add_argument("--benchmarks", required=True)
     ap.add_argument("--idmap", required=True)
     ap.add_argument("--cache", required=True, help=".cache/stages")
@@ -338,12 +355,16 @@ def main(argv: Optional[list[str]] = None) -> int:
     conn = sqlite3.connect(f"file:{a.db}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     idmap = json.loads(Path(a.idmap).read_text())
-    bench = _benchmarks(Path(a.benchmarks))
-    marks = ",".join("?" * len(a.batch))
+    body = Path(a.benchmarks).read_text().split("\nfamilies:")[0]
+    bench = {}
+    for block in re.split(r"(?m)^  - id: ", body)[1:]:
+        bid = block.split("\n", 1)[0].strip().strip('"')
+        get = lambda k, block=block: (re.search(r"^\s+" + k + r':\s*"?([^"\n]*)"?', block, re.M) or [None, None])[1]
+        bench[bid] = {"repo": get("repo_url"), "parent": get("parent_hash")}
     runs = conn.execute(
-        f"SELECT r.run_id, r.benchmark_id FROM evaluation_runs r JOIN v_evaluation_verdicts v ON v.run_id = r.run_id "
-        f"WHERE r.batch_id IN ({marks}) AND r.status = 'success' AND v.verdict = 'suite_failure' "
-        f"AND v.reg_test_passed = 1 ORDER BY r.started_at", a.batch).fetchall()
+        "SELECT r.run_id, r.benchmark_id FROM evaluation_runs r JOIN v_evaluation_verdicts v ON v.run_id = r.run_id "
+        "WHERE r.batch_id = ? AND r.status = 'success' AND v.verdict = 'suite_failure' "
+        "AND v.reg_test_passed = 1 ORDER BY r.started_at", (a.batch,)).fetchall()
     qualifying, details = [], {}
     for run in runs:
         rid, opaque = run["run_id"], run["benchmark_id"]
@@ -352,31 +373,36 @@ def main(argv: Optional[list[str]] = None) -> int:
         triage = conn.execute("SELECT cas_key FROM step_trajectories WHERE run_id = ? AND step_name = 'triage' "
                               "AND success = 1 ORDER BY step_number DESC LIMIT 1", (rid,)).fetchone()
         bundle = Path(a.cache) / "triage" / triage["cas_key"]
-        patches = [p.read_text(errors="replace") for p in (bundle / "test_patch.diff", bundle / "test_support.diff")
-                   if p.is_file()]
+        patches = [p.read_bytes().decode("utf-8", "replace")
+                   for p in (bundle / "test_patch.diff", bundle / "test_support.diff") if p.is_file()]
         if not patches:
             raise SystemExit(f"{rid}: no test patch in {bundle}")
 
         def read_old(path: str, repo=b["repo"], parent=b["parent"]) -> Optional[str]:
-            r = subprocess.run(["git", "-C", repo, "show", f"{parent}:{path}"], capture_output=True, text=True)
-            return r.stdout if r.returncode == 0 else None
+            r = subprocess.run(["git", "-C", repo, "show", f"{parent}:{path}"], capture_output=True)
+            return r.stdout.decode("utf-8", "replace") if r.returncode == 0 else None
 
-        touched = touched_by_class(patches, read_old)
+        touched = touched_tests(patches, read_old)
+        # the same test run the verdict view's latest_suite_run uses
         tr = conn.execute("SELECT test_run_id FROM test_runs WHERE run_id = ? AND stage = 'verification' "
-                          "AND suite_kind = 'pre_existing_suite' ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                          "AND suite_kind = 'pre_existing_suite' "
+                          "ORDER BY attempt_number DESC, created_at DESC, test_run_id DESC LIMIT 1",
                           (rid,)).fetchone()
         failing = [dict(r) for r in conn.execute(
-            f"SELECT test_class, test_method FROM test_executions WHERE test_run_id = ? "
-            f"AND status IN ({','.join('?' * len(FAILED))})", (tr["test_run_id"], *FAILED))] if tr else []
-        verdict = judge(failing, touched, b["reg_class"], b["reg_method"])
+            "SELECT test_class, test_method, failure_message FROM test_executions WHERE test_run_id = ? "
+            "AND status IN (?, ?)", (tr["test_run_id"], *FAILED))] if tr else []
+        verdict = judge(failing, touched)
         details[rid] = {"benchmark": orig, "opaque_id": opaque, **verdict,
-                        "touched": {k: sorted(v) for k, v in touched.items()}}
+                        "touched": sorted(f"{c}#{n}" for c, n in touched)}
         if verdict["qualifies"]:
             qualifying.append(rid)
-    Path(a.out).write_text(json.dumps({KEY: qualifying, "details": details}, indent=1, sort_keys=True))
+    Path(a.out).write_text(json.dumps({KEY: qualifying, "batch": a.batch, "details": details},
+                                      indent=1, sort_keys=True))
     print(f"{len(runs)} suite_failure run(s) with T_reg passed; {len(qualifying)} qualify: {qualifying}")
     for rid, d in details.items():
-        print(f"  {rid[:8]} {d['benchmark']}: qualifies={d['qualifies']} not_excused={d['not_excused'][:5]}")
+        print(f"  {rid[:8]} {d['benchmark']}: qualifies={d['qualifies']} "
+              f"excused={[e['test'] for e in d['excused']][:5]} not_excused={[e['test'] for e in d['not_excused']][:5]}")
+    print("Check each excused test's failure message in the output before using the list.")
     return 0
 
 

@@ -938,9 +938,10 @@ class StatsTest(unittest.TestCase):
 
 
     def test_patch_tests_only_adjustment(self):
-        def ev_of(run, bench, verdict, reg):
+        def ev_of(run, bench, verdict, reg, batch="B3"):
             e = ner.RunEvidence(run, bench, "success", None, None, verdict=verdict)
             e.reg_test_passed = reg
+            e.batch_id = batch
             return e
         sf = ner.Classification(ner.NEG_WRONG, "suite_failure", "verification", tag="suite_failure")
         chosen = {"x-b1": (ev_of("r1", "x-b1", "suite_failure", 1), sf, 1),
@@ -951,7 +952,8 @@ class StatsTest(unittest.TestCase):
         idmap = {"x-b1": {"id": "one"}, "x-b2": {"id": "two"}, "x-b3": {"id": "three"}}
         labels = {k: {"label": "low", "in_frame": True} for k in ("one", "two", "three")}
         key = ner.PATCH_TESTS_ONLY_KEY
-        items, rows = ner.build_items(chosen, labels, idmap, {key: ["r1"]})
+        pipes = {"B3": ner.PATCH_TESTS_ONLY_PIPELINE, "B2": "v2"}
+        items, rows = ner.build_items(chosen, labels, idmap, {key: ["r1"]}, pipes)
         by = {i.bench: i for i in items}
         self.assertEqual((by["one"].bucket, by["one"].predicted), (ner.POS, "positive"))
         self.assertEqual((by["two"].bucket, by["two"].predicted), (ner.NEG_WRONG, "negative"))
@@ -963,9 +965,14 @@ class StatsTest(unittest.TestCase):
                     ["r9"],            # not a chosen run
                     ["x-b1"]):         # a benchmark id, not a run id
             with self.assertRaises(ValueError):
-                ner.build_items(chosen, labels, idmap, {key: bad})
+                ner.build_items(chosen, labels, idmap, {key: bad}, pipes)
         with self.assertRaises(ValueError):  # contradicts the suite recheck adjustment
-            ner.build_items(chosen, labels, idmap, {key: ["r1"], "suite_failure_indeterminate": ["one"]})
+            ner.build_items(chosen, labels, idmap, {key: ["r1"], "suite_failure_indeterminate": ["one"]}, pipes)
+        with self.assertRaises(ValueError):  # no pipeline labels: the run's version is unknown
+            ner.build_items(chosen, labels, idmap, {key: ["r1"]})
+        chosen["x-b1"][0].batch_id = "B2"
+        with self.assertRaises(ValueError):  # a v2 run ran the patched tests: its failure is genuine
+            ner.build_items(chosen, labels, idmap, {key: ["r1"]}, pipes)
 
 
 class OomLogTest(unittest.TestCase):
