@@ -1,0 +1,84 @@
+diff --git a/test/cms/www/DeleteTimeSlotsAuthorizedTest.java b/test/cms/www/DeleteTimeSlotsAuthorizedTest.java
+new file mode 100644
+index 000000000..d5269c200
+--- /dev/null
++++ b/test/cms/www/DeleteTimeSlotsAuthorizedTest.java
+@@ -0,0 +1,78 @@
++package cms.www;
++
++import cms.auth.Principal;
++import cms.constants.RequestParam;
++import cms.model.Assignment;
++import cms.model.Course;
++import cms.model.PrivilegeLevel;
++import cms.model.Semester;
++import cms.model.TimeSlot;
++import cms.model.User;
++import cms.util.PersistenceHelper;
++import cms.util.TestDatabaseExtension;
++import cms.util.TestTxnRunner;
++import cms.util.TestUserFactory;
++import jakarta.servlet.http.HttpServletRequest;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.extension.ExtendWith;
++
++import java.util.Date;
++import java.util.Map;
++
++import static cms.util.PersistenceHelper.createTestPrincipal;
++import static com.google.common.truth.Truth.assertThat;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.when;
++
++/**
++ * Deleting a timeslot must check ownership against the user the principal is acting as
++ * (authorized), not the account that signed in (authenticated).
++ */
++@ExtendWith(TestDatabaseExtension.class)
++public class DeleteTimeSlotsAuthorizedTest {
++    private final TestTxnRunner runner = new TestTxnRunner();
++
++    @Test
++    public void deleteTimeSlots_timeslotOwnedByAuthorizedUser_isDeleted() {
++        TestUserFactory users = TestUserFactory.create(runner);
++        Course course = runner.run(em -> {
++            Semester semester = Semester.create(em, Semester.Term.Spring, 2020);
++            return Course.newBuilder()
++                    .semester(semester)
++                    .name("Intro to Testing")
++                    .description("Learn to test")
++                    .code("TEST 2110")
++                    .displayedCode("TEST 2110")
++                    .build(em);
++        });
++        Assignment assignment = runner.run(em -> Assignment.newBuilder()
++                .name("Assignment 1").nameShort("A1").description("First assignment")
++                .course(course).dueDate(new Date()).status(Assignment.AssignStatus.Open)
++                .scheduled(true).build(em));
++
++        User authenticated = runner.run(em -> users.builder()
++                .withNetid("auth123").withFirstName("Auth").withLastName("User")
++                .addCourse(course, PrivilegeLevel.GRADES).build(em));
++        User authorized = runner.run(em -> users.builder()
++                .withNetid("own456").withFirstName("Owner").withLastName("Staff")
++                .addCourse(course, PrivilegeLevel.GRADES).build(em));
++
++        Principal principal = runner.run(em -> createTestPrincipal(em, authenticated));
++        principal.setAuthorized(authorized);
++
++        TimeSlot timeSlot = runner.run(em -> TimeSlot.create(
++                em, assignment, authorized, "Review Session", "Room 101", new Date(), ""));
++
++        HttpServletRequest request = mock(HttpServletRequest.class);
++        when(request.getParameterMap()).thenReturn(
++                Map.of(RequestParam.Schedule.DELETE + timeSlot.id, new String[]{"on"}));
++
++        TransactionHandler transactions = runner.run(PersistenceHelper::createTxnHandler);
++        TransactionResult<String> result = runner.run(em ->
++                transactions.deleteTimeSlots(principal, assignment, request));
++
++        assertThat(result.succeeded()).isTrue();
++        boolean hidden = runner.run(em -> em.find(TimeSlot.class, timeSlot.id).getHidden());
++        assertThat(hidden).isTrue();
++    }
++}

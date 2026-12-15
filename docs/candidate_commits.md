@@ -261,3 +261,41 @@ These rows passed the same static verification, but each is blocked by a repo-le
 | reactor-core | `d1d769c7452ba4884058cbfbbe4c5309c53def78` | `8fe5dfce0f1a21cc94acd332683ffa7a75c501cf` | `reactor.core.scheduler.BoundedElasticSchedulerTest#maximumTtl` | A | `ttlSeconds * 1000` overflowing `int` in the constructor. Same 2020 Gradle-era blocker as the row above |
 | wiremock | `12d552a6f7f0ba8744e62c00f81980a17bf4d8d0` | `44957fe945a8a4eb2bd24e91738892be573833e6` | `com.github.tomakehurst.wiremock.stubbing.ScenariosTest#keepsTheOrderOfTheRemainingStubsWhenAStubIsRemoved` | C | Failure on the parent is probabilistic: the test inserts 20 stubs with random UUIDs and expects insertion order to survive, which hash order almost surely breaks but does not guarantee — triage's fail-on-C-1 check could flake |
 | resilience4j | `21b45b2625d84e30fea79fd40f49c416cb899f68` | `4104cd2566ec7066b9b114ee5c8f4446a999dd35` | `io.github.resilience4j.common.circuitbreaker.configuration.CircuitBreakerConfigurationPropertiesTest#shouldRejectLockFreeTimeBasedWithSize1` | C | Cross-module: production change in `resilience4j-circuitbreaker`, test class in `resilience4j-framework-common`, so it is unclear which subproject an entry should name for the compile/test/checker tasks |
+
+## Selected family expansion (2026-12-15)
+
+Registered in `benchmarks.yaml` together with `test_patch` diffs for commits that
+shipped no tests. All entries use `expected_preflight_basis: "blind"`.
+`jsqlparser-pivot-functions` (`8359b35a8af9`, #2945) was intentionally not
+registered because the commit's own `StatementFeatureVisitorTest.java` has a
+malformed parameter list (a later `0d377387` commit fixes only that test file);
+`ba9291f1f80f` (#2956, LATERAL VIEW traversal) was registered in the same
+traversal family instead.
+
+- **`jsqlparser-ast-traversal`**: `bc16618eaa8f` (source), `4e7467374e1a`,
+  `ba9291f1f80f`, `702e79ba598f`, `bb47b9dc1d66`, `7702ff307dc4`,
+  `4dff61a27c00`, `9db0ee12535c`, `13a9dda80507`, `f7bf3706d22c`,
+  `3822466957f6`, `b95d8e3e4ee0` (test patch
+  `benchmarks/jsqlparser-structtype-visitor.diff`), `f417c8f248c7` (test patch
+  `benchmarks/jsqlparser-selectdeparser-expression-visitor.diff`).
+- **`roaringbitmap-iterator-advance`**: `56b1bba400e9` (source),
+  `6a57f8cdcef3`, `88292e088cac`, `ed2c88f313aa`, `1ed0242d1f29`,
+  `08b1e4157584`, `37ea47f7c3cc`, `167af56518ce`.
+- **`agrona-ascii-encoding`**: `e53c2353335a` (source; test patch
+  `benchmarks/agrona-putlongascii-min-value.diff`), `b3249ce355dc`,
+  `23a79a202a5c`, `4d75d850cce7`, `318c80e6a70b`, `4b57581590f9`, plus the
+  already-registered `agrona-asciiencoding-nonascii-digits` (`59187fa4c9d7`).
+- **`cmsx-request-scoped-authorization`**: `1e407e05d989` (source),
+  `f9f3d2c4f130`, `95b3fef3b596`, `3292a30dc02a`, `1a909e3b1bcc`; all five
+  commits have hand-written test patches (see `benchmarks/cmsx-*.diff`).
+- **`jsqlparser-string-literal`**: `95ebda5a6112` (source),
+  `8ff4f6488c7c`, `23d3173885ea`, `4e24f0fed9d8`.
+
+Extensions to existing families: `cmsx-timeslot-delete-authorized-user`
+(`88dc05c8e30e`, test patch `benchmarks/cmsx-timeslot-delete-authorized-user.diff`)
+added to `cmsx-authenticated-vs-authorized-user`;
+`roaringbitmap-cow-trim-shared` (`053a40465a8e`),
+`roaringbitmap-cow-replace-shared` (`f5791e9cda85`), and
+`roaringbitmap-self-inplace-op` (`bdd66cb6a2c8`) added to
+`owned-vs-shared-mutation`; `agrona-int2int-replace-missingvalue`
+(`2d384db5d137`) added to `agrona-primitive-sentinel`.

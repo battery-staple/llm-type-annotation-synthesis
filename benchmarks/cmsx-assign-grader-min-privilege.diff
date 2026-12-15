@@ -1,0 +1,93 @@
+diff --git a/test/cms/www/action/actions/ApplyToGroupsActionPrivilegeTest.java b/test/cms/www/action/actions/ApplyToGroupsActionPrivilegeTest.java
+new file mode 100644
+index 000000000..bedcdabac
+--- /dev/null
++++ b/test/cms/www/action/actions/ApplyToGroupsActionPrivilegeTest.java
+@@ -0,0 +1,87 @@
++package cms.www.action.actions;
++
++import cms.auth.Principal;
++import cms.constants.JspURL;
++import cms.constants.RequestParam;
++import cms.model.*;
++import cms.www.HttpMethod;
++import cms.www.TransactionHandler;
++import cms.www.action.ActionResult;
++import cms.www.xml.XMLBuilder;
++import org.junit.Test;
++import org.mockito.invocation.InvocationOnMock;
++import org.mockito.stubbing.Answer;
++
++import javax.servlet.http.HttpServletRequest;
++import javax.servlet.http.HttpServletResponse;
++import javax.servlet.http.HttpSession;
++import java.util.Collections;
++import java.util.Date;
++import java.util.HashMap;
++import java.util.Map;
++
++import static com.google.common.truth.Truth.assertThat;
++import static org.mockito.Matchers.any;
++import static org.mockito.Mockito.doAnswer;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.when;
++import static util.ActionUtils.mockRequest;
++
++/**
++ * Course staff with both grades and groups privileges (but not admin privileges)
++ * should be allowed to assign graders.
++ */
++public class ApplyToGroupsActionPrivilegeTest {
++
++    @Test
++    public void assignGrader_gradesAndGroupsPrivilegesWithoutAdmin_allowed() {
++        CMSXEntityManager em = mock(CMSXEntityManager.class);
++        doAnswer(new Answer<Void>() {
++            @Override
++            public Void answer(InvocationOnMock invocation) {
++                Object entity = invocation.getArguments()[0];
++                if (entity instanceof Assignment) {
++                    ((Assignment) entity).id = 1;
++                }
++                return null;
++            }
++        }).when(em).persist(any(Object.class));
++        Domain domain = mock(Domain.class);
++        Semester semester = mock(Semester.class);
++
++        User staffUser = User.create(em, "staff1", "Staff", "Member", "staff1", null, domain);
++        Course course = Course.create(em, semester, "Test Course", "Test description", "CS 1110");
++        Assignment assignment = Assignment.create(em, course, "Test Assignment", "A1", new Date());
++        Staff staff = Staff.create(em, staffUser, course);
++        staff.setAdminPriv(false);
++        staff.setGradesPriv(true);
++        staff.setGroupsPriv(true);
++
++        Principal principal = new Principal(mock(HttpServletRequest.class), new CMSXRoot(em), staffUser);
++        assertThat(principal.isAdminPrivByCourse(em, course)).isFalse();
++        assertThat(principal.isGradesPrivByCourse(em, course)).isTrue();
++        assertThat(principal.isGroupsPrivByCourse(em, course)).isTrue();
++
++        CMSXRoot database = mock(CMSXRoot.class);
++        database.em = em;
++        when(database.getAssignment("1")).thenReturn(assignment);
++
++        Map<String, String> params = new HashMap<>();
++        params.put(RequestParam.Assignment.ID, "1");
++        params.put(RequestParam.SUBMIT, RequestParam.GradingAction.ASSIGNGRADER);
++        params.put(RequestParam.Grading.ASSIGNGRADER, "");
++
++        HttpServletRequest request = mockRequest(HttpMethod.POST, params);
++        ActionResult result = new ApplyToGroupsAction().execute(
++                request,
++                mock(HttpServletResponse.class),
++                Collections.emptyList(),
++                mock(HttpSession.class),
++                principal,
++                mock(XMLBuilder.class),
++                database,
++                mock(TransactionHandler.class));
++
++        assertThat(result.getBuildURL()).isEqualTo(JspURL.GRADEASSIGN);
++    }
++}

@@ -1,0 +1,55 @@
+diff --git a/test/cms/www/AccessControllerPublicResourceTest.java b/test/cms/www/AccessControllerPublicResourceTest.java
+new file mode 100644
+index 000000000..1db0a4dc9
+--- /dev/null
++++ b/test/cms/www/AccessControllerPublicResourceTest.java
+@@ -0,0 +1,49 @@
++package cms.www;
++
++import org.junit.jupiter.api.Test;
++
++import java.lang.reflect.InvocationTargetException;
++import java.lang.reflect.Method;
++
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++import static org.junit.jupiter.api.Assertions.fail;
++
++/** Client-named JSP paths must not reach WEB-INF, META-INF, or walk out of the web root. */
++public class AccessControllerPublicResourceTest {
++
++    @Test
++    public void isPublicResource_privateAndTraversalPaths_rejectedPublicPathsAllowed() throws Exception {
++        Method isPublicResource;
++        try {
++            isPublicResource = AccessController.class.getDeclaredMethod("isPublicResource", String.class);
++        } catch (NoSuchMethodException e) {
++            fail("AccessController.isPublicResource(String) is missing", e);
++            return;
++        }
++        isPublicResource.setAccessible(true);
++
++        assertFalse(invoke(isPublicResource, "WEB-INF/web.xml"));
++        assertFalse(invoke(isPublicResource, "/WEB-INF/web.xml"));
++        assertFalse(invoke(isPublicResource, "META-INF/context.xml"));
++        assertFalse(invoke(isPublicResource, "web-inf/secret.jsp"));
++        assertFalse(invoke(isPublicResource, "/admin/../WEB-INF/web.xml"));
++        assertFalse(invoke(isPublicResource, "../secret.jsp"));
++        assertFalse(invoke(isPublicResource, "staff/../../secret.jsp"));
++
++        assertTrue(invoke(isPublicResource, "/"));
++        assertTrue(invoke(isPublicResource, "/index.jsp"));
++        assertTrue(invoke(isPublicResource, "/staff/grading/gradesinglegroup.jsp"));
++        assertTrue(invoke(isPublicResource, "/student/home.js.jsp"));
++    }
++
++    private static boolean invoke(Method method, String path) throws Exception {
++        try {
++            return (Boolean) method.invoke(null, path);
++        } catch (InvocationTargetException e) {
++            if (e.getCause() instanceof Exception) throw (Exception) e.getCause();
++            if (e.getCause() instanceof Error) throw (Error) e.getCause();
++            throw e;
++        }
++    }
++}

@@ -1,0 +1,39 @@
+diff --git a/src/test/java/net/sf/jsqlparser/util/deparser/SelectDeParserDefaultExpressionVisitorTest.java b/src/test/java/net/sf/jsqlparser/util/deparser/SelectDeParserDefaultExpressionVisitorTest.java
+new file mode 100644
+index 00000000..e38fcf21
+--- /dev/null
++++ b/src/test/java/net/sf/jsqlparser/util/deparser/SelectDeParserDefaultExpressionVisitorTest.java
+@@ -0,0 +1,33 @@
++/*-
++ * #%L
++ * JSQLParser library
++ * %%
++ * Copyright (C) 2004 - 2026 JSQLParser
++ * %%
++ * Dual licensed under GNU LGPL 2.1 or Apache License 2.0
++ * #L%
++ */
++package net.sf.jsqlparser.util.deparser;
++
++import net.sf.jsqlparser.parser.CCJSqlParserUtil;
++import net.sf.jsqlparser.statement.select.PlainSelect;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertInstanceOf;
++
++class SelectDeParserDefaultExpressionVisitorTest {
++
++    @Test
++    void defaultConstructorUsesExpressionDeParserForNestedExpressions() throws Exception {
++        PlainSelect plainSelect =
++                (PlainSelect) CCJSqlParserUtil.parse("SELECT 1, 'abc' FROM t WHERE a = 2");
++        StringBuilder buffer = new StringBuilder();
++        SelectDeParser deParser = new SelectDeParser(buffer);
++
++        plainSelect.accept(deParser);
++
++        assertEquals("SELECT 1, 'abc' FROM t WHERE a = 2", buffer.toString());
++        assertInstanceOf(ExpressionDeParser.class, deParser.getExpressionVisitor());
++    }
++}

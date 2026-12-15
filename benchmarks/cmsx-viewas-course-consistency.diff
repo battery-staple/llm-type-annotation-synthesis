@@ -1,0 +1,123 @@
+diff --git a/test/cms/www/PrincipalControllerViewAsTest.java b/test/cms/www/PrincipalControllerViewAsTest.java
+new file mode 100644
+index 000000000..9f3a56b1c
+--- /dev/null
++++ b/test/cms/www/PrincipalControllerViewAsTest.java
+@@ -0,0 +1,117 @@
++package cms.www;
++
++import cms.auth.Principal;
++import cms.constants.RequestAction;
++import cms.constants.RequestParam;
++import cms.model.*;
++import cms.util.PersistenceHelper;
++import cms.util.TestDatabase;
++import cms.util.TestTxnRunner;
++import cms.util.TestUserFactory;
++import org.junit.After;
++import org.junit.Before;
++import org.junit.Rule;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.junit.runners.JUnit4;
++
++import javax.servlet.http.HttpServletRequest;
++import javax.servlet.http.HttpSession;
++import java.util.Date;
++import java.util.HashMap;
++import java.util.Map;
++
++import static com.google.common.truth.Truth.assertThat;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.when;
++import static util.ActionUtils.mockRequest;
++
++@RunWith(JUnit4.class)
++public class PrincipalControllerViewAsTest {
++
++    private final TestTxnRunner runner = new TestTxnRunner();
++    private TestUserFactory testUserFactory;
++    private boolean previousDebug;
++
++    @Rule
++    public TestDatabase testDatabase = new TestDatabase();
++
++    @Before
++    public void setUp() {
++        testUserFactory = TestUserFactory.create(runner);
++        previousDebug = AccessController.debug;
++        AccessController.debug = true;
++    }
++
++    @After
++    public void tearDown() {
++        AccessController.debug = previousDebug;
++    }
++
++    private static class Fixture {
++        User admin;
++        User student;
++        Course courseA;
++        Course courseB;
++        Assignment assignmentB;
++        Group groupB;
++    }
++
++    @Test
++    public void setUpPrincipal_viewAsWithConflictingCourseAndAssignmentCourse_doesNotSwitchUser() {
++        Fixture fixture = runner.run(em -> {
++            Fixture f = new Fixture();
++            Semester semester = new Semester(Semester.Term.Fall, 2020);
++            em.persist(semester);
++
++            f.courseA = Course.create(em, semester, "Course A", "First course", "CS 1110");
++            f.courseB = Course.create(em, semester, "Course B", "Second course", "CS 2220");
++
++            f.admin = testUserFactory.builder()
++                    .withNetid("adm123")
++                    .withFirstName("Ada")
++                    .withLastName("Admin")
++                    .addCourse(f.courseA, PrivilegeLevel.ADMIN)
++                    .build(em);
++
++            f.student = testUserFactory.builder()
++                    .withNetid("stu123")
++                    .withFirstName("Sam")
++                    .withLastName("Student")
++                    .build(em);
++            Student.create(em, f.courseA, f.student);
++
++            f.assignmentB = Assignment.create(em, f.courseB, "Assignment B", "AB", new Date());
++            f.groupB = Group.create(em, f.assignmentB, 0);
++            return f;
++        });
++
++        Map<String, String> params = new HashMap<>();
++        params.put(RequestParam.ACTION, RequestAction.Login.OVERVIEW);
++        params.put(RequestParam.DEBUGID, fixture.admin.getNetID());
++        params.put(RequestParam.VIEWAS, fixture.student.getNetID());
++        params.put(RequestParam.Course.ID, Integer.toString(fixture.courseA.id));
++        params.put(RequestParam.Assignment.ID, Integer.toString(fixture.assignmentB.id));
++        params.put(RequestParam.Group.ID, Integer.toString(fixture.groupB.id));
++
++        HttpServletRequest request = mockRequest(HttpMethod.GET, params);
++        when(request.getServletPath()).thenReturn("/index");
++        when(request.getHeader("remote_user")).thenReturn(null);
++        when(request.getHeader("X-FORWARDED-FOR")).thenReturn(null);
++        when(request.getRemoteAddr()).thenReturn("127.0.0.1");
++        HttpSession session = mock(HttpSession.class);
++
++        Principal principal = runner.run(em -> {
++            CMSXRoot database = new CMSXRoot(em);
++            return PrincipalController.setUpPrincipal(
++                    database,
++                    session,
++                    request,
++                    PersistenceHelper.createTxnHandler(em));
++        });
++
++        assertThat(principal.getAuthenticated().getNetID()).isEqualTo(fixture.admin.getNetID());
++        assertThat(principal.getAuthorized().getNetID()).isEqualTo(fixture.admin.getNetID());
++        assertThat(principal.isInStaffAsBlankMode()).isFalse();
++    }
++}
