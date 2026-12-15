@@ -167,6 +167,22 @@ class PatchTest(unittest.TestCase):
         anon = old.replace("x();", "y();")
         self.assertEqual(sp.changed_methods(old, anon), {("Outer", "withAnonymous")})
 
+    def test_overloads_and_reflowed_headers_are_not_excused(self):
+        old = textwrap.dedent("""\
+            class T
+            {
+                @Test void roundTrip() { roundTrip(1); }
+
+                private void roundTrip(int x) { check(x); }
+
+                @Test void a() { f(); } @Test void b() { g(); }
+            }
+            """)
+        changed_helper = old.replace("check(x)", "check(x + 1)")
+        self.assertEqual(sp.changed_methods(old, changed_helper), set())
+        reflowed = old.replace("{ f(); } @Test void b()", "{ f(); }\n    @Test void b()")
+        self.assertEqual(sp.changed_methods(old, reflowed), set())
+
     def test_method_added_above_another_does_not_touch_it(self):
         new = OLD.replace("    @Test void untouched()", "    @Test void inserted() { }\n\n    @Test void untouched()")
         self.assertEqual(sp.changed_methods(OLD, new), {("SystemUtilTest", "inserted")})
@@ -251,7 +267,7 @@ class EndToEndTest(unittest.TestCase):
                 CREATE TABLE test_runs (test_run_id TEXT, run_id TEXT, stage TEXT, suite_kind TEXT,
                                         attempt_number INTEGER, created_at TEXT);
                 CREATE TABLE test_executions (test_run_id TEXT, test_class TEXT, test_method TEXT, status TEXT,
-                                              failure_message TEXT);
+                                              failure_message TEXT, is_regression_test INTEGER DEFAULT 0);
                 INSERT INTO evaluation_runs VALUES ('r1','x-b1','B','success','1'), ('r2','x-b1','B','success','2'),
                                                    ('r3','x-b1','B','success','3');
                 INSERT INTO v_evaluation_verdicts VALUES ('r1','suite_failure',1), ('r2','suite_failure',1),
@@ -261,10 +277,11 @@ class EndToEndTest(unittest.TestCase):
                 INSERT INTO test_runs VALUES ('t0','r1','verification','pre_existing_suite',1,'2'),
                                              ('t1','r1','verification','pre_existing_suite',2,'1'),
                                              ('t2','r2','verification','pre_existing_suite',1,'1');
-                INSERT INTO test_executions VALUES ('t1','a.b.SystemUtilTest','shouldFormatDuration(long, String)[1]','FAILED','e'),
-                                                   ('t1','a.b.SystemUtilTest','untouched()','PASSED',NULL),
-                                                   ('t0','a.b.SystemUtilTest','untouched()','FAILED','older attempt'),
-                                                   ('t2','a.b.SystemUtilTest','untouched()','FAILED','x');
+                INSERT INTO test_executions VALUES ('t1','a.b.SystemUtilTest','shouldFormatDuration(long, String)[1]','FAILED','e',0),
+                                                   ('t1','a.b.SystemUtilTest','untouched()','PASSED',NULL,0),
+                                                   ('t1','a.b.Other','reg()','FAILED','flagged T_reg row',1),
+                                                   ('t0','a.b.SystemUtilTest','untouched()','FAILED','older attempt',0),
+                                                   ('t2','a.b.SystemUtilTest','untouched()','FAILED','x',0);
             """)
             c.commit()
             c.close()

@@ -17,9 +17,12 @@ triage stage bundle the run used (.cache/stages/triage/<cas_key>/), C-1 file con
 benchmark repo at parent_hash.
 
 Never excused (listed for review instead): a failing method not found in its own class's file
-(inherited, generated), a display name that is not `name`, `name(...)` or `name(...)[i]`, and a
-method whose behaviour changed only through a patched helper it calls. The details list every
-excused test with its failure message for a manual check before the list is used.
+(inherited, generated), a display name that is not `name`, `name(...)` or `name(...)[i]`, an
+overloaded name, and a method whose behaviour changed only through a patched helper it calls.
+The details list every excused test with its failure message for a manual check before the list
+is used: the rule excuses per method, so a patch that adds one assertion or @CsvSource row to a
+test also excuses a failure of that test's unchanged rows. Known gaps (rare, not handled): a
+one-word @DisplayName equal to a changed method's name; the same class FQN in two modules.
 
 Usage (read-only; only when no pipeline process runs; exactly one v3 batch):
   negative_examples_suite_patch_tests.py --db data/pipeline.db --batch <v3 batch id> \
@@ -280,9 +283,28 @@ def _normalize(code: str) -> str:
 
 
 def changed_methods(old_text: str, new_text: str) -> set[tuple[str, str]]:
-    """(class path, name) of methods added, removed, or whose text differs (overloads as a multiset)."""
+    """(class path, name) of methods added, removed, or whose text differs.
+
+    Leaves out, in the safe direction (a failing test is then not excused):
+    - a name declared more than once in its class on either side (overloads): the report name
+      cannot say which declaration ran, so a changed helper overload must not excuse a test;
+    - a method found on one side only whose name still appears as a call or declaration on the other
+      side, so a declaration the pattern misses after a reflow is not taken for an added method.
+    """
     a, b = methods(old_text), methods(new_text)
-    return {k for k in set(a) | set(b) if Counter(a.get(k, [])) != Counter(b.get(k, []))}
+    old_clean, new_clean = _scan(old_text, keep_strings=False), _scan(new_text, keep_strings=False)
+    out = set()
+    for k in set(a) | set(b):
+        if len(a.get(k, [])) > 1 or len(b.get(k, [])) > 1:
+            continue
+        if Counter(a.get(k, [])) == Counter(b.get(k, [])):
+            continue
+        if not a.get(k) or not b.get(k):
+            other = old_clean if not a.get(k) else new_clean
+            if re.search(r"(?<![\w$])" + re.escape(k[1]) + r"\s*\(", other):
+                continue
+        out.add(k)
+    return out
 
 
 def class_of_path(path: str) -> Optional[str]:
@@ -390,7 +412,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                           (rid,)).fetchone()
         failing = [dict(r) for r in conn.execute(
             "SELECT test_class, test_method, failure_message FROM test_executions WHERE test_run_id = ? "
-            "AND status IN (?, ?)", (tr["test_run_id"], *FAILED))] if tr else []
+            "AND status IN (?, ?) AND is_regression_test = 0",  # as the view's unit CTE
+            (tr["test_run_id"], *FAILED))] if tr else []
         verdict = judge(failing, touched)
         details[rid] = {"benchmark": orig, "opaque_id": opaque, **verdict,
                         "touched": sorted(f"{c}#{n}" for c, n in touched)}
