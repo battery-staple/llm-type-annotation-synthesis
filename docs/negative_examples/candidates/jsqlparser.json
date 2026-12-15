@@ -1,0 +1,219 @@
+[
+  {
+    "proposed_id": "jsqlparser-alter-index-name-roles",
+    "commit_hash": "ef9dc086ac633c7a2c586206bad3eca505207af9",
+    "parent_hash": "2c0359ab46b9e81b8d38a75cef692956ca6764bf",
+    "parent_date": "2026-10-14",
+    "subject": "Validate ALTER index names according to their roles (#2776)",
+    "production_files": [
+      {"path": "src/main/java/net/sf/jsqlparser/util/validation/validator/AlterValidator.java", "added": 20, "deleted": 8}
+    ],
+    "test_files": ["src/test/java/net/sf/jsqlparser/util/validation/validator/AlterIndexValidationTest.java"],
+    "regression_test_class": "net.sf.jsqlparser.util.validation.validator.AlterIndexValidationTest",
+    "regression_test_method": "buildersUseTheSameDefinitionRole",
+    "test_method_new_at_C": true,
+    "test_flags": "none (plain @Test; the new test class also contains @ParameterizedTest methods that are not selected)",
+    "description": "AlterValidator checked that the index name in ALTER TABLE ... ADD INDEX/KEY (and the target name of RENAME INDEX/KEY) already existed in the database metadata, so adding an index with a new name was reported as an error. It also never checked that the old name of a renamed index existed.",
+    "stratum": "negative_near_miss",
+    "defect_class": "existence check uses the wrong polarity depending on the ALTER operation",
+    "why_not_type_fit": "Index.getName() supplies both the name being introduced (ADD, RENAME target) and the name that must already exist (DROP). Both reach the same metadata sink and differ only in a boolean `exists` argument chosen from the AlterOperation value. A qualifier on the String cannot depend on the enum value of a sibling field, and the checker does no flow refinement from `getOperation() == ADD` comparisons. The fix changes a boolean argument and adds a lookup of getOldIndex(), so no pseudo-assignment at C-1 carries a value with the wrong qualifier.",
+    "tempting_lattice": "@ExistingName vs @NewName on index-name strings, with validateName(...) requiring @ExistingName. One declaration of Index.getName() would have to be @NewName for ADD and @ExistingName for DROP. Annotated either way, it flags C as well, or flags nothing at C-1. Only a single-use tag on this one call site separates the two commits.",
+    "risk_notes": "The subject has no 'fix:' prefix, but the commit fixes a validation defect. The same commit also stops looking up null names of unnamed indexes (validateName -> validateOptionalName). NullnessChecker could flag that line at C-1, but C still passes getOldIndex().getName() (nullable) to validateName, and the chosen test uses the named index 'ix'. That test fails at C-1 only because 'ix does not exist' is reported, and a null guard does not change that. The whole test file compiles against C-1 because only AlterValidator changed."
+  },
+  {
+    "proposed_id": "jsqlparser-cast-single-field-row",
+    "commit_hash": "a34cfacd7f9bb51617e64a6f0708be1978ddb00f",
+    "parent_hash": "13a9dda8050752d1c6c8c9626bdc61fc7790d4b3",
+    "parent_date": "2026-10-09",
+    "subject": "fix: deparse casts to single-field row types (#2757)",
+    "production_files": [
+      {"path": "src/main/java/net/sf/jsqlparser/expression/CastExpression.java", "added": 6, "deleted": 7},
+      {"path": "src/main/java/net/sf/jsqlparser/util/deparser/ExpressionDeParser.java", "added": 5, "deleted": 6}
+    ],
+    "test_files": ["src/test/java/net/sf/jsqlparser/expression/CastExpressionTest.java"],
+    "regression_test_class": "net.sf.jsqlparser.expression.CastExpressionTest",
+    "regression_test_method": "testCastToSingleFieldRow",
+    "test_method_new_at_C": true,
+    "test_flags": "none",
+    "description": "Rendering CAST(x AS ROW(f type)) with exactly one row field, through either CastExpression.toString() or ExpressionDeParser, threw a NullPointerException. The ROW(...) form was chosen only when there was more than one field, so the code fell through to the unset scalar target type.",
+    "stratum": "negative_near_miss",
+    "defect_class": "off-by-one branch condition (size() > 1 instead of !isEmpty()) with an NPE symptom",
+    "why_not_type_fit": "The crash dereferences the nullable colDataType, but the fix changes the branch condition, not a null guard. At C the else branch still dereferences colDataType whenever columnDefinitions is empty, and nothing ties list emptiness to colDataType's nullness. So a NullnessChecker annotation that flags C-1 flags C the same way. A subtyping lattice has nothing to check, because the wrong decision is an int compared against a constant.",
+    "tempting_lattice": "NullnessChecker with @Nullable on colDataType / getColDataType(). It reports colDataType.toString() at both C-1 and C, and no admissible contract can link it to columnDefinitions.isEmpty(), a JDK call on a field. A marker pair @RowCast/@ScalarCast on CastExpression would need flow refinement from a size comparison, which the checker does not do.",
+    "risk_notes": "A NullnessChecker-guided fixer might write `colDataType == null ? \"ROW(\" + ... + \")\" : colDataType.toString()`. That fallback happens to produce the same output for this test, so the fixer could pass by luck even though the checker does not tell C-1 from C. About half of the changed production lines only reorder imports."
+  },
+  {
+    "proposed_id": "jsqlparser-parse-statements-failure",
+    "commit_hash": "d9109134703cb117aa97d83e69292fb21c37f349",
+    "parent_hash": "7252121652154c605d3bf99d2b6d9f9281c1fd4f",
+    "parent_date": "2026-09-11",
+    "subject": "Fix parseStatements failure propagation and executor cleanup (#2568)",
+    "production_files": [
+      {"path": "src/main/java/net/sf/jsqlparser/parser/CCJSqlParserUtil.java", "added": 8, "deleted": 8}
+    ],
+    "test_files": ["src/test/java/net/sf/jsqlparser/parser/ParseStatementsFailureTest.java"],
+    "regression_test_class": "net.sf.jsqlparser.parser.ParseStatementsFailureTest",
+    "regression_test_method": "reportsFailureWhenComplexParsingIsDisabled",
+    "test_method_new_at_C": true,
+    "test_flags": "none",
+    "description": "When the simple parse failed and complex parsing was disabled, or the nesting depth ruled out a retry, CCJSqlParserUtil.parseStatements returned null instead of throwing the JSQLParserException.",
+    "stratum": "negative_near_miss",
+    "defect_class": "swallowed exception; null returned instead of rethrow",
+    "why_not_type_fit": "parseStatements returns null for null or empty input by contract, and the test itself asserts this. Its return type is therefore @Nullable at both C-1 and C, and NullnessChecker cannot see the extra null path. The fix adds `throw ex` and early returns in the catch block, which no qualifier on a pseudo-assignment captures.",
+    "tempting_lattice": "NullnessChecker with @NonNull on the return of parseStatements, to force failures to propagate. This contradicts the null-for-empty-input contract, so it flags both versions. A marker pair such as @Parsed/@Failed on Statements would need the same null value to carry different qualifiers depending on the path that produced it, which only a single-use tag could do.",
+    "risk_notes": "The commit also moves executor shutdown into try/finally, which the chosen test does not exercise. The new test file compiles against C-1: all parser options it uses (withAllowComplexParsing, withAllowedNestingDepth, withTimeOut, withUnsupportedStatements) exist at the parent."
+  },
+  {
+    "proposed_id": "jsqlparser-rows-from-functions",
+    "commit_hash": "13a9dda8050752d1c6c8c9626bdc61fc7790d4b3",
+    "parent_hash": "f7bf3706d22c62de50719543ac6b693619e0e460",
+    "parent_date": "2026-10-09",
+    "subject": "fix: inspect every table function in feature analysis and validation (#2760)",
+    "production_files": [
+      {"path": "src/main/java/net/sf/jsqlparser/statement/StatementFeatureVisitor.java", "added": 10, "deleted": 3},
+      {"path": "src/main/java/net/sf/jsqlparser/util/validation/validator/SelectValidator.java", "added": 1, "deleted": 0}
+    ],
+    "test_files": [
+      "src/test/java/net/sf/jsqlparser/statement/StatementFeatureVisitorTest.java",
+      "src/test/java/net/sf/jsqlparser/util/validation/validator/SelectValidatorTest.java"
+    ],
+    "regression_test_class": "net.sf.jsqlparser.statement.StatementFeatureVisitorTest$TableFunctions",
+    "regression_test_method": "rowsFromChecksEveryFunction",
+    "test_method_new_at_C": true,
+    "test_flags": "@Nested inner class (StatementFeatureVisitorTest$TableFunctions); plain @Test",
+    "description": "StatementFeatureVisitor's purity check for FROM-clause table functions read only TableFunction.getFunction(), which is null for ROWS FROM (...), so no function listed in ROWS FROM was analysed. SelectValidator also never validated the arguments of table functions.",
+    "stratum": "negative_near_miss",
+    "defect_class": "wrong accessor (one optional AST part instead of the full list); the existing null guard silently skips",
+    "why_not_type_fit": "At C-1 the nullable getFunction() is already null-guarded, so NullnessChecker is satisfied before and after the fix, and the bug is that the guard skips the ROWS FROM case. The fix switches to getFunctions(), an accessor with a different Java type (List<Function>). No value with a wrong qualifier flows into a sink; the defect is the work that gets skipped.",
+    "tempting_lattice": "@Nullable on getFunction() (C-1 already handles it), or a marker pair @SingleFunction/@AllFunctions on Function values. In the single-function case getFunction() and getFunctions() return the same objects, so no qualifier separates them. Only a tag on this one call site would.",
+    "risk_notes": "The test method is inside a @Nested class, so test selection must use the binary name StatementFeatureVisitorTest$TableFunctions or a wildcard (e.g. '*StatementFeatureVisitorTest*rowsFromChecksEveryFunction'). The second production change (SelectValidator +1) is covered only by a @ParameterizedTest that was not selected. Both test files compile against C-1."
+  },
+  {
+    "proposed_id": "jsqlparser-dialect-preset-mutation",
+    "commit_hash": "b3b208489a19e7c55d613868085879277f20e443",
+    "parent_hash": "35105a0e18b2d9f3fe15069bcd2d4cf116825258",
+    "parent_date": "2026-09-13",
+    "subject": "Protect shared dialect presets from external mutation (#2627)",
+    "production_files": [
+      {"path": "src/main/java/net/sf/jsqlparser/parser/AbstractJSqlParser.java", "added": 7, "deleted": 1}
+    ],
+    "test_files": ["src/test/java/net/sf/jsqlparser/parser/DialectPresetIsolationTest.java"],
+    "regression_test_class": "net.sf.jsqlparser.parser.DialectPresetIsolationTest",
+    "regression_test_method": "callersCannotMutateSharedPresets",
+    "test_method_new_at_C": true,
+    "test_flags": "none",
+    "description": "Dialect.getLexerFeatures() returned the enum constant's internal EnumSet. Any caller could add or clear features and so change the shared dialect preset for every later parser in the JVM.",
+    "stratum": "negative_near_miss",
+    "defect_class": "mutable internal state exposed (no unmodifiable view)",
+    "why_not_type_fit": "This is an aliasing and mutability bug: both versions hand out the same Set object, and C only wraps it in Collections.unmodifiableSet. SubtypingChecker cannot check mutation. The wrapped value comes from an unannotated JDK method whose parameter and return get the hierarchy default. So any lattice that flags `return lexerFeatures` at C-1 also flags `return Collections.unmodifiableSet(lexerFeatures)` at C, or neither is flagged.",
+    "tempting_lattice": "@Unmodifiable vs @Mutable (or @Internal/@Exported) on Set<Feature>, with @Unmodifiable required on the getter's return. Annotations alone (no JDK stubs, no polymorphic qualifiers) cannot make the JDK wrapper accept a @Mutable argument and return an @Unmodifiable result, so C is flagged as well. The pair works only as a tag on this single return statement.",
+    "risk_notes": "The subject has no 'fix:' prefix, but the commit fixes leaked shared state. At C-1 the failing test really does add to and clear() the shared enum presets inside the test JVM, which may break other tests run in the same JVM fork. Prefer running this test on its own during triage."
+  },
+  {
+    "proposed_id": "jsqlparser-json-table-exists-order",
+    "commit_hash": "00319436b1cd9c23accf0d5d204c670bedf5dc35",
+    "parent_hash": "b62bb62e97f1124ef715636f10f1442e0d6ba454",
+    "parent_date": "2026-09-24",
+    "subject": "fix: preserve JSON_TABLE EXISTS column order (#2682)",
+    "production_files": [
+      {"path": "src/main/java/net/sf/jsqlparser/expression/JsonTableFunction.java", "added": 3, "deleted": 3}
+    ],
+    "test_files": ["src/test/java/net/sf/jsqlparser/expression/JsonTableExistsTest.java"],
+    "regression_test_class": "net.sf.jsqlparser.expression.JsonTableExistsTest",
+    "regression_test_method": "constructedAndUntypedExistsColumnsRetainOrder",
+    "test_method_new_at_C": true,
+    "test_flags": "none (plain @Test; the new class also has one @ParameterizedTest that is not selected)",
+    "description": "JSON_TABLE value column definitions put the EXISTS keyword before the data type (n EXISTS INT PATH '$.n') instead of after it (n INT EXISTS PATH '$.n').",
+    "stratum": "negative_obvious",
+    "defect_class": "keywords emitted in the wrong order by toString",
+    "why_not_type_fit": "The fix moves an `if (exists) builder.append(\" EXISTS\")` block below the data-type append on the same StringBuilder. Both versions append the same values in a different order, and append order is not something a qualifier on a pseudo-assignment can observe.",
+    "tempting_lattice": "",
+    "risk_notes": "Small diff (3+/3-). The test only uses setters that already exist at C-1."
+  },
+  {
+    "proposed_id": "jsqlparser-json-operator-spacing",
+    "commit_hash": "55b23637604ea249e673140a4a7331e389d2d0ad",
+    "parent_hash": "70139091d9d78f2ddf84aa487004921d78eef936",
+    "parent_date": "2026-08-18",
+    "subject": "Separate JSON operators with spaces so #> deparses correctly (#2487)",
+    "production_files": [
+      {"path": "src/main/java/net/sf/jsqlparser/expression/JsonExpression.java", "added": 4, "deleted": 1}
+    ],
+    "test_files": ["src/test/java/net/sf/jsqlparser/expression/JsonExpressionTest.java"],
+    "regression_test_class": "net.sf.jsqlparser.expression.JsonExpressionTest",
+    "regression_test_method": "testHashArrowOperatorsRoundTrip",
+    "test_method_new_at_C": true,
+    "test_flags": "none",
+    "description": "JsonExpression.toString() wrote each JSON operator directly against its operands (a#>'{b}'). Because '#' is a legal identifier character, the output re-parsed as the comparison a# > '{b}' instead of a JSON path expression.",
+    "stratum": "negative_obvious",
+    "defect_class": "missing separator in rendered SQL",
+    "why_not_type_fit": "The fix only adds literal spaces around the operator inside one StringBuilder chain. Both versions append the same operand and operator values, and the missing whitespace is not a property of any value passed, assigned or returned.",
+    "tempting_lattice": "",
+    "risk_notes": "The parent date (2026-08-18) is earlier than the preferred Sep-Nov window but inside the acceptable range from about July. The parent is commit 70139091, which is also a candidate below."
+  },
+  {
+    "proposed_id": "jsqlparser-select-without-from-clauses",
+    "commit_hash": "70139091d9d78f2ddf84aa487004921d78eef936",
+    "parent_hash": "5c86877dfa8f3d3732dd62a79cf8e17e43d6212d",
+    "parent_date": "2026-08-18",
+    "subject": "fix: keep all clauses when deparsing SELECT without FROM (#2483) (#2484)",
+    "production_files": [
+      {"path": "src/main/java/net/sf/jsqlparser/statement/select/PlainSelect.java", "added": 29, "deleted": 37}
+    ],
+    "test_files": ["src/test/java/net/sf/jsqlparser/statement/select/SelectTest.java"],
+    "regression_test_class": "net.sf.jsqlparser.statement.select.SelectTest",
+    "regression_test_method": "testSelectWithoutFromRetainsWhereGroupByHaving",
+    "test_method_new_at_C": true,
+    "test_flags": "none",
+    "description": "For a SELECT without a FROM clause, PlainSelect.toString() rendered only PREWHERE and WHERE and dropped GROUP BY, HAVING, QUALIFY, WINDOW, PREFERRING, CONNECT BY and EMIT CHANGES.",
+    "stratum": "negative_obvious",
+    "defect_class": "clauses omitted from output (wrong control-flow nesting)",
+    "why_not_type_fit": "The clause-rendering chain sat inside the `if (fromItem != null)` branch, and the fix moves it outside. The bug is which code runs, not what value flows anywhere, and the checker does not look at conditions.",
+    "tempting_lattice": "",
+    "risk_notes": "Most of the production diff is re-indentation from moving a block out of a branch. SelectTest is a very large class, so select by method. The parent's committer date is 2026-08-18 (author date 2026-08-17), earlier than the preferred window. The defect class is similar to the registered eae8eb190c88 (clauses dropped from VALUES), which may reduce variety."
+  },
+  {
+    "proposed_id": "jsqlparser-set-statement-tables",
+    "commit_hash": "4dff61a27c00f9733e91a11da947b3f4764788a6",
+    "parent_hash": "1e0e858b4719a5cb45d7dccf80f1b2a7986cd2ac",
+    "parent_date": "2026-10-29",
+    "subject": "fix: find tables in SET values instead of throwing (#2873)",
+    "production_files": [
+      {"path": "src/main/java/net/sf/jsqlparser/util/TablesNamesFinder.java", "added": 7, "deleted": 2}
+    ],
+    "test_files": ["src/test/java/net/sf/jsqlparser/util/TablesNamesFinderTest.java"],
+    "regression_test_class": "net.sf.jsqlparser.util.TablesNamesFinderTest",
+    "regression_test_method": "testSetStatementFindsTablesInValues",
+    "test_method_new_at_C": true,
+    "test_flags": "none",
+    "description": "TablesNamesFinder threw UnsupportedOperationException for every SET statement except SQL Server ON/OFF options, instead of visiting the assigned value expressions. As a result, tables referenced in SET subqueries, and in MySQL triggers with a SET body, could not be collected.",
+    "stratum": "negative_obvious",
+    "defect_class": "wrong exception behaviour / missing traversal",
+    "why_not_type_fit": "The C-1 code throws whenever a condition holds (getOnOffOptions() == null). The fix replaces the throw with a loop that visits the value expressions. Nothing at C-1 passes a value through a pseudo-assignment that the fix corrects; the defect is the control flow plus a missing visit.",
+    "tempting_lattice": "",
+    "risk_notes": "Small diff. A second new test in the same commit (testMySqlTriggerWithSetBody) also fails at C-1."
+  },
+  {
+    "proposed_id": "jsqlparser-ast-helper-serializable",
+    "commit_hash": "26d3e02a78e061f5fecf2eb2e783bf0482e10840",
+    "parent_hash": "f63ace3babedaee19d282a07b6d55755410cc511",
+    "parent_date": "2026-10-02",
+    "subject": "fix: serialize AST join, sample and interleave helpers (#2753)",
+    "production_files": [
+      {"path": "src/main/java/net/sf/jsqlparser/expression/SpannerInterleaveIn.java", "added": 4, "deleted": 4},
+      {"path": "src/main/java/net/sf/jsqlparser/statement/select/JoinHint.java", "added": 2, "deleted": 1},
+      {"path": "src/main/java/net/sf/jsqlparser/statement/select/SampleClause.java", "added": 2, "deleted": 1}
+    ],
+    "test_files": ["src/test/java/net/sf/jsqlparser/statement/SerializationTest.java"],
+    "regression_test_class": "net.sf.jsqlparser.statement.SerializationTest",
+    "regression_test_method": "serializeSampleClauseAfterMutation",
+    "test_method_new_at_C": true,
+    "test_flags": "none (plain @Test; most other methods added in this commit are @ParameterizedTest)",
+    "description": "SampleClause, JoinHint and SpannerInterleaveIn did not implement Serializable. Java serialization of a parsed statement that contained a TABLESAMPLE/SAMPLE clause, a join hint or a Spanner INTERLEAVE IN clause therefore failed with NotSerializableException.",
+    "stratum": "negative_obvious",
+    "defect_class": "missing marker interface (Serializable) on AST helper classes",
+    "why_not_type_fit": "The fix only adds `implements Serializable` to three class declarations. Whether serialization succeeds at runtime depends on the classes' Java supertypes, not on qualifiers of values at pseudo-assignments, and no value flow changes between C-1 and C.",
+    "tempting_lattice": "",
+    "risk_notes": "Three production files, but only about 9 lines are real changes; the rest is import reordering in SpannerInterleaveIn. SerializationTest was rewritten heavily (196+/6-), and its imports must compile against C-1. They do: production changed only class declarations."
+  }
+]

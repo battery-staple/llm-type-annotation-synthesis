@@ -1,0 +1,213 @@
+[
+  {
+    "proposed_id": "agrona-markfile-subregion-offsets",
+    "commit_hash": "c006bc94088e34354861d3f66b561aa8ebae8d69",
+    "parent_hash": "ac594dd24c9c5b1efcc39921b9e27a8f4ee64075",
+    "parent_date": "2025-06-24",
+    "subject": "Fix possible IndexOutOfBoundsException in MarkFile constructor which creates the parent directory. (#337)",
+    "production_files": [
+      {"path": "agrona/src/main/java/org/agrona/MarkFile.java", "added": 2, "deleted": 2}
+    ],
+    "test_files": ["agrona/src/test/java/org/agrona/MarkFileTest.java"],
+    "regression_test_class": "org.agrona.MarkFileTest",
+    "regression_test_method": "testDirectoryCreatingConstructor",
+    "test_method_new_at_C": true,
+    "test_flags": "none",
+    "description": "The directory-creating MarkFile constructor threw IndexOutOfBoundsException instead of reporting an active mark file, because ensureDirectoryExists passed absolute field offsets to isActive on a buffer that maps only part of the file.",
+    "stratum": "negative_near_miss",
+    "defect_class": "wrong offset expression (absolute vs region-relative, fixed by subtraction)",
+    "why_not_type_fit": "The buggy argument (versionFieldOffset) and the fixed one (versionFieldOffset - offset) are built from the same value, and subtraction keeps the LUB of its operands' qualifiers. If isActive's parameter qualifier p rejects versionFieldOffset's qualifier q at C-1, then LUB(q, q_offset) is also rejected at C, so C-1 and C cannot be told apart. The local offset comes from JDK Math.min, which returns the default qualifier and only accepts arguments that already fit the default, so it cannot carry a distinguishing qualifier, and casts and helper methods cannot add one.",
+    "tempting_lattice": "@AbsoluteOffset (offset in the file) on ensureDirectoryExists' parameters vs @RelativeOffset (offset in the mapped region) on isActive's parameters. This flags C-1, but versionFieldOffset - offset is still @AbsoluteOffset (or top) by LUB, so the upstream fix is rejected as well. Only a disallowed helper method that returns @RelativeOffset could make the fix type-check.",
+    "risk_notes": "Test uses @TempDir, file mapping, and SystemEpochClock with a 5 s activity timeout (not timing-sensitive in practice). At C-1 it fails with IndexOutOfBoundsException where IllegalStateException is expected. isActive is public API, and callers that map the whole file legitimately pass absolute offsets to it."
+  },
+  {
+    "proposed_id": "agrona-asciisequenceview-latin1",
+    "commit_hash": "318c80e6a70b35ccefdaa65d5ad169ebca874477",
+    "parent_hash": "d1decd1495d907f9291bc1916b05c911a9b8c4d9",
+    "parent_date": "2026-07-09",
+    "subject": "[Java] Mask high bytes to Latin-1 in AsciiSequenceView.charAt (#365)",
+    "production_files": [
+      {"path": "agrona/src/main/java/org/agrona/AsciiSequenceView.java", "added": 1, "deleted": 1}
+    ],
+    "test_files": ["agrona/src/test/java/org/agrona/AsciiSequenceViewTest.java"],
+    "regression_test_class": "org.agrona.AsciiSequenceViewTest",
+    "regression_test_method": "shouldMapHighBytesToLatin1WithoutSignExtension",
+    "test_method_new_at_C": true,
+    "test_flags": "none",
+    "description": "AsciiSequenceView.charAt returned sign-extended characters (U+FF80-U+FFFF) for bytes 0x80-0xFF instead of their Latin-1 code points (U+0080-U+00FF).",
+    "stratum": "negative_near_miss",
+    "defect_class": "sign extension fixed by a bit mask",
+    "why_not_type_fit": "DirectBuffer has no unsigned-byte getter to switch to, so the only fix is masking getByte's result with & 0xFF. A bitwise result takes the LUB of its operands' qualifiers and a cast keeps its operand's qualifier, so (char)(b & 0xFF) has the same qualifier as (char)b: any lattice that rejects C-1 at the charAt return (a JDK CharSequence override, default qualifier) also rejects C. A JDK helper such as Byte.toUnsignedInt does not help, because its argument must already fit the default qualifier.",
+    "tempting_lattice": "@SignExtended on getByte's return vs default/@Unsigned at the charAt return, the lattice that makes the registered readline-unsigned benchmark work. It flags C-1, but under the LUB rule the & 0xFF mask cannot drop @SignExtended, so the upstream fix still fails to type-check. Unlike DirectBufferDataInput.readLine, there is no readUnsignedByte-style project method whose return could carry @Unsigned.",
+    "risk_notes": "Same bug family as the registered signedness positives (only the fix shape differs: a mask instead of a choice of read method), so reviewers may expect a positive. The test source has raw U+0080/U+00FF char literals; build.gradle sets options.encoding = 'UTF-8', so it compiles. 1-line fix, plain @Test."
+  },
+  {
+    "proposed_id": "agrona-int2inthashmap-replace-missingvalue",
+    "commit_hash": "2d384db5d137c39ae600390ceed60e90fb0e956c",
+    "parent_hash": "351490fffb8e606a097393e398e89d16f937e9c9",
+    "parent_date": "2026-07-06",
+    "subject": "[Java] Reject missingValue in Int2IntHashMap.replace (#364)",
+    "production_files": [
+      {"path": "agrona/src/main/java/org/agrona/collections/Int2IntHashMap.java", "added": 12, "deleted": 0}
+    ],
+    "test_files": ["agrona/src/test/java/org/agrona/collections/Int2IntHashMapTest.java"],
+    "regression_test_class": "org.agrona.collections.Int2IntHashMapTest",
+    "regression_test_method": "replaceShouldThrowIllegalArgumentExceptionIfValueIsMissingValue",
+    "test_method_new_at_C": true,
+    "test_flags": "none",
+    "description": "Int2IntHashMap.replace accepted missingValue as the new value, so the entry vanished from get, containsKey and iteration while size() still counted it, instead of throwing IllegalArgumentException.",
+    "stratum": "negative_near_miss",
+    "defect_class": "missing runtime rejection of a sentinel argument",
+    "why_not_type_fit": "The sentinel arrives as an ordinary int argument from the caller, and the fix is a runtime equality test that throws. The SubtypingChecker never checks conditions and does not refine on the false branch of == against a non-literal field value, so after the guard at C, value has the same qualifier as at C-1. Any lattice that rejects storing value into entries at C-1 also rejects it at C. Annotating the parameter @NotMissing only moves the obligation to callers and cannot produce the IllegalArgumentException.",
+    "tempting_lattice": "@MaybeMissing (top) vs @NotMissing (bottom) on map values, with entries[] holding @NotMissing. This flags the store at C-1, but `if (missingValue == value) throw` does not refine value, so the store is still flagged at C. Making it pass needs a helper with @EnsuresQualifierIf whose body cannot establish the qualifier, which makes it a disallowed qualifier source or a single-use tag.",
+    "risk_notes": "Test uses assertThrowsExactly and checks the exact message 'cannot accept missingValue', so an equivalent fix with different wording fails. A sibling new test covers the 3-arg overload (replaceShouldThrowIllegalArgumentExceptionIfNewValueIsMissingValue). Reviewers may see sentinel misuse as close to the positive family (a sentinel passed where a user value is expected). It is argued negative because the value is caller-supplied and the fix is a runtime guard."
+  },
+  {
+    "proposed_id": "agrona-int2objectcache-remove-miss",
+    "commit_hash": "08b5cab17d70beecc91ac4d892fcd168d244d9d5",
+    "parent_hash": "89d95c0f8627acb4c2961e68e7d99e71158f4cb2",
+    "parent_date": "2025-12-17",
+    "subject": "Int2ObjectCache remove broken when cache full. (#351)",
+    "production_files": [
+      {"path": "agrona/src/main/java/org/agrona/collections/Int2ObjectCache.java", "added": 4, "deleted": 3}
+    ],
+    "test_files": ["agrona/src/test/java/org/agrona/collections/Int2ObjectCacheTest.java"],
+    "regression_test_class": "org.agrona.collections.Int2ObjectCacheTest",
+    "regression_test_method": "removeShouldReturnNullWhenKeyNotPresentEvenIfSetIsFull",
+    "test_method_new_at_C": true,
+    "test_flags": "none",
+    "description": "Int2ObjectCache.remove returned the last value it examined in a full set when the key was absent, instead of returning null.",
+    "stratum": "negative_near_miss",
+    "defect_class": "stale loop variable returned (wrong value of the right role)",
+    "why_not_type_fit": "C-1 and C both return an element read from the same values[] array through the same (V) cast. The only difference is which local is returned on the not-found path: the last value scanned or null. Both are values of the same role and both may be null, so NullnessChecker sees @Nullable either way, and any marker qualifier on values[] applies equally to value and result.",
+    "tempting_lattice": "A nullable return meaning 'null on a miss', or @MatchedValue vs @UnmatchedValue. Nullness reports nothing at either version because V is already nullable. A @MatchedValue qualifier could only come from the key-equality branch, and conditions never refine, so it would be a single-use 'this is the correct variable' annotation.",
+    "risk_notes": "None notable: 1 file, 7 changed lines, plain new @Test, no new symbols needed. At C-1 assertNull fails (returns \"two\")."
+  },
+  {
+    "proposed_id": "agrona-unsafebuffer-wrap-address-adjustment",
+    "commit_hash": "89d95c0f8627acb4c2961e68e7d99e71158f4cb2",
+    "parent_hash": "fd17a3e6d352619d61e0a949f484aeb06c875031",
+    "parent_date": "2025-12-15",
+    "subject": "Fixes a bug in UnsafeBuffer.wrap with raw memory address. (#348)",
+    "production_files": [
+      {"path": "agrona/src/main/java/org/agrona/concurrent/UnsafeBuffer.java", "added": 1, "deleted": 0}
+    ],
+    "test_files": ["agrona/src/test/java/org/agrona/concurrent/UnsafeBufferTest.java"],
+    "regression_test_class": "org.agrona.concurrent.UnsafeBufferTest",
+    "regression_test_method": "wrapForRawMemoryAddressShouldResetWrapAdjustment",
+    "test_method_new_at_C": true,
+    "test_flags": "none (concrete class; extends abstract MutableDirectBufferTests)",
+    "description": "UnsafeBuffer.wrap(long address, int length) kept the wrapAdjustment from an earlier array or ByteBuffer wrap, so wrapAdjustment() and offset-based accesses used a stale adjustment.",
+    "stratum": "negative_near_miss",
+    "defect_class": "missing field reset (stale offset adjustment)",
+    "why_not_type_fit": "The fix adds a single field store, wrapAdjustment = 0. At C-1 there is no pseudo-assignment at that point for the checker to reject, and the stale value and the reset value are adjustments of the same role. Flow refinement covers locals only and field types may not change, so an @EnsuresQualifier postcondition on wrapAdjustment cannot be discharged at either version.",
+    "tempting_lattice": "@ArrayAdjustment vs @NoAdjustment (or @Stale vs @Fresh) on the wrapAdjustment field, with @EnsuresQualifier(\"wrapAdjustment\") on wrap(long,int). With the field's declared type fixed and no field refinement, the postcondition fails to verify at both C-1 and C. It would only be a single-use 'reset happened' tag.",
+    "risk_notes": "Test allocates a direct ByteBuffer and uses BufferUtil.address and wrapAdjustment(), which both exist at C-1. 1-line fix."
+  },
+  {
+    "proposed_id": "agrona-countersmanager-label-leak",
+    "commit_hash": "205f1a26c37a712aeb488bb5b6694126301f38d8",
+    "parent_hash": "d54851ebd71f978de5ab027423f4a1b04744199e",
+    "parent_date": "2026-11-19",
+    "subject": "Ensure label is written before setting free-for-reuse deadline to prevent counter leak (#403)",
+    "production_files": [
+      {"path": "agrona/src/main/java/org/agrona/concurrent/status/CountersManager.java", "added": 4, "deleted": 3}
+    ],
+    "test_files": ["agrona/src/test/java/org/agrona/concurrent/status/CountersManagerTest.java"],
+    "regression_test_class": "org.agrona.concurrent.status.CountersManagerTest",
+    "regression_test_method": "shouldCopeWithNullLabel",
+    "test_method_new_at_C": true,
+    "test_flags": "none",
+    "description": "CountersManager.allocate leaked a counter id when writing the label threw (for example for a null label): the record was already marked not-free-to-reuse, so the id returned to the free list was never reused and available() decreased.",
+    "stratum": "negative_near_miss",
+    "defect_class": "statement ordering on the exception path (NPE-triggered symptom)",
+    "why_not_type_fit": "The fix only moves the FREE_FOR_REUSE_DEADLINE store after putLabel. No expression, argument or return value changes, so every pseudo-assignment has the same qualifiers at C-1 and C. Under NullnessChecker the label parameter is @NonNull at both versions, and if it were made @Nullable, the dereference in putLabel would be flagged at both.",
+    "tempting_lattice": "@Nullable String label (the test passes null) under NullnessChecker, or a @Published vs @Unpublished record-state tag. Nullness flags putLabel at both versions, and the guided repair would be a null guard rather than the reordering.",
+    "risk_notes": "Deliberate false-positive risk: Objects.requireNonNull(label) placed before nextCounterId also makes this test pass without fixing the ordering defect, which still leaks counters on charset or bounds failures (upstream added that guard in the next commit, 1e65019a). If a stricter test is wanted, shouldCopeWithInvalidDirectBufferLabelOffset (also new) fails at C-1 via IOOBE, but an up-front Objects.checkFromIndexSize also passes it. Avoid shouldCopeWithUnusualCharset: it needs the ISO-2022-CN charset (jdk.charsets module)."
+  },
+  {
+    "proposed_id": "agrona-counters-label-length-clamp",
+    "commit_hash": "771c8a9f0b243bcba3e11be16852517420b8f34f",
+    "parent_hash": "bc601e9beb52413eec892f749564d5e4156c574f",
+    "parent_date": "2026-10-10",
+    "subject": "[Java] Clamp stored counter label length before use (#383)",
+    "production_files": [
+      {"path": "agrona/src/main/java/org/agrona/concurrent/status/CountersManager.java", "added": 2, "deleted": 1},
+      {"path": "agrona/src/main/java/org/agrona/concurrent/status/CountersReader.java", "added": 2, "deleted": 1}
+    ],
+    "test_files": ["agrona/src/test/java/org/agrona/concurrent/status/CountersManagerTest.java"],
+    "regression_test_class": "org.agrona.concurrent.status.CountersManagerTest",
+    "regression_test_method": "shouldNotAppendLabelOutsideRecordWhenLabelLengthIsCorrupted",
+    "test_method_new_at_C": true,
+    "test_flags": "none",
+    "description": "CountersManager.appendToLabel and the CountersReader label read used the label length stored in shared metadata without clamping it to [0, MAX_LABEL_LENGTH]. A corrupted length made appendToLabel fail with IndexOutOfBoundsException or write past the record, and made label reads try to allocate up to 2 GiB.",
+    "stratum": "negative_near_miss",
+    "defect_class": "missing clamp of a length read from shared memory",
+    "why_not_type_fit": "The fix wraps the stored length in Math.max(0, Math.min(stored, MAX_LABEL_LENGTH)), and the clamped value then flows through the same arithmetic and arguments as before. A clamped-vs-unclamped qualifier would have to come from JDK Math.min/max, whose parameters take the default qualifier. If the stored length fits that default, it also fits wherever C-1 used it, so no lattice separates C-1 from C. The clamp is a value-range property, which needs the Index/Value checkers and is outside a marker lattice.",
+    "tempting_lattice": "Taint-style @Untrusted/@SharedMemoryLength on AtomicBuffer.getIntVolatile's return vs @Validated at putStringWithoutLengthAscii's length parameter. This flags C-1, but at C passing the @Untrusted stored length into Math.min is itself rejected (JDK parameters take the default qualifier), so the clamp cannot act as a sanitizer. Annotating getIntVolatile would also flood every other record and counter read in the project.",
+    "risk_notes": "Use this method rather than the sibling new method shouldClampCorruptedLabelLengthWhenReadingLabel: at C-1 that one executes new byte[Integer.MAX_VALUE], and JUnit Platform rethrows the resulting OutOfMemoryError as unrecoverable, which may abort the test JVM. The chosen method fails at C-1 with IndexOutOfBoundsException (negative length in putStringWithoutLengthAscii) only while bounds checks are on (the default; off if agrona.disable.bounds.checks=true). Fix spans two production files (4 changed lines)."
+  },
+  {
+    "proposed_id": "agrona-ioutil-delete-symlinks",
+    "commit_hash": "d001aad20e49bc5d21b0dc0e37a20a2aaa7468b0",
+    "parent_hash": "771c8a9f0b243bcba3e11be16852517420b8f34f",
+    "parent_date": "2026-10-10",
+    "subject": "Do not follow symbolic links in IoUtil.delete (#384)",
+    "production_files": [
+      {"path": "agrona/src/main/java/org/agrona/IoUtil.java", "added": 12, "deleted": 8}
+    ],
+    "test_files": ["agrona/src/test/java/org/agrona/IoUtilTest.java"],
+    "regression_test_class": "org.agrona.IoUtilTest",
+    "regression_test_method": "deleteIgnoreFailuresShouldNotFollowSymbolicLinks",
+    "test_method_new_at_C": true,
+    "test_flags": "none (@DisabledOnOs(WINDOWS))",
+    "description": "IoUtil.delete followed symbolic links to directories, deleting the contents of link targets outside the tree being deleted, and could not remove dangling links.",
+    "stratum": "negative_obvious",
+    "defect_class": "wrong file-system semantics (follows symbolic links)",
+    "why_not_type_fit": "The fix swaps File.exists/isDirectory for Files.exists/isDirectory(path, NOFOLLOW_LINKS), a different JDK call with the same argument and boolean result types. The calls are used only in conditions, which the checker never inspects, so no value reaches a pseudo-assignment differently.",
+    "tempting_lattice": "",
+    "risk_notes": "Needs symlink creation in @TempDir (fine on Linux and macOS). At C-1 the failure may be the assertion that the outside file still exists, or an exception from deleting the non-empty directory (the dangling link is left behind). The second new method, deleteErrorHandlerShouldNotFollowSymbolicLinks, is an alternative."
+  },
+  {
+    "proposed_id": "agrona-formatduration-suffix",
+    "commit_hash": "9776323cc312830c797c26c9e57275b4bc0a10ae",
+    "parent_hash": "b2801ab2bb4bb20e84fc55f702e2c5a0f9a8580f",
+    "parent_date": "2025-12-25",
+    "subject": "[Java] Always add a suffix to the formatted duration.",
+    "production_files": [
+      {"path": "agrona/src/main/java/org/agrona/SystemUtil.java", "added": 3, "deleted": 3}
+    ],
+    "test_files": ["agrona/src/test/java/org/agrona/SystemUtilTest.java"],
+    "regression_test_class": "org.agrona.SystemUtilTest",
+    "regression_test_method": "shouldFormatDuration",
+    "test_method_new_at_C": false,
+    "test_flags": "parameterized (@CsvSource, 13 rows; rows edited, method exists at C-1)",
+    "description": "SystemUtil.formatDuration returned durations that are not a whole number of microseconds without a unit suffix (for example \"999\" instead of \"999ns\"), contrary to its documentation.",
+    "stratum": "negative_obvious",
+    "defect_class": "wrong format / literal text",
+    "why_not_type_fit": "The change is in the String returned on the fall-through path: Long.toString(d) at C-1 vs d + \"ns\" at C. Both are non-null Strings built from the same long. String content is invisible to a marker lattice and to nullness.",
+    "tempting_lattice": "",
+    "risk_notes": "Parameterized and assertion-only (CSV rows changed). formatDuration was introduced two commits earlier on the same day (c129bf6a); C-1's Javadoc already promised '123ns'. 2 of the 6 changed production lines are Javadoc."
+  },
+  {
+    "proposed_id": "agrona-expandableringbuffer-resize-failure",
+    "commit_hash": "b4858542512fef2d52402ce454df679d97aaf414",
+    "parent_hash": "6a57dd3df11c4ca1d73ebb791218b2499ff8d6b0",
+    "parent_date": "2026-08-31",
+    "subject": "ExpandableRingBuffer align bug (#370)",
+    "production_files": [
+      {"path": "agrona/src/main/java/org/agrona/ExpandableRingBuffer.java", "added": 10, "deleted": 5}
+    ],
+    "test_files": ["agrona/src/test/java/org/agrona/ExpandableRingBufferTest.java"],
+    "regression_test_class": "org.agrona.ExpandableRingBufferTest",
+    "regression_test_method": "shouldRefuseMessageThatDoesNotFitBeforeWrapAtMaxCapacity",
+    "test_method_new_at_C": true,
+    "test_flags": "none",
+    "description": "ExpandableRingBuffer.append ignored a failed resize at maximum capacity when the free space was not contiguous, then wrote the message past the end of the buffer (IndexOutOfBoundsException, or memory corruption off-heap without bounds checks) instead of returning false.",
+    "stratum": "negative_obvious",
+    "defect_class": "ignored failure result (missing handling)",
+    "why_not_type_fit": "The defect is that the outcome of resize is not acted on. The fix makes resize report success and adds early returns. The remaining capacity guard is a comparison of total free space, and conditions are never checked, so no pseudo-assignment differs between C-1 and C in a way a qualifier could separate.",
+    "tempting_lattice": "",
+    "risk_notes": "The upstream fix changes the private method resize from void to boolean, which the repair stage is not allowed to do. A signature-preserving fix exists (e.g. re-check capacity or contiguous space after resize and return false). The test mocks MessageConsumer with Mockito. At C-1 it fails with IndexOutOfBoundsException from writeMessage."
+  }
+]

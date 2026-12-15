@@ -1,0 +1,157 @@
+[
+  {
+    "proposed_id": "roaringbitmap-run-iterator-advance-rewind",
+    "commit_hash": "5268d7178913d3a9137fd3400736dd1b93309b62",
+    "parent_hash": "117ac93f4dc6360082633afe0c16ef2799495921",
+    "parent_date": "2026-11-14",
+    "subject": "Prevent run container iterators from rewinding in advanceIfNeeded (#909)",
+    "production_files": [
+      {"path": "roaringbitmap/src/main/java/org/roaringbitmap/RunContainer.java", "added": 2, "deleted": 2},
+      {"path": "roaringbitmap/src/main/java/org/roaringbitmap/buffer/MappeableRunContainer.java", "added": 4, "deleted": 4}
+    ],
+    "test_files": ["roaringbitmap/src/test/java/org/roaringbitmap/AdvanceIfNeededNoRewindTest.java"],
+    "regression_test_class": "org.roaringbitmap.AdvanceIfNeededNoRewindTest",
+    "regression_test_method": "heapRunIteratorsDoNotRewind",
+    "test_method_new_at_C": true,
+    "test_flags": "none",
+    "description": "On run containers, advanceIfNeeded on forward and reverse int iterators moved the iterator backwards when the target lay behind the current position inside the current run, so values that had already been returned were returned again.",
+    "stratum": "negative_near_miss",
+    "defect_class": "wrong value of the right role: in-run offset reset instead of kept monotone",
+    "why_not_type_fit": "The fix replaces `le = minval - base` with `le = Math.max(le, minval - base)` (and the reverse analogue). The old and new values are both in-run offsets computed from the same operands, and the defect is an ordering relation between the new offset and the current one. Arithmetic takes the LUB of its operands and Math.max is an unannotated JDK method, so no qualifier on le, minval or base rejects the C-1 assignment while accepting the C one. The guards `base > minval` and `base + maxlength < maxval` are comparisons, which are never checked.",
+    "tempting_lattice": "@RunOffset vs @LowValue (in-run offset vs 16-bit low value), or @Advanced/@MayRewind on `le`. `minval - base` is the same expression at C-1 and C, so it gets the same LUB qualifier in both versions. Math.max's return cannot be annotated, so even a single-use @NotRewound tag could not be produced at C without a cast or helper.",
+    "risk_notes": "The named method exercises only RunContainer.java (heap forward and reverse iterators). The MappeableRunContainer half of the fix is covered by sibling new methods arrayBackedMappeableRunIteratorsDoNotRewind and directMappeableRunIteratorsDoNotRewind; heapFlyweightRunIteratorsDoNotRewind is another option. The sibling reverseAdvanceStillMovesWithinCurrentRun probably passes at C-1 too, so do not use it. The test class is new and uses only symbols that already exist at the parent. The parent is a release version-bump commit (gradle.properties only)."
+  },
+  {
+    "proposed_id": "roaringbitmap-tolongarray-trailing-word",
+    "commit_hash": "eaa61caff211f10becbcb487b4e92284c68f1da2",
+    "parent_hash": "b0a2e3649a1e7702d6cf154211dac1b3f9133870",
+    "parent_date": "2026-10-16",
+    "subject": "Fix BitSetUtil.toLongArray trailing zero word for bitmaps below 64 (#856)",
+    "production_files": [
+      {"path": "roaringbitmap/src/main/java/org/roaringbitmap/BitSetUtil.java", "added": 1, "deleted": 4}
+    ],
+    "test_files": [
+      "roaringbitmap/src/test/java/org/roaringbitmap/RoaringBitSetTest.java",
+      "roaringbitmap/src/test/java/org/roaringbitmap/TestBitSetUtil.java"
+    ],
+    "regression_test_class": "org.roaringbitmap.RoaringBitSetTest",
+    "regression_test_method": "testToLongArrayMatchesBitSet",
+    "test_method_new_at_C": true,
+    "test_flags": "none",
+    "description": "BitSetUtil.toLongArray, and RoaringBitSet.toLongArray which delegates to it, returned an extra trailing zero word whenever the largest value was below 64, unlike java.util.BitSet.toLongArray.",
+    "stratum": "negative_near_miss",
+    "defect_class": "off-by-one size computation within one role (word count)",
+    "why_not_type_fit": "C-1 computes the word count as `Math.max(last, Long.SIZE)` rounded down to a multiple of 64, divided by 64, plus one. C computes `last / Long.SIZE + 1`. Both are int arithmetic on the same bit index, so under LUB propagation they carry the same qualifier (the C-1 path also goes through the unannotated JDK Math.max). The only sink is the array-size position of `new long[wordsInUse]`. The defect is a wrong value of the right role for small inputs, which no pseudo-assignment check can see.",
+    "tempting_lattice": "@BitIndex vs @WordCount. Tagging `last` @BitIndex and requiring @WordCount for the array length fails: `last / Long.SIZE + 1` still carries @BitIndex under LUB, so C would be flagged too. Because C-1 passes through Math.max (default qualifier), C-1 could even look cleaner than C. Converting units needs a cast or a helper, and both are disallowed.",
+    "risk_notes": "Small and self-contained. An alternative regression method is org.roaringbitmap.TestBitSetUtil#testLastValueAtWordBoundaries (also new), but it relies on the assertEqualBitsets helper modified in the same commit. The parent is the toByteArray fix below (b0a2e364), so the two candidates are consecutive."
+  },
+  {
+    "proposed_id": "roaringbitmap-64-remove-container-type",
+    "commit_hash": "c037cc6eaa9d0cbea7bbca3bd044b80c79ab524b",
+    "parent_hash": "f2289086f4204df51a1d9c4e494d50ffa3ee8988",
+    "parent_date": "2026-09-10",
+    "subject": "Preserve replacement containers in Roaring64Bitmap.remove (#853)",
+    "production_files": [
+      {"path": "roaringbitmap/src/main/java/org/roaringbitmap/longlong/Roaring64Bitmap.java", "added": 1, "deleted": 9}
+    ],
+    "test_files": ["roaringbitmap/src/test/java/org/roaringbitmap/longlong/TestRoaring64Bitmap.java"],
+    "regression_test_class": "org.roaringbitmap.longlong.TestRoaring64Bitmap",
+    "regression_test_method": "testPortableRoundTripAfterRemoveChangesContainerType",
+    "test_method_new_at_C": true,
+    "test_flags": "parameterized (@ParameterizedTest @ValueSource(longs = {0L, 1099511627776L, Long.MIN_VALUE}))",
+    "description": "Roaring64Bitmap.remove(long) discarded the container returned by the container-level remove. A bitmap container that dropped to 4096 values therefore stayed an under-full bitmap container, and a portable serialization round trip of the bitmap produced different contents.",
+    "stratum": "negative_near_miss",
+    "defect_class": "discarded return value (replacement container dropped)",
+    "why_not_type_fit": "C-1 calls `containerWithIdx.getContainer().remove(low)` and ignores the returned replacement container. C delegates to the existing removeLong, which stores it with replaceContainer. SubtypingChecker cannot require a return value to be used, and the stale container is reached through a method-call expression that local-only flow refinement cannot retag after the mutating call. No pseudo-assignment at C-1 receives a value of the wrong qualifier.",
+    "tempting_lattice": "@Current/@Superseded (or @Fresh/@Stale) containers, with Container.remove returning @Fresh and its receiver tagged @Superseded afterwards. This fails because there is no typestate on the receiver object. @EnsuresQualifier on `this` cannot refine `containerWithIdx.getContainer()` (not a local), and the ignored @Fresh result generates no check.",
+    "risk_notes": "This is the only test in the commit, and it is @ParameterizedTest with 3 invocations; selecting it by class plus method is unverified in preflight. The fix only calls removeLong, which already exists at the parent, so the test patch compiles at C-1. The parent date is 2026-09-10; the commit date is 2026-10-05."
+  },
+  {
+    "proposed_id": "roaringbitmap-64-runoptimize-convert",
+    "commit_hash": "3046d3a953b799595a100aa2f6b093ad5a323dd6",
+    "parent_hash": "80ea85246460bf2f301f0a087121cb3f9e269cad",
+    "parent_date": "2026-10-26",
+    "subject": "Roaring64Bitmap.runOptimize: keep array and bitmap containers it converts runs into",
+    "production_files": [
+      {"path": "roaringbitmap/src/main/java/org/roaringbitmap/longlong/Roaring64Bitmap.java", "added": 3, "deleted": 1}
+    ],
+    "test_files": ["roaringbitmap/src/test/java/org/roaringbitmap/longlong/TestRoaring64Bitmap.java"],
+    "regression_test_class": "org.roaringbitmap.longlong.TestRoaring64Bitmap",
+    "regression_test_method": "testRunOptimizeConvertsRunsThatAreNoLongerCompact",
+    "test_method_new_at_C": true,
+    "test_flags": "none",
+    "description": "Roaring64Bitmap.runOptimize() stored the optimized container only when it was a run container. Run containers that had become larger than the equivalent array or bitmap container were never converted back and kept their oversized encoding.",
+    "stratum": "negative_near_miss",
+    "defect_class": "missing store on one branch (converted container dropped)",
+    "why_not_type_fit": "The only pseudo-assignment, `containerIterator.replace(freshContainer)`, receives the same expression at C-1 and C. The defect is that this call sits inside `if (freshContainer instanceof RunContainer)`, so a non-run result is silently dropped while the old container, with correct contents, stays in place. Conditions and instanceof tests are never checked, an unused value is never an error, and nothing at C-1 flows into a position with the wrong qualifier.",
+    "tempting_lattice": "@Optimized/@Unoptimized (or @Fresh/@Stale) containers, requiring the tree to hold @Optimized ones. This fails because at C-1 no unoptimized container is ever passed to a sink: the old container simply stays in the tree without any pseudo-assignment, and runOptimize's return qualifier is the same in both versions.",
+    "risk_notes": "NOT on master: the commit is on origin/doc-runoptimize. Its tree is identical to master's squash c8e7a43a (#886), but that squash touches 4 production files plus README.md. The parent 80ea8524 is master's dda30fae plus Javadoc/README-only edits, verified to contain no code lines. If the pipeline needs master-reachable commits, use C=c8e7a43a28471931ba375b23aec3874bcc9c7a7e with parent dda30fae2bce83f3e7680e768024ed86594d6022 instead: same code fix, but it breaks the 1-3 file rule (the 3 extra files are Javadoc-only). The test needs about 32k single-value adds and is fast."
+  },
+  {
+    "proposed_id": "roaringbitmap-tobytearray-length",
+    "commit_hash": "b0a2e3649a1e7702d6cf154211dac1b3f9133870",
+    "parent_hash": "c1cc24ab52933d65db40bda33ed687e02d826a4f",
+    "parent_date": "2026-10-12",
+    "subject": "Fix BitSetUtil.toByteArray length and write it without an intermediate long[] (#858)",
+    "production_files": [
+      {"path": "roaringbitmap/src/main/java/org/roaringbitmap/BitSetUtil.java", "added": 46, "deleted": 5}
+    ],
+    "test_files": [
+      "roaringbitmap/src/test/java/org/roaringbitmap/RoaringBitSetTest.java",
+      "roaringbitmap/src/test/java/org/roaringbitmap/TestBitSetUtil.java"
+    ],
+    "regression_test_class": "org.roaringbitmap.RoaringBitSetTest",
+    "regression_test_method": "testToByteArrayMatchesBitSet",
+    "test_method_new_at_C": true,
+    "test_flags": "none",
+    "description": "BitSetUtil.toByteArray, and RoaringBitSet.toByteArray which delegates to it, returned 64 bytes per 64-bit word (the real bytes followed by zero padding) instead of the minimal byte array returned by java.util.BitSet.toByteArray. Near the top of the int range the size computation also overflowed.",
+    "stratum": "negative_near_miss",
+    "defect_class": "wrong size computation (bit count used as byte count)",
+    "why_not_type_fit": "C-1 allocates `words.length * Long.SIZE` bytes; C allocates `bitmap.last() / Byte.SIZE + 1`. Both are int arithmetic over JDK constants and array lengths, which cannot carry project annotations, and the sinks (ByteBuffer.allocate / new byte[]) are unannotated JDK positions. Under LUB propagation the C-1 and C sizes get the same qualifier, so the bits-vs-bytes slip is invisible to a marker lattice.",
+    "tempting_lattice": "@Bits/@Bytes unit qualifiers. These would need Long.SIZE to be @Bits and Byte.SIZE or Long.BYTES to be different, but JDK constants cannot be annotated (annotation-only sources, no stubs). Dividing a @Bits value by 8 still yields @Bits under LUB, so C would be flagged as well. Only a conversion helper or cast could produce @Bytes.",
+    "risk_notes": "The master commit mixes the fix with a rewrite that writes the output directly from the containers: 51 changed lines, near the size limit, and the C diff is much larger than the minimal fix. A cleaner pure-fix alternative with the same parent and the same test method is 5a74d7ec8ec921e00b129472e24feb4a7e9aba58 (BitSetUtil.java +10/-2), but it is only on branch origin/tobytearray-direct, not master. At C-1, toByteArray also inherits the toLongArray trailing-word bug fixed in eaa61caf; the test fails at C-1 either way."
+  },
+  {
+    "proposed_id": "roaringbitmap-buffer-array-equals",
+    "commit_hash": "4b39aecb5004de98d95d7a42240ec42b0e11b21f",
+    "parent_hash": "1add1bd95854f18346375bff46b3c57b3dfb467a",
+    "parent_date": "2026-10-27",
+    "subject": "Fix equals of MutableRoaringArray and ImmutableRoaringArray (#893)",
+    "production_files": [
+      {"path": "roaringbitmap/src/main/java/org/roaringbitmap/buffer/ImmutableRoaringArray.java", "added": 5, "deleted": 2},
+      {"path": "roaringbitmap/src/main/java/org/roaringbitmap/buffer/MutableRoaringArray.java", "added": 5, "deleted": 2}
+    ],
+    "test_files": ["roaringbitmap/src/test/java/org/roaringbitmap/buffer/MutableRoaringArrayTest.java"],
+    "regression_test_class": "org.roaringbitmap.buffer.MutableRoaringArrayTest",
+    "regression_test_method": "equalsComparesContent",
+    "test_method_new_at_C": true,
+    "test_flags": "@Timeout(10)",
+    "description": "MutableRoaringArray.equals and ImmutableRoaringArray.equals never returned true. They accepted only ImmutableRoaringArray arguments, never advanced their container pointers (so comparing two equal non-empty arrays looped forever), and fell through to return false.",
+    "stratum": "negative_obvious",
+    "defect_class": "equals content / loop control",
+    "why_not_type_fit": "The fix widens an instanceof test, adds the missing pointer advances in the comparison loop, and adds the missing `return true`. These are equality semantics and loop control flow; no value flows into an argument, return or assignment position of the wrong role. instanceof tests and loop conditions are never checked, and the equals(Object) signature is fixed.",
+    "tempting_lattice": "",
+    "risk_notes": "The test has @Timeout(10) as a guard against the C-1 infinite loop. At C-1 it fails quickly on the first assertEquals (MutableRoaringArray.equals rejects the non-ImmutableRoaringArray argument), so the timeout should not be reached. It reads the package-private highLowContainer field, which is unchanged."
+  },
+  {
+    "proposed_id": "roaringbitmap-navigablemap-portable-strict",
+    "commit_hash": "210b69bf298202058f1bc1f57226f4a5acf9a61c",
+    "parent_hash": "4b39aecb5004de98d95d7a42240ec42b0e11b21f",
+    "parent_date": "2026-11-01",
+    "subject": "Make Roaring64NavigableMap.deserializePortable strict, like Roaring64Bitmap (#894)",
+    "production_files": [
+      {"path": "roaringbitmap/src/main/java/org/roaringbitmap/longlong/Roaring64NavigableMap.java", "added": 21, "deleted": 9}
+    ],
+    "test_files": ["roaringbitmap/src/test/java/org/roaringbitmap/longlong/TestRoaring64NavigableMap.java"],
+    "regression_test_class": "org.roaringbitmap.longlong.TestRoaring64NavigableMap",
+    "regression_test_method": "testDeserializePortableRejectsDuplicateBucketKeys",
+    "test_method_new_at_C": true,
+    "test_flags": "none",
+    "description": "Roaring64NavigableMap.deserializePortable accepted malformed portable streams. A duplicate or decreasing bucket key silently replaced an earlier bucket, a negative bucket count was read as an empty bitmap, empty buckets were kept, and a failed read left the bitmap cleared or partially filled.",
+    "stratum": "negative_obvious",
+    "defect_class": "missing input validation / failure atomicity",
+    "why_not_type_fit": "The fix adds runtime checks (strictly increasing unsigned bucket keys, bucket count in [0, 2^32)) that throw IOException, skips empty buckets, and builds into a temporary map so that a failed read leaves the bitmap unchanged. Each duplicate key is an individually well-formed key; the defect is a relation between consecutive inputs plus missing error handling. Comparisons and conditions are never checked, refinement from `if (...) throw` is unavailable, and the map sink is an unannotated JDK method.",
+    "tempting_lattice": "",
+    "risk_notes": "The test uses helper methods (portableBuckets, readPortable, PORTABLE_SUPPLIERS) added in the same test patch, plus imports that already exist at the parent. Sibling new methods testDeserializePortableRejectsDecreasingBucketKeys, testDeserializePortableRejectsInvalidBucketCount, testDeserializePortableDropsEmptyBuckets and testFailedDeserializePortableLeavesTheBitmapUnchanged also fail at C-1. The parent is the equals fix above (4b39aecb), so the two candidates are consecutive."
+  }
+]

@@ -1,0 +1,143 @@
+[
+  {
+    "proposed_id": "wiremock-gzip-mislabelled-body",
+    "commit_hash": "1770b9f22b39e2e8164042d22af66f3fd09dd5be",
+    "parent_hash": "ffb1bd807cab17480e7de90a2205fd8f020b3262",
+    "parent_date": "2026-11-16",
+    "subject": "fix: tolerate request bodies mislabelled as gzip",
+    "production_files": [
+      {"path": "wiremock-core/src/main/java/com/github/tomakehurst/wiremock/common/StreamSources.java", "added": 9, "deleted": 1}
+    ],
+    "test_files": [
+      "src/test/java/com/github/tomakehurst/wiremock/GzipAcceptanceTest.java",
+      "src/test/java/com/github/tomakehurst/wiremock/common/entity/EntityTest.java"
+    ],
+    "regression_test_class": "com.github.tomakehurst.wiremock.common.entity.EntityTest",
+    "regression_test_method": "leavesDataUnchangedWhenLabelledGzipButNotGzipped",
+    "test_method_new_at_C": true,
+    "test_flags": "none for the selected method (pure unit test, no server); the same commit also adds GzipAcceptanceTest$ChunkedTransferEncoding#acceptsAndLogsRequestLabelledGzipWhoseBodyIsNotGzipped, which starts a WireMock server",
+    "description": "Decompressing an entity labelled as gzip-compressed whose bytes are not actually gzipped (or are empty) threw ZipException/EOFException instead of passing the data through unchanged.",
+    "stratum": "negative_near_miss",
+    "defect_class": "trusting an encoding label without checking the content (missing magic-byte check)",
+    "why_not_type_fit": "Entity.decompress passes the same unverified streamSource field to StreamSources.decompressingGzip at C-1 and at C; the fix is a runtime magic-byte check on a separately read header array that picks between wrapping in GZIPInputStream and passing through. Whether the data really is gzip depends on the runtime CompressionType label and the actual bytes, not on any declaration-level flow. The only existing predicate, Gzip.isGzipped(byte[]), could refine a byte array but never the stream that is decoded. So no pseudo-assignment differs between C-1 and C.",
+    "tempting_lattice": "@Gzipped/@VerifiedGzip vs @PlainBytes on InputStreamSource/InputStream, with decompressingGzip or the decompressing source requiring @Gzipped. It fails because the identical unrefined streamSource argument reaches decompressingGzip in both versions, so C would be flagged too. The real sink, the GZIPInputStream constructor, is JDK code that cannot be annotated. The 'is gzip' fact lives in a runtime enum plus the bytes, so only a single-use tag on the post-check value could encode the fix.",
+    "risk_notes": "If triage runs every changed test method, the GzipAcceptanceTest addition starts a server. At C-1, GzipCompressingInputStreamSource also wraps with GZIPInputStream (an unrelated oddity), which a compressed/uncompressed lattice might flag as an extra, version-independent error. The fixer would need runtime peek/unread logic (PushbackInputStream) that no checker error points to."
+  },
+  {
+    "proposed_id": "wiremock-recording-invalid-json-body",
+    "commit_hash": "bacd7165ee20d3c4e3d8d36866ccfdfe1c5db902",
+    "parent_hash": "17e4c4d0a77080471485c8abdc60ee98afef9cab",
+    "parent_date": "2026-10-09",
+    "subject": "Fix recording failing when a JSON or XML request body is invalid",
+    "production_files": [
+      {"path": "wiremock-core/src/main/java/com/github/tomakehurst/wiremock/recording/RequestBodyAutomaticPatternFactory.java", "added": 15, "deleted": 5}
+    ],
+    "test_files": [
+      "src/test/java/com/github/tomakehurst/wiremock/RecordingDslAcceptanceTest.java",
+      "src/test/java/com/github/tomakehurst/wiremock/recording/RequestBodyAutomaticPatternFactoryTest.java"
+    ],
+    "regression_test_class": "com.github.tomakehurst.wiremock.recording.RequestBodyAutomaticPatternFactoryTest",
+    "regression_test_method": "forRequestWithInvalidJsonBodyFallsBackToEqualTo",
+    "test_method_new_at_C": true,
+    "test_flags": "none for the selected method (pure unit test using MockRequest); the same commit also adds RecordingDslAcceptanceTest#recordsRequestWithInvalidJsonBodyUsingEqualTo, which starts WireMock servers",
+    "description": "Recording or snapshotting a request whose Content-Type is JSON or XML but whose body does not parse as JSON/XML failed with an exception, instead of falling back to an equalTo body pattern.",
+    "stratum": "negative_near_miss",
+    "defect_class": "missing exception fallback when the content type and body disagree",
+    "why_not_type_fit": "At both C-1 and C the raw request body string goes straight into the EqualToJsonPattern/EqualToXmlPattern constructors. C only wraps those calls in try/catch and falls through to equalTo, and exception handling changes no expression's qualifier. wiremock-core has no boolean JSON/XML-validity predicate on String that an @EnsuresQualifierIf contract could be attached to, and new helper methods are not allowed. So nothing can mark the body as validated in either version.",
+    "tempting_lattice": "@ValidJson/@ValidXml vs @UnvalidatedBody on String, with the pattern constructors' first parameter requiring the validated qualifier. This looks like a classic 'unvalidated string into a validated-only sink', but it flags the identical argument at C as well, so it cannot separate C-1 from C. Making it type-check would need a new validator method or a signature change, and both are disallowed.",
+    "risk_notes": "The test patch also touches a server-based acceptance test (RecordingDslAcceptanceTest extends AcceptanceTestBase). The fix catches project exception types (JsonException, XmlException) that a blind fixer must infer from the stack trace, not from checker output."
+  },
+  {
+    "proposed_id": "wiremock-scenario-remove-missing",
+    "commit_hash": "44957fe945a8a4eb2bd24e91738892be573833e6",
+    "parent_hash": "895551720f12c7fef578ae4e97ab954169427305",
+    "parent_date": "2026-10-27",
+    "subject": "fix: allow removing a stub from a missing scenario",
+    "production_files": [
+      {"path": "wiremock-core/src/main/java/com/github/tomakehurst/wiremock/stubbing/AbstractScenarios.java", "added": 2, "deleted": 1}
+    ],
+    "test_files": [
+      "src/test/java/com/github/tomakehurst/wiremock/stubbing/ScenariosTest.java"
+    ],
+    "regression_test_class": "com.github.tomakehurst.wiremock.stubbing.ScenariosTest",
+    "regression_test_method": "ignoresRemovalOfAStubWhoseScenarioIsMissing",
+    "test_method_new_at_C": true,
+    "test_flags": "none (pure unit test on InMemoryScenarios)",
+    "description": "Removing a stub whose scenario had already been cleared threw IllegalStateException instead of treating the removal as a no-op, which also broke moving such a stub to another scenario.",
+    "stratum": "negative_near_miss",
+    "defect_class": "absent-value handling (orElseThrow on a legitimately missing entry)",
+    "why_not_type_fit": "Inside ScenariosStore.compute's UnaryOperator<Optional<Scenario>> callback, a missing scenario is an empty Optional, not null. NullnessChecker therefore sees no nullable dereference at C-1, since Optional.orElseThrow returns non-null. The fix replaces orElseThrow with Optional.map, which is not a null guard. Under a marker lattice, the Scenario receiver of withoutStubMapping comes from JDK Optional methods with identical default qualifiers in both versions, so no checked pseudo-assignment changes.",
+    "tempting_lattice": "@Nullable/@MaybeAbsent vs @Present on the scenario lookup (NullnessChecker or a custom presence lattice). It fails because absence is carried by Optional and the store already converts the map's nullable value with Optional.ofNullable. Requiring 'present' at orElseThrow would mean annotating the JDK Optional API, which is not an admissible annotation site, and the Optional Checker is out of scope.",
+    "risk_notes": "This is in the same 2026-10-27 scenario fix series as the registered d774636cd490, and they share ScenariosTest. The parent 895551720 introduced ScenariosStore.compute. The test fails at C-1 with IllegalStateException, which is deterministic."
+  },
+  {
+    "proposed_id": "wiremock-array-remove-bounds",
+    "commit_hash": "268453e463416362035da460054fb93d87e2b1a9",
+    "parent_hash": "cc8211bc3156b5bba387e24607ecbd220a1d147b",
+    "parent_date": "2026-10-23",
+    "subject": "Return helper errors for out-of-range arrayRemove positions",
+    "production_files": [
+      {"path": "wiremock-core/src/main/java/com/github/tomakehurst/wiremock/extension/responsetemplating/helpers/ArrayRemoveHelper.java", "added": 4, "deleted": 4}
+    ],
+    "test_files": [
+      "src/test/java/com/github/tomakehurst/wiremock/extension/responsetemplating/ResponseTemplateTransformerTest.java",
+      "src/test/java/com/github/tomakehurst/wiremock/extension/responsetemplating/helpers/ArrayRemoveHelperTest.java"
+    ],
+    "regression_test_class": "com.github.tomakehurst.wiremock.extension.responsetemplating.helpers.ArrayRemoveHelperTest",
+    "regression_test_method": "rejectsPositionEqualToTheListSize",
+    "test_method_new_at_C": true,
+    "test_flags": "none for the selected method (pure unit test via HandlebarsHelperTestBase, no server); the same commit adds a @ParameterizedTest (rejectsRemovingFromAnEmptyListWithExplicitPosition) in the same class",
+    "description": "The arrayRemove template helper threw IndexOutOfBoundsException for a position equal to the list size, and for any removal from an empty list, instead of returning its helper error message.",
+    "stratum": "negative_near_miss",
+    "defect_class": "off-by-one bound check applied to the raw option instead of the resolved index",
+    "why_not_type_fit": "The defect is entirely in the guard: C-1 checks the raw, possibly-null `position` option with `>` size, while C checks the resolved `positionToRemove` with `>=` size. Conditions and comparisons are never checked, and mutableList.remove receives the same resolved index in both versions. A 'checked' qualifier cannot be produced by a numeric comparison without a helper method. NullnessChecker is satisfied in both versions because the raw value is null-tested before use.",
+    "tempting_lattice": "@RawPosition vs @ResolvedIndex (or @BoundsChecked vs @Unchecked) on Integer. The raw-vs-resolved split looks like a value confusion, but the sink already gets the resolved value at C-1. The confusion is only inside a comparison, so the lattice flags nothing or flags both versions. Only a single-use tag placed on positionToRemove after the new check could encode C.",
+    "risk_notes": "The expected error text also changed ('less than' vs 'less than or equal to'), so passing the test needs a message-literal change no checker error would suggest. At C-1 the selected test errors with IndexOutOfBoundsException, which is deterministic. The changed ResponseTemplateTransformerTest assertions are unit-level (no server)."
+  },
+  {
+    "proposed_id": "wiremock-diff-url-slash-hint",
+    "commit_hash": "c32982271d4c12b8b3d82dd1be18542294d7b875",
+    "parent_hash": "7f4e6ecbd994d1d3cf63dfe4503e348a8cf71dcd",
+    "parent_date": "2026-10-20",
+    "subject": "fix: don't suggest URLs must start with a / for regexes that can",
+    "production_files": [
+      {"path": "wiremock-core/src/main/java/com/github/tomakehurst/wiremock/verification/diff/DiffLine.java", "added": 13, "deleted": 1}
+    ],
+    "test_files": [
+      "src/test/java/com/github/tomakehurst/wiremock/verification/diff/PlainTextDiffRendererTest.java"
+    ],
+    "regression_test_class": "com.github.tomakehurst.wiremock.verification.diff.PlainTextDiffRendererTest",
+    "regression_test_method": "doesNotSuggestUrlsMustStartWithSlashForRegexThatCanMatchLeadingSlash",
+    "test_method_new_at_C": true,
+    "test_flags": "none (pure unit test rendering a Diff of a MockRequest)",
+    "description": "The request-mismatch diff report appended the hint 'URLs must start with a /' to regex URL patterns such as '.*foo.*' that can already match a leading slash.",
+    "stratum": "negative_obvious",
+    "defect_class": "wrong condition for a diagnostic message",
+    "why_not_type_fit": "The fix only adds a runtime regex probe (Pattern.compile(expected).matcher(\"/\") with matches()/hitEnd()) to the if-condition that appends a hint literal to a message string. No value flows to a different sink: the same literal is concatenated onto the same message, and conditions are never checked. Nothing in C-1 vs C differs at any assignment, argument, return, or override.",
+    "tempting_lattice": "",
+    "risk_notes": "The test relies on Matcher.hitEnd semantics, which is stable JDK behaviour. A second new method (suggestsUrlsMustStartWithSlashForRegexThatCannotMatchLeadingSlash) passes at both C-1 and C, so it should not be selected."
+  },
+  {
+    "proposed_id": "wiremock-scenario-remove-order",
+    "commit_hash": "12d552a6f7f0ba8744e62c00f81980a17bf4d8d0",
+    "parent_hash": "44957fe945a8a4eb2bd24e91738892be573833e6",
+    "parent_date": "2026-10-27",
+    "subject": "fix: keep stub order when removing from a scenario",
+    "production_files": [
+      {"path": "wiremock-core/src/main/java/com/github/tomakehurst/wiremock/stubbing/Scenario.java", "added": 2, "deleted": 2}
+    ],
+    "test_files": [
+      "src/test/java/com/github/tomakehurst/wiremock/stubbing/ScenariosTest.java"
+    ],
+    "regression_test_class": "com.github.tomakehurst.wiremock.stubbing.ScenariosTest",
+    "regression_test_method": "keepsTheOrderOfTheRemainingStubsWhenAStubIsRemoved",
+    "test_method_new_at_C": true,
+    "test_flags": "none (pure unit test); failure at C-1 depends on HashSet iteration order of stubs with random UUID ids",
+    "description": "Removing a stub from a scenario collected the remaining stubs into an unordered set, so the scenario's mapping order (admin output, snapshots) was reshuffled on every removal.",
+    "stratum": "negative_obvious",
+    "defect_class": "ordering (unordered collector loses insertion order)",
+    "why_not_type_fit": "C-1 collects with Collectors.toSet() and C with Collectors.toCollection(LinkedHashSet::new). Both are JDK generic method results of declared type Set<StubMapping> with identical default qualifiers, so any qualifier on the Scenario constructor parameter or field treats both versions the same. Iteration order is a runtime property of the concrete collection class and is not visible to pseudo-assignment checks.",
+    "tempting_lattice": "",
+    "risk_notes": "docs/candidate_commits.md lists this as tier C (not registered) and notes that failure at C-1 is probabilistic: 19 remaining stubs with random-UUID hashes would have to land in insertion order, which is astronomically unlikely. This C is the parent of the registered d774636cd490 (same Scenario.java and ScenariosTest). An @InsertionOrdered lattice with an explicit `new @InsertionOrdered LinkedHashSet<>()` could steer a fixer toward an equivalent rewrite, even though C itself would not type-check under it."
+  }
+]
