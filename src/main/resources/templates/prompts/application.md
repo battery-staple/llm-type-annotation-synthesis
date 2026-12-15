@@ -153,6 +153,10 @@ signature edit and is not permitted even if the checker qual jar contains it.
   `this.field`; never the return value). It must hold on every path that
   returns the stated result.
 
+## Operation
+Your task may be large. If so, spawn parallel subagents heavily, whenever 
+useful, both to speed up the task and to preserve your context.
+
 ## Verification
 
 - Run `./run-compile.sh` to compile production and test sources with the
