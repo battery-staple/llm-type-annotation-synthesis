@@ -182,7 +182,7 @@ execution:
   # The only hosts agent containers can reach (HTTPS, through a proxy on an
   # internal network), unless repair.internet_access is true. opencode-go
   # models are served by opencode.ai.
-  agent_egress_hosts: ["opencode.ai"]
+  agent_egress_hosts: ["opencode.ai", "api.commandcode.ai", "commandcode.ai"]
 
 verification:
   scope: "full_suite"
