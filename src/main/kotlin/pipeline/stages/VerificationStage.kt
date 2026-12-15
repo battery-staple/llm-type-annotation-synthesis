@@ -304,28 +304,19 @@ class VerificationStage(private val buildRunner: BuildRunner) : PipelineStage<Ve
         var suiteFailed = 0
         var suiteXmlName: String? = null
         if (input.verificationScope == VerificationScope.FULL_SUITE) {
+            // Revert test-side patches before running the pre-existing suite so
+            // patch-added tests (including inherited abstract-base methods,
+            // codegen'd test copies, and @ParameterizedTest invocations) cannot
+            // execute and leak into pre-existing suite failure counts.
+            restorePreExistingSuiteTree(worktree, input)
             log.info { "Verification: running pre-existing suite" }
             val rawSuiteResult = metrics.tests("full suite", worktree, testFilter = null, checker = input.lattice.toCheckerConfig())
             if (rawSuiteResult.timedOut) {
                 recordTestTelemetry(ctx, input, rawSuiteResult, "pre_existing_suite", null)
                 return StageResult.TransientFailure(RuntimeException("Verification suite timed out"), 0, emptyList())
             }
-            // JUnit XML reports the display name, not the Java method name. The
-            // filtered regression run above tells us which display name belongs
-            // to the regression test, so exclude that exact outcome from the
-            // pre-existing-suite counts.
-            val regressionDisplayName = regResult?.outcomes
-                ?.firstOrNull { it.testClass == input.sample.regressionTest.testClass }
-                ?.testMethod
-            // The test patch may add several tests that encode the fixed
-            // behaviour, not just the one designated regression test. They are
-            // part of the benchmark's bug evidence, not pre-existing tests, so
-            // a failing one must not turn TYPE_SUCCESS_RUNTIME_FAIL into
-            // SUITE_FAILURE.
-            val patchTests = testsAddedByPatch(input.sample.testPatchFile)
             val isExcluded: (TestOutcome) -> Boolean = {
-                isSuiteExcluded(it, input.sample.regressionTest, regressionDisplayName, patchTests) ||
-                    isTestExcludedByConfig(it, ctx.build.excludedTests)
+                isTestExcludedByConfig(it, ctx.build.excludedTests)
             }
             var presnapshottedXmlName: String? = null
             val suiteResult = resolvePreExistingSuiteWithFlakeRetry(
@@ -352,20 +343,16 @@ class VerificationStage(private val buildRunner: BuildRunner) : PipelineStage<Ve
             }
             suiteExecuted = filtered.count { it.status != TestStatus.SKIPPED }
             suiteFailed = suiteFailedOutcomes.size
-            // Apply the same evidence rule as T_reg, but only to the filtered
-            // outcomes: patch-added tests are excluded from the pre-existing
-            // suite by design (requirement 7), so a marker in one of them must
-            // not demote the whole suite to missing evidence.
+            // Apply the same evidence rule as T_reg to the pre-existing suite.
             suiteLinkageError = TestPatchSupport.hasLinkageFailure(filtered)
             suiteReportMissing = suiteEvidenceMissing(
                 suiteResult,
                 suiteExecuted,
-                regressionTestFailed = !regPassed
+                regressionTestFailed = false
             ) || suiteLinkageError
             suitePassed = if (suiteReportMissing || suiteExecuted == 0) null else suiteFailed == 0
             suiteXmlName = presnapshottedXmlName ?: snapshotXmls(writer, suiteResult, ArtifactNames.SUITE_RESULTS_XML)
-            // Record telemetry on the filtered (non-regression) outcomes; T_reg
-            // is excluded from the pre-existing-suite counts entirely.
+            // Record telemetry on the filtered pre-existing suite outcomes.
             val adjusted = suiteResult.copy(
                 outcomes = filtered,
                 testsFound = filtered.size
@@ -519,6 +506,25 @@ class VerificationStage(private val buildRunner: BuildRunner) : PipelineStage<Ve
         if (applied.exitCode != 0) {
             throw StageHaltException("$name failed to apply: ${applied.output.take(2000)}")
         }
+    }
+
+    /**
+     * Restores the worktree to `C-1 + annotations.patch + repair.patch` without
+     * `test_support.diff` or `test_patch.diff`. Uses `git clean -fd` (not
+     * `-fdx`) so ignored build directories remain warm for the full suite run.
+     */
+    private fun restorePreExistingSuiteTree(worktree: File, input: VerificationInput) {
+        log.info { "Verification: reverting test-side patches before pre-existing suite" }
+        Git.requireOk(
+            Git.run(worktree, "reset", "--hard", timeoutSeconds = 300),
+            "git reset --hard (verification pre-existing suite)"
+        )
+        Git.requireOk(
+            Git.run(worktree, "clean", "-fd", timeoutSeconds = 300),
+            "git clean -fd (verification pre-existing suite)"
+        )
+        applyPatchOrHalt(worktree, input.annotationsPatch, "annotations.patch")
+        applyPatchOrHalt(worktree, input.repair.repairPatch, "repair.patch")
     }
 
     /** Applies a test-side artifact, tolerating a missing/empty patch as a no-op. */

@@ -823,5 +823,113 @@ class DiffAwareAstGuardTest {
             "expected CAST violation, got: ${result.violations}"
         )
     }
+
+    @Test
+    fun `anonymous inner class with Override methods inside a method body is allowed`() {
+        val base = """
+            package com.example;
+
+            import java.util.Iterator;
+
+            public class IterHolder {
+                public Iterator<String> first() {
+                    return new Iterator<String>() {
+                        @Override
+                        public boolean hasNext() { return false; }
+
+                        @Override
+                        public String next() { return ""; }
+                    };
+                }
+
+                public Iterator<String> second(final Iterator<String> delegate) {
+                    return delegate;
+                }
+            }
+        """.trimIndent()
+        val dir = GitRepos.tempDir("diffaware-anon-override")
+        GitRepos.init(dir, mapOf(fooPath to base, testPath to baselineTest))
+
+        modify(dir, fooPath, """
+            package com.example;
+
+            import java.util.Iterator;
+
+            public class IterHolder {
+                public Iterator<String> first() {
+                    return new Iterator<String>() {
+                        @Override
+                        public boolean hasNext() { return false; }
+
+                        @Override
+                        public String next() { return ""; }
+                    };
+                }
+
+                public Iterator<String> second(final Iterator<String> delegate) {
+                    return new Iterator<String>() {
+                        @Override
+                        public boolean hasNext() { return delegate.hasNext(); }
+
+                        @Override
+                        public String next() { return delegate.next(); }
+                    };
+                }
+            }
+        """.trimIndent())
+
+        val result = DiffAwareAstGuard.validate(
+            dir, mainChange(dir), "HEAD", LocalAnnotationPolicy.FROZEN
+        )
+        assertTrue(
+            result.valid,
+            "adding an anonymous inner class with @Override in a method body must pass, got: ${result.violations}"
+        )
+    }
+
+    @Test
+    fun `SuppressWarnings added inside an anonymous inner class is still rejected`() {
+        val base = """
+            package com.example;
+
+            import java.util.Iterator;
+
+            public class IterHolder {
+                public Iterator<String> wrap(final Iterator<String> delegate) {
+                    return delegate;
+                }
+            }
+        """.trimIndent()
+        val dir = GitRepos.tempDir("diffaware-anon-suppress")
+        GitRepos.init(dir, mapOf(fooPath to base, testPath to baselineTest))
+
+        modify(dir, fooPath, """
+            package com.example;
+
+            import java.util.Iterator;
+
+            public class IterHolder {
+                public Iterator<String> wrap(final Iterator<String> delegate) {
+                    return new Iterator<String>() {
+                        @Override
+                        @SuppressWarnings("all")
+                        public boolean hasNext() { return delegate.hasNext(); }
+
+                        @Override
+                        public String next() { return delegate.next(); }
+                    };
+                }
+            }
+        """.trimIndent())
+
+        val result = DiffAwareAstGuard.validate(
+            dir, mainChange(dir), "HEAD", LocalAnnotationPolicy.FROZEN
+        )
+        assertTrue(!result.valid, "SuppressWarnings inside anonymous inner class must be rejected")
+        assertTrue(
+            result.violations.any { it.category == GuardrailViolationCategory.SUPPRESSION },
+            "expected SUPPRESSION violation, got: ${result.violations}"
+        )
+    }
 }
 
