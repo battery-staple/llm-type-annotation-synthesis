@@ -2,7 +2,7 @@
 
 Read this first if you are picking up this work. The plan is
 `docs/negative_examples_plan.md` (v3). The study's files are in
-`docs/negative_examples/`. Last updated 2026-12-14 14:30Z.
+`docs/negative_examples/`. Last updated 2026-12-14 18:00Z.
 
 ## The task (as the user gave it, 2026-12-14)
 
@@ -243,15 +243,51 @@ Run the tests with `python3 -m unittest analysis.test_negative_examples_report a
     batch id;
   - fix the frame;
   - prune `.worktrees/run_*/{ingestion,preflight}`.
-- [ ] Pre-registration commit (my files only, local). Then record the commit
-      hash and every sha256 in `summary.txt`. The user never answered the
-      (a)/(b) question, so the study proceeds as pre-registered (a).
-- [ ] Batch:
-      `make_subset_manifest.py --drop <out-of-frame> synthetic-id-swap <3 flake drops>`
-      writes `benchmarks.negatives-batch-frame.yaml`. Make a config copy at
-      the repo root that points at it, then run
-      `pipeline run --all --jobs 1 --build-jobs 1 --seed 3` without
-      `--preflight`.
+- [x] Pre-registration commit `fde1463`, 39 files (rebased onto origin/main 8458d5d
+      as `10b5cb9` and pushed to origin/negative-examples on 2026-12-15, user request). The
+      commit hash and every file's sha256 are in `summary.txt`. The user never
+      answered the (a)/(b) question, so the study proceeds as pre-registered
+      (a).
+- [x] **Batch, first process**: batch id `cb83ec38-6129-4f8b-a008-499766d3e4c4`,
+      14:29:52Z–16:06:40Z, run with `logs/negatives-2026-12-14/batch.sh`
+      (J=1). It was stopped with SIGTERM so the user could restart Docker
+      with more memory.
+      - Run 72feff15 (`jsqlparser-index-kind`) finished with verdict
+        FIXER_INCOMPLETE.
+      - Run d016eb02 (`roaringbitmap-reverse-iter-short`) is interrupted, so
+        indeterminate. Its restart run is its single rerun (plan §6.4).
+- [x] **Batch restart 1** (batch id `25eff422-b4d5-45d8-9850-f88430bb7fb2`,
+      J=2) ran 16:18:58Z–17:00:01Z and was killed when the Claude Code session
+      restarted:
+      - Run 9b8d527c (roaringbitmap-b801, the rerun) halted at the coverage
+        gate.
+      - Run 9d5b8aea (roaringbitmap-b951) finished with verdict
+        fixer_incomplete.
+      - Runs 0f3cbc97 (resilience4j-b288) and 33855cfb (roaringbitmap-b406)
+        were interrupted; their restart runs are their reruns.
+- [ ] **Batch restart 2 (running since 2026-12-14T17:59:05Z, J=4).**
+      - Launched with `logs/negatives-2026-12-14/restart2.sh` in its own
+        session (Python `start_new_session`), so a Claude Code restart cannot
+        kill it.
+      - 76 benchmarks from `benchmarks.negatives-batch-restart2.yaml`, run with
+        `--jobs 4 --agent-jobs 4 --build-jobs 1`. The log is `restart2.log`.
+      - The OOM logger runs detached as well (pid in `summary.txt`).
+      - There is no task notification on exit. Look for `restart2 exit` in
+        `summary.txt`.
+      - The user chose option A: keep the frozen binary, and do not adopt
+        `origin/main`, which got many synthesis and checker changes on
+        2026-12-14.
+      - If it dies again, the next restart is the benchmarks without a
+        terminal run across batches `cb83ec38`, `25eff422` and restart 2's
+        id. Launch it detached.
+- [ ] After the batch, with no pipeline running:
+      - record the batch id;
+      - copy `logs/pipeline.log*`, `logs/runs/` and every
+        `.worktrees/run_*/incomplete_summary.json` into
+        `logs/negatives-2026-12-14/`, keeping the layout
+        `worktrees/run_<id>/incomplete_summary.json` (plan §6.3);
+      - if the process crashed, restart it with a manifest of the benchmarks
+        that have no terminal run (plan §6.4).
 - [ ] Reruns of indeterminates (plan §6.4), then the §6.5 checks: the suite
       recheck, and triage replays for every full_success.
 - [ ] Report, in this order (plan §7.3):
@@ -266,6 +302,67 @@ Run the tests with `python3 -m unittest analysis.test_negative_examples_report a
   4. `negative_examples_subtypes.py` (exit 3 while a run is pending);
   5. the report again with `--subtypes` and `--covariates audit.json`;
   6. final results doc; commit.
+
+## State at the v3 switch (2026-12-15 05:43Z) and post-batch steps
+
+- **Running:** v3 batch, launched with `logs/negatives-2026-12-14/v3.sh`; the log is `v3.log` and
+  the exit line is `v3 exit` in `summary.txt`. It covers 36 benchmarks
+  (`benchmarks.negatives-batch-v3.yaml`) at J=6, using `build/install-negatives-v3` (jar `5073abce`)
+  built from branch `negative-examples-v3` (worktree
+  `/private/tmp/claude-502/s/982382811502/scratchpad/v3`). Analysis code and plan §11 deviations
+  6–7 are committed there, not on this branch.
+- **Fallback:** if v3 misbehaves, use `v2.sh` / `build/install-negatives-v2`
+  (branch `negative-examples-v2` at 6ba0855).
+- **Batches:**
+  - old binary: cb83ec38, 25eff422, 4a51f5f9;
+  - v2: 5b98844f;
+  - v3: read it from the DB after exit.
+- **Kept and superseded:** 43 determinate outcomes are kept (`v3_kept.json`). `superseded.json`
+  lists 9 runs.
+- **After v3 exits, with no pipeline running:**
+  1. Record the batch id and copy logs and `incomplete_summary.json` files as above.
+  2. Apply plan §6.4 reruns (within one version only) and the §6.5 checks.
+  3. Run
+     `python3 <v3>/analysis/negative_examples_suite_patch_tests.py --db data/pipeline.db --batch <v3 id> --benchmarks <v3>/benchmarks.yaml --idmap docs/negative_examples/id_map.json --cache .cache/stages --out logs/negatives-2026-12-14/suite_patch_tests.json`.
+     Read every excused test's failure message in `details`: the rule excuses per method, so a
+     test the patch added one row or assertion to is excused as a whole. Then merge the
+     `suite_failure_patch_tests_only` list into the `--adjustments` JSON.
+  4. Run the report from the v3 worktree with `--superseded logs/negatives-2026-12-14/superseded.json --allow-determinate-superseded`
+     and `--batch-pipeline cb83ec38-…=old --batch-pipeline 25eff422-…=old --batch-pipeline 4a51f5f9-…=old --batch-pipeline 5b98844f-…=v2 --batch-pipeline <v3 id>=v3`.
+     The label `v3` is required for the adjustment. Then run the audit, including the transcript
+     scan for test-class and build-cache access.
+- **For the teammate (nothing pushed):** 41af6f7's verification reset runs tests that the fix
+  commit modified in their C-1 form, with no T_reg exclusion. A correct fix can then score
+  suite_failure. The suggested fix is to keep the reset but also exclude T_reg and every test
+  method the patch adds or modifies (details in `summary.txt`, review of 82d27c6..41af6f7). PR #3
+  (our fixes) is still open.
+
+## STOPPED 2026-12-15 08:55Z: OpenCode Go weekly usage limit
+
+- **What happened:** from ~07:56Z every agent session failed with HTTP 429 `GoUsageLimitError`
+  ("OpenCode Go usage limit reached (weekly, resets in 5d 15h)"). v3 batch `80b50913` exited at
+  08:55Z after 27 of its runs had hit the limit.
+- **v3 runs:**
+  - 8 real outcomes are kept.
+  - agrona-b950 is indeterminate (baseline checker did not complete; one rerun under plan §6.4).
+  - The 27 quota-hit runs are listed in `superseded.json`, which now holds 36 runs.
+- **Prepared, NOT launched:** `logs/negatives-2026-12-14/v3b.sh` runs 28 benchmarks
+  (`benchmarks.negatives-batch-v3b.yaml` / `project_config.negatives-batch-v3b.yaml`) on the same v3
+  binary. 51 outcomes are kept (`v3b_kept.json`); 28 + 51 = 79.
+- **Needs a user decision:** wait for the quota reset (~2026-12-20), or have an owner enable paid
+  "Use balance" in the OpenCode console. Switching models would change the treatment.
+- **Before launching v3b:**
+  - Confirm no other pipeline runs (AGENTS.md).
+  - Run one smoke benchmark to check that the quota works.
+  - The v3 and v2 worktrees live in a scratchpad under /private/tmp. If they are gone, recreate
+    them with `git worktree add <dir> negative-examples-v3`; the branches are in this repo. The
+    binaries are in `build/install-negatives-v{2,3}`.
+- **Interim report:** `logs/negatives-2026-12-14/report-interim-2026-12-15.{txt,json}`. It omits the
+  quota runs from `--superseded`, because the report refuses a superseded run with no later run.
+  So b125, b563 (fixer_incomplete) and b311 (invalid_annotation) appear there as negatives, though
+  they are provider failures. Do not cite it as final.
+- Logs, `runs/` and 227 `incomplete_summary.json` files have been copied to
+  `logs/negatives-2026-12-14/`. Copy them again after v3b.
 
 ## Lessons and decisions
 
