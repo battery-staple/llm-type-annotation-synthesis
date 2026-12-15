@@ -264,7 +264,8 @@ data class LlmInvocationRecord(
     val reasoningTokens: Int = 0,
     val sessionIndex: Int = 1,
     val cacheReadTokens: Int = 0,
-    val cacheWriteTokens: Int = 0
+    val cacheWriteTokens: Int = 0,
+    val subagentSessionId: String? = null
 )
 
 /** One `preflight_results` row. [runId] is null for standalone `pipeline preflight`. */

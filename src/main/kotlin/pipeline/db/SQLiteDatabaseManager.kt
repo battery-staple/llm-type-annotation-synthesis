@@ -215,6 +215,11 @@ class SQLiteDatabaseManager(
                         columnsAdded = true
                     }
                 }
+                if ("subagent_session_id" !in llmColumns) {
+                    connection.createStatement().use { statement ->
+                        statement.execute("ALTER TABLE llm_invocations ADD COLUMN subagent_session_id TEXT")
+                    }
+                }
             }
 
             val stepColumns = tableColumns("step_trajectories")

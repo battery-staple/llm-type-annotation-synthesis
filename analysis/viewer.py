@@ -142,6 +142,7 @@ def normalize_invocation(row: Any) -> dict[str, Any]:
     inv["cache_write_tokens"] = row_int(inv, "cache_write_tokens")
     if not row_int(inv, "total_tokens"):
         inv["total_tokens"] = invocation_total(inv)
+    inv.setdefault("subagent_session_id", None)
     return inv
 
 
@@ -1656,11 +1657,16 @@ def fetch_run_detail(
         compilation_events = group_by_step("compilation_events", "turn_index ASC, created_at ASC")
         guardrail_events = group_by_step("guardrail_events", "turn_index ASC, created_at ASC")
         agent_turns = group_by_step("agent_turns", "turn_index ASC, created_at ASC")
-        llm_invocations = group_by_step("llm_invocations", "COALESCE(turn_index, 0) ASC, created_at ASC")
-        llm_invocations = {
-            sid: [normalize_invocation(inv) for inv in rows]
-            for sid, rows in llm_invocations.items()
-        }
+        llm_cols = table_columns(conn, "llm_invocations")
+        subagent_select = "" if "subagent_session_id" in llm_cols else ", NULL AS subagent_session_id"
+        llm_invocations: dict[str, list[dict[str, Any]]] = {}
+        for row in rows_to_dicts(
+            conn.execute(
+                f"SELECT *{subagent_select} FROM llm_invocations WHERE run_id = ? ORDER BY COALESCE(turn_index, 0) ASC, created_at ASC",
+                (run_id,),
+            ).fetchall()
+        ):
+            llm_invocations.setdefault(row["step_id"], []).append(normalize_invocation(row))
         # All calls for the run, including triage calls with no step_id. This is
         # the same aggregation used by the runs list and the matrix.
         all_invocations = [inv for rows in llm_invocations.values() for inv in rows]

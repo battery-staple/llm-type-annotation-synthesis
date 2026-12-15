@@ -3,12 +3,18 @@ package pipeline.runners
 import java.io.File
 import java.sql.Connection
 import java.sql.DriverManager
+import java.time.Instant
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonPrimitive
 import mu.KotlinLogging
+import pipeline.stages.AgentEventType
+import pipeline.stages.AgentTranscriptEvent
+import pipeline.stages.TokenUsage
 import pipeline.util.Env
 
 internal data class OpenCodeReasoning(
@@ -19,6 +25,24 @@ internal data class OpenCodeReasoning(
     val turnIndex: Int,
     val text: String,
     val reasoningTokens: Int?
+)
+
+private data class ChildSessionRow(
+    val id: String,
+    val parentId: String,
+    val title: String?
+)
+
+private data class LegacyPartRow(
+    val timeCreated: Long,
+    val data: JsonObject
+)
+
+private data class LegacyMessageGroup(
+    val id: String,
+    val timeCreated: Long,
+    val data: JsonObject,
+    val parts: MutableList<LegacyPartRow> = mutableListOf()
 )
 
 /**
@@ -140,6 +164,405 @@ object OpenCodeDb {
         }.getOrDefault(emptyList())
     }
 
+    /**
+     * Read transcripts and token usage for all descendant subagent sessions
+     * spawned by [rootSessionIds]. Root sessions themselves are never emitted.
+     */
+    internal fun readChildSessions(database: File, rootSessionIds: Set<String>): List<AgentTranscriptEvent> {
+        if (rootSessionIds.isEmpty()) return emptyList()
+        if (!database.isFile) {
+            log.warn { "OpenCode run database is missing; cannot collect child sessions for ${rootSessionIds.size} session(s)" }
+            return emptyList()
+        }
+
+        return runCatching {
+            Class.forName("org.sqlite.JDBC")
+            DriverManager.getConnection("jdbc:sqlite:${database.absolutePath}").use { connection ->
+                readChildSessions(connection, rootSessionIds)
+            }
+        }.onFailure { error ->
+            log.warn(error) { "Could not read child sessions from OpenCode run database ${database.absolutePath}" }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun readChildSessions(connection: Connection, rootSessionIds: Set<String>): List<AgentTranscriptEvent> {
+        val children = findChildSessions(connection, rootSessionIds)
+        if (children.isEmpty()) return emptyList()
+
+        val useSessionMessage = hasTable(connection, "session_message")
+        val useLegacy = !useSessionMessage && hasTable(connection, "message") && hasTable(connection, "part")
+        if (!useSessionMessage && !useLegacy) {
+            log.warn { "OpenCode run database has neither the session_message nor the legacy message/part tables" }
+            return emptyList()
+        }
+
+        return buildList {
+            for (child in children) {
+                if (useSessionMessage) {
+                    addAll(readSessionMessageChildEvents(connection, child))
+                } else {
+                    addAll(readLegacyChildEvents(connection, child))
+                }
+            }
+        }
+    }
+
+    private fun findChildSessions(connection: Connection, rootSessionIds: Set<String>): List<ChildSessionRow> {
+        val sessionTable = when {
+            hasTable(connection, "session_v2") -> "session_v2"
+            hasTable(connection, "session") -> "session"
+            else -> return emptyList()
+        }
+        val columns = tableColumns(connection, sessionTable)
+        if ("id" !in columns || "parent_id" !in columns) {
+            log.warn { "OpenCode table $sessionTable lacks id/parent_id columns; skipping child session capture" }
+            return emptyList()
+        }
+        val titleExpr = if ("title" in columns) "title" else "NULL"
+        val orderBy = if ("time_created" in columns) "ORDER BY time_created, id" else "ORDER BY id"
+        val query = "SELECT id, $titleExpr FROM $sessionTable WHERE parent_id = ? $orderBy"
+
+        val visited = rootSessionIds.toMutableSet()
+        val queue = ArrayDeque<String>().apply { addAll(rootSessionIds) }
+        val children = mutableListOf<ChildSessionRow>()
+        connection.prepareStatement(query).use { statement ->
+            while (queue.isNotEmpty()) {
+                val parentId = queue.removeFirst()
+                statement.setString(1, parentId)
+                statement.executeQuery().use { rows ->
+                    while (rows.next()) {
+                        val childId = rows.getString(1)
+                        val title = rows.getString(2)
+                        if (visited.add(childId)) {
+                            children += ChildSessionRow(id = childId, parentId = parentId, title = title)
+                            queue.addLast(childId)
+                        }
+                    }
+                }
+            }
+        }
+        return children
+    }
+
+    private fun readSessionMessageChildEvents(
+        connection: Connection,
+        child: ChildSessionRow
+    ): List<AgentTranscriptEvent> {
+        val columns = tableColumns(connection, "session_message")
+        val orderBy = if ("seq" in columns) "ORDER BY seq, time_created, id" else "ORDER BY time_created, id"
+        val query = """SELECT id, type, time_created, data
+                       FROM session_message
+                       WHERE session_id = ?
+                       $orderBy"""
+        val events = mutableListOf<AgentTranscriptEvent>()
+        var turnIndex = 0
+        connection.prepareStatement(query).use { statement ->
+            statement.setString(1, child.id)
+            statement.executeQuery().use { rows ->
+                while (rows.next()) {
+                    val messageId = rows.getString(1)
+                    val type = rows.getString(2)
+                    val timeCreated = rows.getLong(3)
+                    val data = parseObject(rows.getString(4))
+                    if (data == null) {
+                        log.warn { "Ignoring malformed OpenCode child message $messageId in session ${child.id}" }
+                        continue
+                    }
+                    val timestamp = formatTimestamp(timeCreated)
+                    when (type) {
+                        "user" -> {
+                            val prompt = extractUserPromptText(data)
+                            if (prompt != null) {
+                                events += childEvent(
+                                    child = child,
+                                    timestamp = timestamp,
+                                    eventType = AgentEventType.INITIAL_PROMPT,
+                                    turnIndex = 0,
+                                    content = prompt
+                                )
+                            }
+                        }
+                        "assistant" -> {
+                            turnIndex++
+                            events += childEvent(
+                                child = child,
+                                timestamp = timestamp,
+                                eventType = AgentEventType.STEP_START,
+                                turnIndex = turnIndex
+                            )
+                            val messageReasoningTokens = parseReasoningTokens(data)
+                            var reasoningTokensAssigned = false
+                            val content = data["content"] as? JsonArray
+                            content?.forEach { item ->
+                                val part = item as? JsonObject ?: return@forEach
+                                reasoningTokensAssigned = appendAssistantPartEvents(
+                                    events = events,
+                                    child = child,
+                                    part = part,
+                                    turnIndex = turnIndex,
+                                    timestamp = timestamp,
+                                    messageReasoningTokens = messageReasoningTokens,
+                                    reasoningTokensAssigned = reasoningTokensAssigned
+                                )
+                            }
+                            val usage = parseTokenUsage(data)
+                            events += childEvent(
+                                child = child,
+                                timestamp = timestamp,
+                                eventType = AgentEventType.STEP_FINISH,
+                                turnIndex = turnIndex,
+                                tokenUsage = usage,
+                                reasoningTokens = usage?.reasoningTokens ?: messageReasoningTokens
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        return events
+    }
+
+    private fun readLegacyChildEvents(
+        connection: Connection,
+        child: ChildSessionRow
+    ): List<AgentTranscriptEvent> {
+        val query = """SELECT m.id, m.time_created, m.data, p.id, p.time_created, p.data
+                       FROM message m
+                       LEFT JOIN part p ON p.message_id = m.id
+                       WHERE m.session_id = ?
+                       ORDER BY m.time_created, m.id, p.time_created, p.id"""
+        val messages = linkedMapOf<String, LegacyMessageGroup>()
+        connection.prepareStatement(query).use { statement ->
+            statement.setString(1, child.id)
+            statement.executeQuery().use { rows ->
+                while (rows.next()) {
+                    val messageId = rows.getString(1)
+                    val messageTime = rows.getLong(2)
+                    val messageRaw = rows.getString(3)
+                    val partId = rows.getString(4)
+                    val partTime = rows.getLong(5)
+                    val partRaw = rows.getString(6)
+
+                    var group = messages[messageId]
+                    if (group == null) {
+                        val messageData = parseObject(messageRaw)
+                        if (messageData == null) {
+                            log.warn { "Ignoring malformed OpenCode child message $messageId in session ${child.id}" }
+                            continue
+                        }
+                        group = LegacyMessageGroup(id = messageId, timeCreated = messageTime, data = messageData)
+                        messages[messageId] = group
+                    }
+                    if (partId != null && partRaw != null) {
+                        val partData = parseObject(partRaw)
+                        if (partData == null) {
+                            log.warn { "Ignoring malformed OpenCode child part $partId in session ${child.id}" }
+                        } else {
+                            group.parts += LegacyPartRow(timeCreated = partTime, data = partData)
+                        }
+                    }
+                }
+            }
+        }
+
+        val events = mutableListOf<AgentTranscriptEvent>()
+        var turnIndex = 0
+        for (group in messages.values) {
+            val role = stringValue(group.data, "role") ?: stringValue(group.data, "type")
+            val msgTimestamp = formatTimestamp(group.timeCreated)
+            when (role) {
+                "user" -> {
+                    val prompt = extractUserPromptText(group.data)
+                        ?: group.parts.mapNotNull { part -> extractTextPart(part.data) }
+                            .takeIf { it.isNotEmpty() }
+                            ?.joinToString("\n")
+                    if (prompt != null) {
+                        events += childEvent(
+                            child = child,
+                            timestamp = msgTimestamp,
+                            eventType = AgentEventType.INITIAL_PROMPT,
+                            turnIndex = 0,
+                            content = prompt
+                        )
+                    }
+                }
+                "assistant" -> {
+                    turnIndex++
+                    events += childEvent(
+                        child = child,
+                        timestamp = msgTimestamp,
+                        eventType = AgentEventType.STEP_START,
+                        turnIndex = turnIndex
+                    )
+                    val messageReasoningTokens = parseReasoningTokens(group.data)
+                    var reasoningTokensAssigned = false
+                    for (part in group.parts) {
+                        val partTimestamp = formatTimestamp(if (part.timeCreated > 0L) part.timeCreated else group.timeCreated)
+                        reasoningTokensAssigned = appendAssistantPartEvents(
+                            events = events,
+                            child = child,
+                            part = part.data,
+                            turnIndex = turnIndex,
+                            timestamp = partTimestamp,
+                            messageReasoningTokens = messageReasoningTokens,
+                            reasoningTokensAssigned = reasoningTokensAssigned
+                        )
+                    }
+                    val usage = parseTokenUsage(group.data)
+                    events += childEvent(
+                        child = child,
+                        timestamp = msgTimestamp,
+                        eventType = AgentEventType.STEP_FINISH,
+                        turnIndex = turnIndex,
+                        tokenUsage = usage,
+                        reasoningTokens = usage?.reasoningTokens ?: messageReasoningTokens
+                    )
+                }
+            }
+        }
+        return events
+    }
+
+    private fun appendAssistantPartEvents(
+        events: MutableList<AgentTranscriptEvent>,
+        child: ChildSessionRow,
+        part: JsonObject,
+        turnIndex: Int,
+        timestamp: String,
+        messageReasoningTokens: Int?,
+        reasoningTokensAssigned: Boolean
+    ): Boolean {
+        var assigned = reasoningTokensAssigned
+        when (stringValue(part, "type")) {
+            "reasoning" -> {
+                val text = stringValue(part, "text") ?: return assigned
+                events += childEvent(
+                    child = child,
+                    timestamp = timestamp,
+                    eventType = AgentEventType.REASONING,
+                    turnIndex = turnIndex,
+                    content = text,
+                    reasoningTokens = if (assigned) null else messageReasoningTokens
+                )
+                assigned = true
+            }
+            "text" -> {
+                val text = stringValue(part, "text") ?: return assigned
+                events += childEvent(
+                    child = child,
+                    timestamp = timestamp,
+                    eventType = AgentEventType.MESSAGE,
+                    turnIndex = turnIndex,
+                    content = text
+                )
+            }
+            "tool", "tool-call", "tool_use", "tool_call" -> {
+                val toolName = stringValue(part, "tool") ?: stringValue(part, "name") ?: stringValue(part, "toolName")
+                val state = part["state"] as? JsonObject
+                val toolArgs = extractToolArguments(state?.get("input") ?: part["input"] ?: part["args"])
+                events += childEvent(
+                    child = child,
+                    timestamp = timestamp,
+                    eventType = AgentEventType.TOOL_CALL,
+                    turnIndex = turnIndex,
+                    toolName = toolName,
+                    toolArguments = toolArgs,
+                    content = toolName
+                )
+                val output = extractToolOutput(state?.get("output") ?: part["output"] ?: part["result"])
+                if (output != null) {
+                    events += childEvent(
+                        child = child,
+                        timestamp = timestamp,
+                        eventType = AgentEventType.TOOL_RESULT,
+                        turnIndex = turnIndex,
+                        toolName = toolName,
+                        toolResult = output
+                    )
+                }
+            }
+            "tool-result", "tool_result" -> {
+                val toolName = stringValue(part, "tool") ?: stringValue(part, "name") ?: stringValue(part, "toolName")
+                val state = part["state"] as? JsonObject
+                val output = extractToolOutput(part["output"] ?: part["result"] ?: part["content"] ?: state?.get("output"))
+                events += childEvent(
+                    child = child,
+                    timestamp = timestamp,
+                    eventType = AgentEventType.TOOL_RESULT,
+                    turnIndex = turnIndex,
+                    toolName = toolName,
+                    toolResult = output
+                )
+            }
+        }
+        return assigned
+    }
+
+    private fun childEvent(
+        child: ChildSessionRow,
+        timestamp: String,
+        eventType: AgentEventType,
+        turnIndex: Int,
+        toolName: String? = null,
+        toolArguments: Map<String, JsonElement>? = null,
+        toolResult: String? = null,
+        content: String? = null,
+        tokenUsage: TokenUsage? = null,
+        reasoningTokens: Int? = null
+    ): AgentTranscriptEvent = AgentTranscriptEvent(
+        timestamp = timestamp,
+        eventType = eventType,
+        turnIndex = turnIndex,
+        toolName = toolName,
+        toolArguments = toolArguments,
+        toolResult = toolResult,
+        content = content,
+        tokenUsage = tokenUsage,
+        reasoningTokens = reasoningTokens,
+        subagentSessionId = child.id,
+        parentSessionId = child.parentId,
+        subagentTitle = child.title
+    )
+
+    private fun extractUserPromptText(data: JsonObject): String? {
+        stringValue(data, "text")?.let { return it }
+        val content = data["content"] ?: return null
+        if (content is JsonPrimitive && content.isString) return content.contentOrNull
+        if (content !is JsonArray) return null
+        val texts = content.mapNotNull { item ->
+            when (item) {
+                is JsonPrimitive -> if (item.isString) item.contentOrNull else null
+                is JsonObject -> extractTextPart(item)
+                else -> null
+            }
+        }
+        return texts.takeIf { it.isNotEmpty() }?.joinToString("\n")
+    }
+
+    private fun extractTextPart(part: JsonObject): String? {
+        val type = stringValue(part, "type")
+        if (type != null && type != "text" && type != "input_text") return null
+        return stringValue(part, "text") ?: stringValue(part, "content")
+    }
+
+    private fun extractToolArguments(raw: JsonElement?): Map<String, JsonElement>? = when (raw) {
+        is JsonObject -> raw.entries.associate { (k, v) -> k to v }
+        is JsonPrimitive -> if (raw.isString) {
+            parseObject(raw.content)?.entries?.associate { (k, v) -> k to v }
+        } else {
+            null
+        }
+        else -> null
+    }
+
+    private fun extractToolOutput(raw: JsonElement?): String? =
+        raw?.takeUnless { it is JsonNull }?.let(::primitiveOrText)
+
+    private fun formatTimestamp(epochMillis: Long): String =
+        runCatching {
+            if (epochMillis > 0L) Instant.ofEpochMilli(epochMillis).toString() else Instant.now().toString()
+        }.getOrDefault(Instant.now().toString())
+
     private fun readReasoning(connection: Connection, sessionIds: Set<String>): List<OpenCodeReasoning> =
         when {
             hasTable(connection, "session_message") -> readSessionMessageReasoning(connection, sessionIds)
@@ -156,6 +579,14 @@ object OpenCodeDb {
             statement.setString(1, name)
             statement.executeQuery().use { it.next() }
         }
+
+    private fun tableColumns(connection: Connection, table: String): Set<String> = buildSet {
+        connection.createStatement().use { statement ->
+            statement.executeQuery("PRAGMA table_info($table)").use { rs ->
+                while (rs.next()) add(rs.getString("name"))
+            }
+        }
+    }
 
     /**
      * OpenCode 2.x layout: one `session_message` row per message whose JSON `data`
@@ -272,14 +703,67 @@ object OpenCodeDb {
         return reasoning
     }
 
-    private fun parseObject(raw: String): JsonObject? =
-        runCatching { json.parseToJsonElement(raw) as? JsonObject }.getOrNull()
+    internal fun parseTokenUsage(part: JsonObject?): TokenUsage? {
+        val tokens = part?.get("tokens") as? JsonObject ?: return null
+        val prompt = intValue(tokens, "input") ?: 0
+        val completion = intValue(tokens, "output") ?: 0
+        val reasoning =
+            intValue(tokens, "reasoning")
+                ?: part.let { intValue(it, "reasoning_tokens") }
+                ?: 0
+        val cache = tokens["cache"] as? JsonObject
+        val cacheRead =
+            cache?.let { intValue(it, "read") }
+                ?: intValue(tokens, "cache_read")
+                ?: intValue(tokens, "cache_read_tokens")
+                ?: intValue(part, "cache_read_tokens")
+                ?: 0
+        val cacheWrite =
+            cache?.let { intValue(it, "write") }
+                ?: intValue(tokens, "cache_write")
+                ?: intValue(tokens, "cache_write_tokens")
+                ?: intValue(part, "cache_write_tokens")
+                ?: 0
+        val rawTotal = intValue(tokens, "total")
+        val accounted = prompt + completion + reasoning + cacheRead + cacheWrite
+        // When prompt-cache tokens are present, providers vary on whether `tokens.total`
+        // omits cache/reasoning or already sums all components; taking maxOf avoids
+        // both undercounting and double-counting. Without cache, preserve `tokens.total + reasoning`.
+        val total = if (cacheRead + cacheWrite > 0) {
+            maxOf(rawTotal ?: 0, accounted)
+        } else {
+            (rawTotal ?: (prompt + completion)) + reasoning
+        }
+        return TokenUsage(
+            promptTokens = prompt,
+            completionTokens = completion,
+            totalTokens = total,
+            reasoningTokens = reasoning,
+            cacheReadTokens = cacheRead,
+            cacheWriteTokens = cacheWrite
+        )
+    }
+
+    internal fun parseReasoningTokens(part: JsonObject?): Int? {
+        val tokens = part?.get("tokens") as? JsonObject
+        return tokens?.let { intValue(it, "reasoning") } ?: part?.let { intValue(it, "reasoning_tokens") }
+    }
+
+    internal fun primitiveOrText(element: JsonElement): String =
+        when (element) {
+            is JsonPrimitive ->
+                if (element.isString) element.contentOrNull ?: element.toString() else element.toString()
+            else -> element.toString()
+        }
+
+    private fun parseObject(raw: String?): JsonObject? =
+        raw?.let { runCatching { json.parseToJsonElement(it) as? JsonObject }.getOrNull() }
 
     private fun stringValue(obj: JsonObject, key: String): String? =
-        obj[key]?.jsonPrimitive?.contentOrNull
+        (obj[key] as? JsonPrimitive)?.contentOrNull
 
     private fun intValue(obj: JsonObject, key: String): Int? =
-        obj[key]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
+        (obj[key] as? JsonPrimitive)?.contentOrNull?.toIntOrNull()
 
     private fun defaultTarget(): File =
         File(Env.get("PIPELINE_OPENCODE_DB") ?: "data/opencode-agent-${ProcessHandle.current().pid()}.db")

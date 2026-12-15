@@ -287,7 +287,10 @@ data class AgentTranscriptEvent(
     @SerialName("token_usage") val tokenUsage: TokenUsage? = null,
     @SerialName("reasoning_tokens") val reasoningTokens: Int? = null,
     /** Wall-clock time from this call's STEP_START to its STEP_FINISH. Null for non-step events. */
-    @SerialName("latency_ms") val latencyMs: Long? = null
+    @SerialName("latency_ms") val latencyMs: Long? = null,
+    @SerialName("subagent_session_id") val subagentSessionId: String? = null,
+    @SerialName("parent_session_id") val parentSessionId: String? = null,
+    @SerialName("subagent_title") val subagentTitle: String? = null
 )
 
 data class RunContext(

@@ -369,6 +369,7 @@ CREATE TABLE IF NOT EXISTS llm_invocations (
     cache_read_tokens INTEGER NOT NULL DEFAULT 0,
     cache_write_tokens INTEGER NOT NULL DEFAULT 0,
     latency_ms INTEGER NOT NULL,
+    subagent_session_id TEXT,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 

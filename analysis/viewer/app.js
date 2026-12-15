@@ -97,7 +97,7 @@
   // Each session begins with an initial_prompt event, and every session after the
   // first is a feedback retry. They are separate layers and stay labelled apart.
   function isSessionStart(ev) {
-    return Boolean(ev) && (ev.event_type === "initial_prompt" || ev.event_type === "prompt" || ev.event_type === "user_prompt");
+    return Boolean(ev) && !ev.subagent_session_id && (ev.event_type === "initial_prompt" || ev.event_type === "prompt" || ev.event_type === "user_prompt");
   }
 
   /** Prefer the CAS copy, but fall back to the durable DB transcript (CAS may be pruned). */
@@ -125,6 +125,7 @@
     let sessionMax = 0;
     let sawTurn = false;
     for (const ev of transcript) {
+      if (ev.subagent_session_id) continue;
       if (isSessionStart(ev)) {
         total += sessionMax;
         sessionMax = 0;
@@ -3350,6 +3351,103 @@
     return new Set(rows.map(sessionIndexOf)).size;
   }
 
+  function sumLlmTokens(llmCalls) {
+    const tok = { calls: 0, prompt: 0, completion: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+    for (const c of (llmCalls || [])) {
+      const prompt = asNum(c.prompt_tokens);
+      const completion = asNum(c.completion_tokens);
+      const reasoning = asNum(c.reasoning_tokens);
+      const cacheRead = asNum(c.cache_read_tokens);
+      const cacheWrite = asNum(c.cache_write_tokens);
+      const total = asNum(c.total_tokens) || (prompt + completion + reasoning + cacheRead + cacheWrite);
+      tok.calls += 1;
+      tok.prompt += prompt;
+      tok.completion += completion;
+      tok.reasoning += reasoning;
+      tok.cacheRead += cacheRead;
+      tok.cacheWrite += cacheWrite;
+      tok.total += total;
+    }
+    return tok;
+  }
+
+  function synthesizeLlmCallsFromEvents(events) {
+    return (events || [])
+      .filter((ev) => ev.event_type === "step_finish" && ev.token_usage)
+      .map((ev) => {
+        const u = ev.token_usage;
+        const prompt = asNum(u.prompt_tokens);
+        const completion = asNum(u.completion_tokens);
+        const reasoning = asNum(u.reasoning_tokens ?? ev.reasoning_tokens);
+        const cacheRead = asNum(u.cache_read_tokens);
+        const cacheWrite = asNum(u.cache_write_tokens);
+        const total = asNum(u.total_tokens) || (prompt + completion + reasoning + cacheRead + cacheWrite);
+        return {
+          turn_index: ev.turn_index ?? 0,
+          prompt_tokens: prompt,
+          completion_tokens: completion,
+          reasoning_tokens: reasoning,
+          cache_read_tokens: cacheRead,
+          cache_write_tokens: cacheWrite,
+          total_tokens: total,
+          latency_ms: asNum(ev.latency_ms),
+        };
+      });
+  }
+
+  function buildSubagents(subagentEvents, step, sessionIndex, sessionTelemetry) {
+    if (!subagentEvents || subagentEvents.length === 0) return [];
+    const byId = new Map();
+    for (const ev of subagentEvents) {
+      const subId = ev.subagent_session_id;
+      if (!subId) continue;
+      if (!byId.has(subId)) {
+        byId.set(subId, {
+          id: subId,
+          parentSessionId: ev.parent_session_id || null,
+          title: "",
+          prompt: null,
+          rawEvents: [],
+        });
+      }
+      const sub = byId.get(subId);
+      if (!sub.parentSessionId && ev.parent_session_id) {
+        sub.parentSessionId = ev.parent_session_id;
+      }
+      if (!sub.title && ev.subagent_title && String(ev.subagent_title).trim()) {
+        sub.title = String(ev.subagent_title).trim();
+      }
+      if (ev.event_type === "initial_prompt" || ev.event_type === "prompt" || ev.event_type === "user_prompt") {
+        const text = ev.content ?? ev.prompt ?? "";
+        sub.prompt = sub.prompt === null ? text : (text ? `${sub.prompt}\n\n${text}` : sub.prompt);
+      } else {
+        sub.rawEvents.push(ev);
+      }
+    }
+
+    const sessionLlms = sessionTelemetry?.llm_invocations || [];
+    const allStepLlms = step?.llm_invocations || [];
+    return [...byId.values()].map((sub) => {
+      let matchedLlms = sessionLlms.filter((llm) => llm.subagent_session_id === sub.id);
+      if (matchedLlms.length === 0) {
+        matchedLlms = allStepLlms.filter(
+          (llm) =>
+            llm.subagent_session_id === sub.id &&
+            (llm.session_index === null || llm.session_index === undefined || llm.session_index === "" || sessionIndexOf(llm) === sessionIndex)
+        );
+      }
+      const llmCalls = matchedLlms.length > 0 ? matchedLlms : synthesizeLlmCallsFromEvents(sub.rawEvents);
+      return {
+        id: sub.id,
+        parentSessionId: sub.parentSessionId,
+        title: sub.title || sub.id,
+        prompt: sub.prompt,
+        turns: buildTurnsFromEvents(sub.rawEvents, { llm_invocations: llmCalls }, sessionIndex, false),
+        tokens: sumLlmTokens(llmCalls),
+      };
+    });
+  }
+
   function buildInvocations(step) {
     // Durable transcripts win (CAS first, then the DB copy); while a step runs,
     // fall back to the provisional live stream.
@@ -3386,16 +3484,26 @@
       }
 
       const showSessions = invocations.length > 1 || distinctSessionCount(step) > 1;
-      return invocations.map((inv) => ({
-        ...inv,
-        showSession: showSessions,
-        turns: buildTurnsFromEvents(
-          inv.events,
-          telemetryForSession(step, inv.sessionIndex),
-          inv.sessionIndex,
-          showSessions
-        ),
-      }));
+      return invocations.map((inv) => {
+        const parentEvents = inv.events.filter((ev) => !ev.subagent_session_id);
+        const subagentEvents = inv.events.filter((ev) => Boolean(ev.subagent_session_id));
+        const sessionTelemetry = telemetryForSession(step, inv.sessionIndex);
+        const parentTelemetry = {
+          ...sessionTelemetry,
+          llm_invocations: (sessionTelemetry.llm_invocations || []).filter((llm) => !llm.subagent_session_id),
+        };
+        return {
+          ...inv,
+          showSession: showSessions,
+          turns: buildTurnsFromEvents(
+            parentEvents,
+            parentTelemetry,
+            inv.sessionIndex,
+            showSessions
+          ),
+          subagents: buildSubagents(subagentEvents, step, inv.sessionIndex, sessionTelemetry),
+        };
+      });
     }
 
     // No transcript at all: DB-only telemetry, still split by session_index.
@@ -3407,6 +3515,7 @@
       prompt: step.initial_prompt || null,
       showSession: turns.some((t) => t.showSession),
       turns,
+      subagents: [],
     }];
   }
 
@@ -3570,15 +3679,7 @@
   }
 
   function renderTurnGroup(t) {
-    const tok = {
-      calls: t.llmCalls.length,
-      prompt: t.llmCalls.reduce((a, c) => a + asNum(c.prompt_tokens), 0),
-      completion: t.llmCalls.reduce((a, c) => a + asNum(c.completion_tokens), 0),
-      reasoning: t.llmCalls.reduce((a, c) => a + asNum(c.reasoning_tokens), 0),
-      cacheRead: t.llmCalls.reduce((a, c) => a + asNum(c.cache_read_tokens), 0),
-      cacheWrite: t.llmCalls.reduce((a, c) => a + asNum(c.cache_write_tokens), 0),
-      total: t.llmCalls.reduce((a, c) => a + (asNum(c.total_tokens) || asNum(c.prompt_tokens) + asNum(c.completion_tokens) + asNum(c.reasoning_tokens) + asNum(c.cache_read_tokens) + asNum(c.cache_write_tokens)), 0),
-    };
+    const tok = sumLlmTokens(t.llmCalls);
     const lat = t.llmCalls.reduce((a, c) => a + asNum(c.latency_ms), 0);
     const tools = [...new Set(t.events.map((e) => e.toolName).filter(Boolean))];
     const hasGuard = t.events.some((e) => e.kind === "guardrail");
@@ -3632,9 +3733,44 @@
     `;
   }
 
+  function renderSubagentsSection(subagents) {
+    if (!subagents || subagents.length === 0) return "";
+    return `
+      <div class="subagents-section">
+        <h5 class="subagents-heading">Subagents (${subagents.length})</h5>
+        ${subagents.map((sub) => {
+          const titleHtml = sub.title && sub.title !== sub.id
+            ? `${esc(sub.title)} <code class="muted">${esc(sub.id)}</code>`
+            : `<code>${esc(sub.id)}</code>`;
+          const promptHtml = sub.prompt
+            ? `<div style="margin-bottom:8px;">${renderCollapsibleCode("Subagent prompt", sub.prompt, false)}</div>`
+            : "";
+          const turnsHtml = sub.turns.length > 0
+            ? sub.turns.map((t) => renderTurnGroup(t)).join("")
+            : `<div class="muted" style="font-size:11px;padding:4px 0;">No turns recorded for this subagent.</div>`;
+          return `
+            <details class="code-collapse subagent-collapse" data-label="Subagent ${esc(sub.id)}" data-subagent="${esc(sub.id)}">
+              <summary>
+                <span class="badge badge-purple">subagent</span>
+                <strong>${titleHtml}</strong>
+                <span class="muted">&middot; ${sub.turns.length} ${sub.turns.length === 1 ? "turn" : "turns"} &middot; ${tokensHtml(sub.tokens)}</span>
+              </summary>
+              <div class="subagent-body">
+                ${promptHtml}
+                ${turnsHtml}
+              </div>
+            </details>
+          `;
+        }).join("")}
+      </div>
+    `;
+  }
+
   function renderStageTranscript(step) {
     const invocations = buildInvocations(step);
-    const hasAnyTurns = invocations.some((inv) => inv.turns.length > 0 || inv.prompt);
+    const hasAnyTurns = invocations.some(
+      (inv) => inv.turns.length > 0 || inv.prompt || (inv.subagents && inv.subagents.length > 0)
+    );
 
     if (!hasAnyTurns) {
       return `<div class="card"><div class="muted">No agent turns or transcript recorded for this stage.</div></div>`;
@@ -3656,6 +3792,7 @@
           </h4>
           ${promptHtml}
           ${inv.turns.map((t) => renderTurnGroup(t)).join("")}
+          ${renderSubagentsSection(inv.subagents)}
         </div>
       `;
     }).join("");
@@ -3695,12 +3832,14 @@
   // section and shift all the later indices.
   function collapseSectionKey(details) {
     const card = details.closest(".card[data-invocation]");
+    const subagent = details.closest("details[data-subagent]");
+    const insideSubagent = Boolean(subagent && subagent !== details);
     const group = details.closest(".turn-group");
     const event = details.closest(".event-item");
     const labelOf = (el) => el.dataset.label ||
       (el.querySelector("summary")?.firstChild?.textContent || "").trim();
     const label = labelOf(details);
-    const scope = event || card || details.parentElement;
+    const scope = event || (insideSubagent ? subagent : null) || card || details.parentElement;
     const labelPeers = [...(scope?.querySelectorAll("details.code-collapse") || [])]
       .filter((el) => labelOf(el) === label);
     // Session prompts live outside any event; their "event" is the invocation.
@@ -3718,6 +3857,7 @@
       state.selectedRunId,
       state.selectedStepId,
       card?.dataset.invocation || "",
+      insideSubagent ? (subagent.dataset.subagent || "") : "",
       group?.dataset.session || "",
       group?.dataset.turn || "",
       ...eventSignature,
@@ -4034,6 +4174,15 @@
           if (show) anyVisible = true;
         });
         tg.classList.toggle("hidden", !anyVisible);
+      });
+      container.querySelectorAll(".subagent-collapse").forEach((subEl) => {
+        if (!q && !kind) {
+          subEl.classList.remove("hidden");
+          return;
+        }
+        const hasVisibleTurn = Boolean(subEl.querySelector(".turn-group:not(.hidden)"));
+        const summaryMatches = !kind && Boolean(q) && (subEl.querySelector("summary")?.textContent || "").toLowerCase().includes(q);
+        subEl.classList.toggle("hidden", !hasVisibleTurn && !summaryMatches);
       });
     };
 

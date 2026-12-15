@@ -1465,6 +1465,38 @@ code, pre {
   color: var(--text);
 }
 
+.subagents-section {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.subagents-heading {
+  margin: 0 0 8px 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.subagent-collapse {
+  margin-top: 8px;
+}
+
+.subagent-collapse > summary {
+  font-size: 12px;
+  color: var(--text);
+  padding: 4px 0;
+}
+
+.subagent-collapse > summary .badge {
+  margin-right: 4px;
+}
+
+.subagent-body {
+  margin: 6px 0 10px 10px;
+  padding-left: 10px;
+  border-left: 2px solid var(--border);
+}
+
 /* Rendered Markdown */
 .md-body {
   font-family: var(--sans);

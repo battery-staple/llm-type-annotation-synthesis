@@ -1273,11 +1273,11 @@ object AnnotationScanner {
 }
 
 object AgentTelemetry {
-    /** One INITIAL_PROMPT seeds each runAgent() call, so its ordinal is the session index. */
+    /** One top-level INITIAL_PROMPT seeds each runAgent() call, so its ordinal is the session index. */
     private fun sessionIndexes(transcript: List<AgentTranscriptEvent>): List<Int> {
         var session = 0
         return transcript.map { event ->
-            if (event.eventType == AgentEventType.INITIAL_PROMPT) session++
+            if (event.eventType == AgentEventType.INITIAL_PROMPT && event.subagentSessionId == null) session++
             maxOf(1, session)
         }
     }
@@ -1285,7 +1285,10 @@ object AgentTelemetry {
     fun turns(ctx: RunContext, stage: StageName, transcript: List<AgentTranscriptEvent>): List<AgentTurnRecord> {
         val indexes = sessionIndexes(transcript)
         return transcript.withIndex()
-            .filter { (_, event) -> event.eventType == AgentEventType.TOOL_CALL || event.eventType == AgentEventType.MESSAGE }
+            .filter { (_, event) ->
+                event.subagentSessionId == null &&
+                    (event.eventType == AgentEventType.TOOL_CALL || event.eventType == AgentEventType.MESSAGE)
+            }
             .map { (i, event) ->
                 AgentTurnRecord(
                     turnId = TelemetryIds.id(),
@@ -1357,7 +1360,8 @@ object AgentTelemetry {
                 cacheReadTokens = usage.cacheReadTokens,
                 cacheWriteTokens = usage.cacheWriteTokens,
                 latencyMs = event.latencyMs ?: 0L,
-                sessionIndex = indexes[i]
+                sessionIndex = indexes[i],
+                subagentSessionId = event.subagentSessionId
             )
         }
     }
