@@ -1025,3 +1025,48 @@ unless stated. Details and timestamps: `logs/negatives-2026-12-14/summary.txt`.
    compiled C-1 tests reached the fixer through nested `build/` dirs (fixed
    on v2). No study transcript up to the switch accessed either; the audit
    scans every run's transcripts for both.
+6. **Third pipeline version, v3 (user request, 2026-12-15 ~05:00Z).** The
+   teammate's origin/main 41af6f7 was adopted for the rest of the frame, with
+   the v2 fixes and study commits rebased on top (branch
+   `negative-examples-v3`, jar `5073abce…`). v2 batch
+   5b98844f was stopped by SIGTERM at a moment when every in-flight run
+   was under 30 minutes old; its substantive outcomes are kept, its
+   interrupted runs rerun on v3. Same rule as deviation 2. v3 differs in
+   treatment:
+   - the AST guard ignores comments and normalizes annotation scaffolding
+     (receiver parameters, implicit interface `public`, `extends Object`);
+     the repair guard ignores declarations inside executable bodies;
+   - the coverage gate matches targets by parameter types;
+   - synthesis and abstraction prompts no longer show the benchmark id,
+     commit metadata or description (stricter blinding);
+   - verification resets the tree to `C-1` + annotations + repair before
+     the pre-existing suite and no longer excludes `T_reg` or patch tests by
+     name. Tests the fix *modified* (including `T_reg` when it is an existing
+     method) then run in their `C-1` form and can fail on a correct repair,
+     turning `full_success` into `suite_failure` (frame benchmarks at risk:
+     agrona-b244, roaringbitmap-b411). The pipeline is run unchanged; the
+     report adjusts instead: a v3 `suite_failure` with `T_reg` passed whose
+     only failing pre-existing-suite tests (`test_executions`) are methods the
+     test patch adds or modifies counts as `full_success`. Recorded before any
+     v3 outcome.
+   Concurrency raised to J=6 (`--jobs 6 --agent-jobs 6 --build-jobs 1`;
+   checker slots stay 2, so more checker-slot waits count against agent
+   timeouts; timeouts are reported per process).
+7. **More superseded runs (decided before the v3 batch).** A read-only
+   recheck of every kept run whose deciding rejection was a guard or coverage
+   rejection, against the 41af6f7 guard, found four false rejections (old
+   guard: a comment between an annotation and a declaration header; old
+   coverage gate: the first overload with the same parameter count). They are
+   added to `superseded.json` and rerun on v3: 7c73704a (roaringbitmap-b801),
+   aead841c (jsqlparser-b277), 340c2417 (roaringbitmap-b400), ae7f1449
+   (jsqlparser-b107). For the last two the later outcome without the false
+   rejection is unknown, so they are rerun rather than guessed. Four genuine
+   rejections are kept (f1ac4709, 72feff15, 21f55b8e, b67f9489).
+   At the v2 stop, f8dc3577 (agrona-b685) was added for the same reason
+   class: its deciding attempt failed the tests check because the build's Zig
+   download broke (`curl: (18) transfer closed`), an infrastructure failure.
+   wiremock-b509 (33167ecd), rejected for adding `org.jspecify` `@Nullable`
+   outside the policy, is genuine and kept. The v3 manifest holds 36
+   benchmarks: these 5, the 4 interrupted at the stop and 27 never started;
+   43 determinate outcomes are kept (17 old binary, 26 v2;
+   `logs/negatives-2026-12-14/v3_kept.json`).
