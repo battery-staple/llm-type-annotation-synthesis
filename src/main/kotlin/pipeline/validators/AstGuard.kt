@@ -4,10 +4,15 @@ import com.github.javaparser.ParserConfiguration
 import com.github.javaparser.StaticJavaParser
 import com.github.javaparser.ast.CompilationUnit
 import com.github.javaparser.ast.ImportDeclaration
+import com.github.javaparser.ast.Modifier
 import com.github.javaparser.ast.Node
+import com.github.javaparser.ast.NodeList
+import com.github.javaparser.ast.body.AnnotationDeclaration
 import com.github.javaparser.ast.body.CallableDeclaration
+import com.github.javaparser.ast.body.ClassOrInterfaceDeclaration
 import com.github.javaparser.ast.body.CompactConstructorDeclaration
 import com.github.javaparser.ast.body.ConstructorDeclaration
+import com.github.javaparser.ast.body.FieldDeclaration
 import com.github.javaparser.ast.body.InitializerDeclaration
 import com.github.javaparser.ast.body.MethodDeclaration
 import com.github.javaparser.ast.body.TypeDeclaration
@@ -28,7 +33,9 @@ import com.github.javaparser.ast.expr.StringLiteralExpr
 import com.github.javaparser.ast.expr.UnaryExpr
 import com.github.javaparser.ast.stmt.BlockStmt
 import com.github.javaparser.ast.stmt.ExpressionStmt
+import com.github.javaparser.ast.type.ClassOrInterfaceType
 import com.github.javaparser.ast.type.Type
+import com.github.javaparser.ast.type.TypeParameter
 import com.github.javaparser.ast.type.VarType
 import java.io.File
 import pipeline.cas.ChangedPath
@@ -848,7 +855,70 @@ object AstGuard {
                     if (statement is ExpressionStmt) statement.remove() else call.remove()
                 }
         }
+        normalizeAnnotationScaffolding(copy)
         return copy
+    }
+
+    /**
+     * Java syntax sometimes requires explicit scaffolding that carries no
+     * executable meaning beyond attaching a type annotation. Normalize those
+     * annotation-only forms before the structural comparison:
+     * - an explicit receiver parameter (`@Qual Foo this`),
+     * - redundant `public` on interface/annotation members,
+     * - the implicit `extends Object` bound on a type parameter.
+     *
+     * Any remaining semantic difference (such as an unauthorized annotation on
+     * the receiver or a non-Object bound) is deliberately preserved.
+     */
+    private fun normalizeAnnotationScaffolding(cu: CompilationUnit) {
+        removeCleanReceiverParameters(cu)
+        stripImplicitInterfacePublicModifiers(cu)
+        stripRedundantObjectTypeParameterBounds(cu)
+    }
+
+    private fun removeCleanReceiverParameters(cu: CompilationUnit) {
+        cu.findAll(CallableDeclaration::class.java).forEach { callable ->
+            val receiver = callable.receiverParameter.orElse(null) ?: return@forEach
+            val hasAnnotations =
+                receiver.annotations.isNotEmpty() ||
+                    receiver.type.findAll(AnnotationExpr::class.java).isNotEmpty()
+            if (!hasAnnotations) callable.removeReceiverParameter()
+        }
+    }
+
+    private fun stripImplicitInterfacePublicModifiers(cu: CompilationUnit) {
+        fun isInterfaceLike(node: Node?): Boolean =
+            (node is ClassOrInterfaceDeclaration && node.isInterface) || node is AnnotationDeclaration
+
+        cu.findAll(MethodDeclaration::class.java)
+            .filter { isInterfaceLike(it.parentNode.orElse(null)) }
+            .forEach { it.modifiers.removeAll { modifier -> modifier.keyword == Modifier.Keyword.PUBLIC } }
+
+        cu.findAll(FieldDeclaration::class.java)
+            .filter { isInterfaceLike(it.parentNode.orElse(null)) }
+            .forEach { it.modifiers.removeAll { modifier -> modifier.keyword == Modifier.Keyword.PUBLIC } }
+
+        cu.findAll(TypeDeclaration::class.java)
+            .filter { isInterfaceLike(it.parentNode.orElse(null)) }
+            .forEach { it.modifiers.removeAll { modifier -> modifier.keyword == Modifier.Keyword.PUBLIC } }
+    }
+
+    private fun stripRedundantObjectTypeParameterBounds(cu: CompilationUnit) {
+        cu.findAll(TypeParameter::class.java).forEach { typeParameter ->
+            val bounds = typeParameter.typeBound
+            if (bounds.size == 1 && isPlainObjectBound(bounds[0])) {
+                typeParameter.setTypeBound(NodeList())
+            }
+        }
+    }
+
+    private fun isPlainObjectBound(bound: ClassOrInterfaceType): Boolean {
+        if (bound.annotations.isNotEmpty() || bound.findAll(AnnotationExpr::class.java).isNotEmpty()) {
+            return false
+        }
+        if (bound.typeArguments.isPresent && bound.typeArguments.get().isNotEmpty()) return false
+        val text = bound.asString().replace(Regex("\\s+"), "")
+        return text == "Object" || text == "java.lang.Object"
     }
 
     /**
