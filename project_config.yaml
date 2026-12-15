@@ -50,11 +50,11 @@ guardrails:
 model:
   # The pipeline seeds its isolated OpenCode DB with the global account and
   # credential rows, so opencode-go/* routes resolve normally.
-  default: "commandcode/deepseek-v4.1-flash"
-  triage: "commandcode/deepseek-v4.1-flash"
-  synthesis: "commandcode/deepseek-v4.1-flash"
-  application: "commandcode/deepseek-v4.1-flash"
-  repair: "commandcode/deepseek-v4.1-flash"
+  default: "commandcode/deepseek/deepseek-v4.1-flash"
+  triage: "commandcode/deepseek/deepseek-v4.1-flash"
+  synthesis: "commandcode/deepseek/deepseek-v4.1-flash"
+  application: "commandcode/deepseek/deepseek-v4.1-flash"
+  repair: "commandcode/deepseek/deepseek-v4.1-flash"
 
 agent:
   # Experiment profile: these are overrides of the code defaults (25/20/50).
