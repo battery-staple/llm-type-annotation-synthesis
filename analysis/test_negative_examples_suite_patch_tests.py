@@ -162,7 +162,14 @@ class PatchTest(unittest.TestCase):
             }
             """)
         new = old.replace("assertEquals(1, f())", "assertEquals(3, f())")
-        self.assertEqual(sp.changed_methods(old, new), {("Outer", "same")})
+        # the same name in Outer and Outer$Inner: the file-wide declaration count makes it ambiguous,
+        # so neither is excused (safe direction)
+        self.assertEqual(sp.changed_methods(old, new), set())
+        unique = old.replace("@Test void same() { assertEquals(2, g()); }", "@Test void other() { assertEquals(2, g()); }")
+        self.assertEqual(sp.changed_methods(unique, unique.replace("assertEquals(1, f())", "assertEquals(3, f())")),
+                         {("Outer", "same")})
+        self.assertEqual(sp.changed_methods(unique, unique.replace("assertEquals(2, g())", "assertEquals(4, g())")),
+                         {("Outer$Inner", "other")})
         self.assertNotIn(("Outer", "run"), sp.methods(old))  # inside a method body
         anon = old.replace("x();", "y();")
         self.assertEqual(sp.changed_methods(old, anon), {("Outer", "withAnonymous")})
@@ -180,6 +187,16 @@ class PatchTest(unittest.TestCase):
             """)
         changed_helper = old.replace("check(x)", "check(x + 1)")
         self.assertEqual(sp.changed_methods(old, changed_helper), set())
+        hidden = textwrap.dedent("""\
+            class T
+            {
+                @Test void a() { } @Test void roundTrip() { roundTrip(1); }
+
+                private void roundTrip(int x) { check(x); }
+            }
+            """)
+        self.assertEqual(sp.changed_methods(hidden, hidden.replace("check(x)", "check(x + 1)")), set())
+        self.assertEqual(sp._declaration_count(sp._scan(hidden, False), "roundTrip"), 2)
         reflowed = old.replace("{ f(); } @Test void b()", "{ f(); }\n    @Test void b()")
         self.assertEqual(sp.changed_methods(old, reflowed), set())
 

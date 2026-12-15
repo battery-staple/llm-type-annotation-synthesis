@@ -282,12 +282,19 @@ def _normalize(code: str) -> str:
     return TOKEN_RE.sub(lambda m: "" if m.group(0).isspace() else m.group(0), code)
 
 
+def _declaration_count(clean: str, name: str) -> int:
+    """Occurrences of `name(...) {` (optionally with throws) in comment/string-blanked text."""
+    return len(re.findall(r"(?<![\w$])" + re.escape(name)
+                          + r"\s*\((?:[^;{}()]|\([^;{}()]*\))*\)\s*(?:throws[^;{}]*)?\{", clean))
+
+
 def changed_methods(old_text: str, new_text: str) -> set[tuple[str, str]]:
     """(class path, name) of methods added, removed, or whose text differs.
 
     Leaves out, in the safe direction (a failing test is then not excused):
-    - a name declared more than once in its class on either side (overloads): the report name
-      cannot say which declaration ran, so a changed helper overload must not excuse a test;
+    - a name declared more than once on either side (overloads, or the same name in a nested
+      class; counted in the file text as well, in case the pattern missed a header): the report
+      name cannot say which declaration ran, so a changed helper overload must not excuse a test;
     - a method found on one side only whose name still appears as a call or declaration on the other
       side, so a declaration the pattern misses after a reflow is not taken for an added method.
     """
@@ -296,6 +303,11 @@ def changed_methods(old_text: str, new_text: str) -> set[tuple[str, str]]:
     out = set()
     for k in set(a) | set(b):
         if len(a.get(k, [])) > 1 or len(b.get(k, [])) > 1:
+            continue
+        # declarations METHOD_RE missed (e.g. a header after `}` on the same line) would hide an
+        # overload: count declaration-like `name(...) {` in the text itself
+        if (_declaration_count(old_clean, k[1]) > len(a.get(k, []))
+                or _declaration_count(new_clean, k[1]) > len(b.get(k, []))):
             continue
         if Counter(a.get(k, [])) == Counter(b.get(k, [])):
             continue
