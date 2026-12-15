@@ -114,7 +114,7 @@ signature edit and is not permitted even if the checker qual jar contains it.
   and {{test_globs}}. Test sources may receive ONLY qualifier annotations and
   qualifier imports; executable test logic is immutable.
 - Do not read `.git`, and do not inspect test results or build reports.
-- Do not spawn subagents. Write only inside the current working directory; never
+- Write only inside the current working directory; never
   modify the tooling repository or any other checkout outside it.
 
 ## Checker self-check
