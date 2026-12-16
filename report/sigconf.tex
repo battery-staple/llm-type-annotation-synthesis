@@ -147,20 +147,20 @@ Bib\TeX}}}
 \begin{CCSXML}
   <ccs2012>
   <concept>
-  <concept_id>10011007.10011006.10011008.10011024</concept_id>
-  <concept_desc>Software and its engineering~Software verification and validation</concept_desc>
+  <concept_id>10011007.10011006.10011008.10011024.10003202</concept_id>
+  <concept_desc>Software and its engineering~Abstract data types</concept_desc>
   <concept_significance>500</concept_significance>
   </concept>
   <concept>
-  <concept_id>10011007.10011006.10011008.10011009</concept_id>
-  <concept_desc>Software and its engineering~Automated static analysis</concept_desc>
+  <concept_id>10010147.10010178</concept_id>
+  <concept_desc>Computing methodologies~Artificial intelligence</concept_desc>
   <concept_significance>300</concept_significance>
   </concept>
   </ccs2012>
 \end{CCSXML}
 
-\ccsdesc[500]{Software and its engineering~Software verification and validation}
-\ccsdesc[300]{Software and its engineering~Automated static analysis}
+\ccsdesc[500]{Software and its engineering~Abstract data types}
+\ccsdesc[300]{Computing methodologies~Artificial intelligence}
 
 \keywords{type annotations, Checker Framework, large language models, static analysis, Java}
 
@@ -307,21 +307,21 @@ When multiple bugs were caused by the same type of error, we grouped them into a
 We collected 13 bug families, comprising 44 bugs, that we believed could have been resolved by better type annotations. After filtering out all bugs that failed individually (and removing singleton families left with only one bug), we were left with 4 families and 10 bugs (including one semantic success where the repair fixed all production call sites rather than the helper method directly tested by the unit test). For each family, we synthesized a lattice based on the oldest commit in the family, which we called the source commit. Then, we ran Application and Repair on every bug in the family. Among the families for which the bug passed on the source commit, we found that 3/3 of them successfully generalized to at least one other bug in the family (Table~\ref{tab:generalizability}). Among those that did not generalize, manual inspection found that the underlying cause was often not an overfit lattice, but instead a nondeterministic appearance of the failure modes previously discussed (e.g., the repair agent stripping transferred annotations or silencing checker errors with casts).
 
 \begin{table*}[t]
-  \centering
-  \caption{Best-of-runs generalizability outcomes across filtered multi-bug families (4 families, 10 bugs).}
-  \label{tab:generalizability}
-  \begin{tabular}{lcccc}
-    \toprule
-    \textbf{Bug Family} & \textbf{Bugs} & \textbf{Success} & \textbf{Non-Transfer Failure} & \textbf{Overfitting Failure} \\
-    \midrule
-    \texttt{agrona-nullreference-unmap} & 3 & 3 & 0 & 0 \\
-    \texttt{cmsx-authenticated-vs-authorized-user} & 3 & 2 & 1 & 0 \\
-    \texttt{owned-vs-shared-mutation} & 2 & 1 & 1 & 0 \\
-    \texttt{agrona-directbuffer-encoding} & 2 & 0 & 0 & 2 \\
-    \midrule
-    \textbf{Total} & \textbf{10} & \textbf{6} & \textbf{2} & \textbf{2} \\
-    \bottomrule
-  \end{tabular}
+\centering
+\caption{Best-of-runs generalizability outcomes across filtered multi-bug families (4 families, 10 bugs).}
+\label{tab:generalizability}
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Bug Family} & \textbf{Bugs} & \textbf{Success} & \textbf{Non-Transfer Failure} & \textbf{Overfitting Failure} \\
+\midrule
+\texttt{agrona-nullreference-unmap} & 3 & 3 & 0 & 0 \\
+\texttt{cmsx-authenticated-vs-authorized-user} & 3 & 2 & 1 & 0 \\
+\texttt{owned-vs-shared-mutation} & 2 & 1 & 1 & 0 \\
+\texttt{agrona-directbuffer-encoding} & 2 & 0 & 0 & 2 \\
+\midrule
+\textbf{Total} & \textbf{10} & \textbf{6} & \textbf{2} & \textbf{2} \\
+\bottomrule
+\end{tabular}
 \end{table*}
 
 \subsection{Cost}
