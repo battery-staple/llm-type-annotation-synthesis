@@ -308,17 +308,17 @@ When multiple bugs were caused by the same type of error, we grouped them into a
 We ran our pipeline on 79 of the benchmarks that were supported by/compatible with our pipeline. A positive indicates that the pipeline succeeded with full success (i.e. all tests pass); a true positive is a bug that should be able to be fixed with a well-designed type lattice, while a false positive should not have been resolved by better types alone. A negative indicates that the pipeline did not successfully resolve the bug; a true negative could not have been resolved by just type annotations anyway, while a false negative is something that the pipeline should have been able to fix but didn’t (Table~\ref{tab:confusion-matrix}).
 
 \begin{table}[t]
-  \centering
-  \caption{Confusion matrix of pipeline outcomes across the 79 supported benchmarks ($\text{Precision} = 0.75$, $\text{Recall} = 0.55$).}
-  \label{tab:confusion-matrix}
-  \begin{tabular}{lcc}
-    \toprule
-    & \textbf{Fixable by Types} & \textbf{Not Fixable by Types} \\
-    \midrule
-    \textbf{Positive (Success)} & 6 (TP) & 2 (FP) \\
-    \textbf{Negative (Failure)} & 5 (FN) & 66 (TN) \\
-    \bottomrule
-  \end{tabular}
+\centering
+\caption{Confusion matrix of pipeline outcomes across the 79 supported benchmarks ($\text{Precision} = 0.75$, $\text{Recall} = 0.55$).}
+\label{tab:confusion-matrix}
+\begin{tabular}{lcc}
+\toprule
+& \textbf{Fixable by Types} & \textbf{Not Fixable by Types} \\
+\midrule
+\textbf{Positive (Success)} & 6 (TP) & 2 (FP) \\
+\textbf{Negative (Failure)} & 5 (FN) & 66 (TN) \\
+\bottomrule
+\end{tabular}
 \end{table}
 
 All 6 true positives are legitimate: the repair agent made the same fix that the human originally did. A possible concern is that the agent has already seen the bug fix in its training data. However, considering that one of the benchmarks is from CMSX and 4 of the other benchmarks took at least 10 minutes for the repair agent to resolve, there is some indication that the repair agent required non-trivial effort to resolve the bugs.
@@ -353,7 +353,17 @@ We collected 13 bug families, comprising 44 bugs, that we believed could have be
 \subsection{Cost}
 We observed that runs typically used between 1M and 20M tokens, with token usage approximately evenly distributed between Application and Repair. Runs of both sections took 40 minutes on average (including retries on failures like guardrail violations), with some hitting our full timeout. Over all runs done for testing, we used approximately 6B tokens; this large expenditure and run duration was a primary impediment to running further experiments.
 
-\section{Conclusion and Future Work}
+\section{Limitations and Future Work}
+
+We have found several commits (specifically in CMSX) where a statically preventable bug fix was identified but no test cases were provided for that bug. We provided a few manual test patches to resolve this issue, but expanding this could possibly strengthen the evaluation of some existing benchmarks. Another limitation in our pipeline is that the application agent receives the entire codebase as context during its loop; a smarter context management system may be worth investigating. Finally, identifying a large corpus of suitable positive examples for the pipeline was one of the biggest challenges of this experiment.
+
+We also propose a few avenues for future lines of work. One such avenue can involve designing mutation tests to further exercise the designed lattices. These mutations could to introduce more statically preventable bugs to the code base, which could provide more examples for the pipeline (albeit synthetic), or further exercise generalizability for an existing lattice. Such mutations would have to be carefully designed to avoid creating logic errors that inherently cannot be fully caught by any well-designed type lattice.
+
+Another line of future work could involve ablation studies on the pipeline, which we were unable to achieve due to cost constraints. This can involve running a single agent on each benchmark to do the work of the entire pipeline, or deleting/merging each stage of our pipeline. We would also like to study the affect of having an abstraction stage vs. no abstraction stage to see whether that stage had a measurable impact on improving the generalizability of our pipeline.
+
+When curating our benchmarks, we specifically filtered for codebases under about 200k LoC to save time and costs. Even then, on several benchmarks, the application and repair agents would easily use up their entire budgets, while also consuming an additional stage retry. While this may still be faster than a human developer manually going into the codebase and making the same changes themselves, we believe that improving the efficiency and scalability of our pipeline is another possibility for future work.
+
+\section{Conclusion}
 
 \nocite{Kavukcuoglu_2026}
 \bibliographystyle{ACM-Reference-Format}
