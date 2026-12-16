@@ -353,14 +353,6 @@ We collected 13 bug families, comprising 44 bugs, that we believed could have be
 \subsection{Cost}
 We observed that runs typically used between 1M and 20M tokens, with token usage approximately evenly distributed between Application and Repair. Runs of both stages took 40 minutes on average (including retries on failures like guardrail violations), with some hitting our full timeout. Over all runs done for testing, we used approximately 6B tokens; this large expenditure and run duration was a primary impediment to running further experiments.
 
-\section{Threats to Validity}
-
-We could not set the temperature of the model, so some outcomes, particularly among the false negatives, reflect run-to-run nondeterminism rather than systematic behavior; most configurations were run only a small number of times. Additionally, the repair agent may have seen some of the human bug fixes in its training data. We mitigate this with the private CMSX repository and by noting that several true positives required at least 10 minutes of repair effort, but we cannot rule it out.
-
-Whether a bug is ``fixable by types'' is our own qualitative judgment, and every cell of the confusion matrix depends on it. Different labelers could draw the line differently. Likewise, we define success as the regression test and full test suite passing with no remaining checker errors, which can credit a semantically different fix (as in the second \texttt{RoaringBitmap} false positive) and does not measure the quality of the lattice itself.
-
-We used a single model, evaluated only Java repositories under about 200k LoC, and used only Checker Framework's Subtyping Checker and a few built-in annotations. Our sample is small: 11 benchmarks were labeled as fixable by types, and the generalizability study covers only 4 families and 10 bugs. Finally, we ran no baseline (e.g., a single agent performing the whole task) or stage ablations due to cost, so we cannot attribute results to specific pipeline design choices.
-
 \section{Limitations and Future Work}
 
 \paragraph{Limitations.} Several CMSX commits had a statically preventable bug fix but no test cases for that bug. We wrote a few manual test patches to resolve this, but more would strengthen the evaluation of some existing benchmarks. Identifying a large corpus of suitable positive examples was also one of the biggest challenges of this experiment, and our small number of fixable bugs limits the conclusions we can draw, especially about the application stage. Finally, because of cost, we restricted our corpus to codebases under about 200k LoC; even then, the application and repair agents on several benchmarks used up their entire budgets and an additional stage retry, so we do not know how the pipeline behaves on larger codebases.
