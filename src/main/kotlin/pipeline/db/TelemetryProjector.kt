@@ -309,8 +309,9 @@ object TelemetryProjector {
         c.prepareStatement(
             """INSERT OR REPLACE INTO llm_invocations
                (call_id, run_id, step_id, repo_id, stage, turn_index, model_name,
-                prompt_tokens, completion_tokens, total_tokens, reasoning_tokens, latency_ms, session_index)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)"""
+                prompt_tokens, completion_tokens, total_tokens, reasoning_tokens,
+                cache_read_tokens, cache_write_tokens, latency_ms, session_index, subagent_session_id)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"""
         ).use { s ->
             s.setString(1, r.callId)
             s.setString(2, r.runId?.value)
@@ -323,8 +324,11 @@ object TelemetryProjector {
             s.setInt(9, r.completionTokens)
             s.setInt(10, r.totalTokens)
             s.setInt(11, r.reasoningTokens)
-            s.setLong(12, r.latencyMs)
-            s.setInt(13, r.sessionIndex)
+            s.setInt(12, r.cacheReadTokens)
+            s.setInt(13, r.cacheWriteTokens)
+            s.setLong(14, r.latencyMs)
+            s.setInt(15, r.sessionIndex)
+            if (r.subagentSessionId == null) s.setNull(16, Types.VARCHAR) else s.setString(16, r.subagentSessionId)
             s.executeUpdate()
         }
     }

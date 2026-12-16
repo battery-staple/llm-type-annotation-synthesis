@@ -294,6 +294,7 @@ object StageCodeFingerprint {
         StageName.INGESTION -> "Ingestion"
         StageName.PREFLIGHT -> "Preflight"
         StageName.TRIAGE -> "Triage"
+        StageName.ABSTRACTION -> "Abstraction"
         StageName.SYNTHESIS -> "Synthesis"
         StageName.APPLICATION -> "Application"
         StageName.REPAIR -> "Repair"

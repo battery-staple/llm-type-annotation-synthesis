@@ -114,7 +114,7 @@ signature edit and is not permitted even if the checker qual jar contains it.
   and {{test_globs}}. Test sources may receive ONLY qualifier annotations and
   qualifier imports; executable test logic is immutable.
 - Do not read `.git`, and do not inspect test results or build reports.
-- Do not spawn subagents. Write only inside the current working directory; never
+- Write only inside the current working directory; never
   modify the tooling repository or any other checkout outside it.
 
 ## Checker self-check
@@ -122,17 +122,40 @@ signature edit and is not permitted even if the checker qual jar contains it.
 - Run `./run-checker.sh` before finishing. It invokes the selected checker with
   the project build and is budget-limited to {{max_checker_invocations}}
   invocations.
-- Fix every diagnostic the annotation itself causes (a malformed declaration or
-  a contract the method does not establish). Do not add code, casts,
-  suppressions, or helpers to silence them. Do not weaken a field's semantic
-  type to clear a flow diagnostic: such a diagnostic is expected and useful.
+- For faster iteration while editing, you may pass one or more fully qualified
+  class names to restrict checking to those class definitions, for example
+  `./run-checker.sh com.example.Foo com.example.Bar`. Diagnostics in other
+  classes are suppressed, so a filtered run is not a full check: run
+  `./run-checker.sh` with no arguments before finishing. Running the checker
+  across the whole codebase is time-consuming, so prefer sparse, targeted
+  invocations whenever possible.
+- Distinguish expected policy diagnostics from malformed annotations:
+  - **Flow/type errors** (`assignment`, `argument`, `return`,
+    `contracts.precondition`, etc.) on existing code that violates the policy
+    are **expected and required** — NEVER remove or weaken annotations on
+    fields, parameters, locals, or sinks to make `./run-checker.sh` pass with 0
+    errors. Do not weaken a field's semantic type to clear a flow diagnostic,
+    and do not add code, casts, suppressions, or helpers to silence them.
+  - Only **malformed-declaration / syntax / override-compatibility errors**
+    (`flowexpr.parse.error`, `override.*`,
+    `contracts.conditional.postcondition.returntype`, etc.) must be fixed.
 - `@RequiresQualifier`, `@EnsuresQualifier`, and `@EnsuresQualifierIf` refer to
-  parameters as `#1`, `#2`, ... and to fields as `this.field`. `result` is valid
-  only in a non-void method's postcondition.
+  parameters as `#1`, `#2`, ... and to fields as `this.field`. `result`/`#result`
+  is NOT a valid Checker Framework contract expression (`flowexpr.parse.error`)
+  — to qualify a return value, place the type-use annotation directly on the
+  method's return type.
 - `@EnsuresQualifier` is a proof obligation, not a cast: the method must
-  establish the qualifier on that expression. If it does not, remove the
-  contract.
-- `@EnsuresQualifierIf` must hold on every path that returns the stated result.
+  establish the qualifier on that field or parameter expression. If it does
+  not, remove the contract.
+- `@EnsuresQualifierIf` is valid ONLY on `boolean`-returning methods (never
+  constructors or non-boolean methods), where `result = true|false` is the
+  method's boolean return value and `expression` is a field or parameter (`#1`,
+  `this.field`; never the return value). It must hold on every path that
+  returns the stated result.
+
+## Operation
+Your task may be large. If so, spawn parallel subagents heavily, whenever 
+useful, both to speed up the task and to preserve your context.
 
 ## Verification
 

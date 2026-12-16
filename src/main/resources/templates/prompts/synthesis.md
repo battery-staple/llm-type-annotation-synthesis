@@ -4,11 +4,8 @@ Choose the soundest checker strategy for capturing one latent bug pattern. When
 using a custom hierarchy, obey every rule rendered below from the effective
 freedom policy for this run.
 
-## Bug context
+## Synthesis policy context
 
-- Benchmark: {{benchmark_id}}
-- Fixed commit: {{commit_hash}} (you only see its parent {{parent_hash}} plus the diff below)
-- Description: {{description}}
 - Capabilities enabled: {{capabilities_enabled}}
 - Capabilities disabled: {{capabilities_disabled}}
 - Restrictions enforced: {{restrictions_enforced}}
@@ -16,15 +13,7 @@ freedom policy for this run.
 - Allowed checkers: {{allowed_checkers}}
 {{builtin_checker_policy_warning}}
 
-## Production diff (parent vs fixed commit, production paths only)
-
-```diff
-{{commit_diff}}
-```
-
-Read the diff only to understand the *kind* of confusion generically (for example,
-two identifiers of the same carrier type that must never be conflated). Do NOT name
-any concrete repository class, method, variable, file, or test in your output.
+{{bug_input_section}}
 
 ## What to produce
 
@@ -79,6 +68,14 @@ harness validates the guide even when the Java sources are already present.
      annotated `@SubtypeOf({ChildOne.class, ChildTwo.class})`, and include it in
      the discovered qualifier set. A lattice with a single child needs no extra
      bottom, because that child is the unique bottom.
+   - When choosing `@DefaultQualifierInHierarchy`, think twice before marking the
+     bottom (or a non-root) qualifier as default unless the semantics genuinely
+     require it. `@DefaultFor` (with `TypeUseLocation`) is allowed on qualifiers;
+     if you use a non-root default, be careful with locations the Checker Framework
+     implicitly defaults to top (such as `catch` exception parameters and implicit
+     upper bounds).
+   - Keep the lattice minimal: model only the core domain/invariant confusion,
+     not incidental auxiliary concepts from surrounding lines of the diff.
 
 2. **A declarative `placement_guide.md`** in the current working directory with
    exactly these five sections (exact headings required):
@@ -108,6 +105,10 @@ harness validates the guide even when the Java sources are already present.
 
 Rules must be semantic and generic (identifier conflation, untrusted vs vetted
 values). Never name concrete repository symbols, files, or the regression test.
+Assume this lattice and guide will be applied to other unseen bugs in the same
+bug class across the same or different codebases: describe broad semantic roles
+and operation categories rather than narrowing source/sink rules to a single
+operation or disguised method signature from the diff.
 
 ## If you chose builtin_checker
 

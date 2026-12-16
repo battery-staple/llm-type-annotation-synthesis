@@ -1,0 +1,59 @@
+diff --git a/test/cms/model/CourseTest.java b/test/cms/model/CourseTest.java
+index a13fd4c..a9d1109 100644
+--- a/test/cms/model/CourseTest.java
++++ b/test/cms/model/CourseTest.java
+@@ -1,11 +1,15 @@
+ package cms.model;
+ 
++import cms.auth.Principal;
+ import cms.util.TestDatabaseExtension;
+ import cms.util.TestSystemPropertiesExtension;
+ import cms.util.TestTxnRunner;
++import cms.util.TestUserFactory;
+ import org.junit.jupiter.api.Test;
+ import org.junit.jupiter.api.extension.ExtendWith;
+ 
++import java.util.EnumSet;
++
+ import static cms.util.PersistenceHelper.getEm;
+ import static com.google.common.truth.Truth.assertThat;
+ 
+@@ -139,4 +143,38 @@ public class CourseTest {
+                 .containsExactly(course);
+         });
+     }
++
++    @Test
++    public void getPrivilegesByCourse_staffViewingAsStudent_usesAuthorizedUserPrivileges() {
++        TestUserFactory factory = TestUserFactory.create(runner);
++        User staffUser = factory.createTestUser("stf123", "Sam", "Staff");
++        User studentUser = factory.createTestUser("stu456", "Sue", "Student");
++
++        Course course = runner.run(em -> {
++            Semester semester = database.getCurrentSemester();
++            Course c = Course.newBuilder()
++                .semester(semester)
++                .name("Test Course")
++                .description("Desc")
++                .code("CS 1110")
++                .build(em);
++            Staff staff = Staff.create(em, staffUser, c);
++            staff.setAdminPriv(true);
++            new Student.Builder()
++                .user(studentUser)
++                .course(c)
++                .build(em);
++            return c;
++        });
++
++        Principal principal = new Principal("192.0.0.1", staffUser.getNetID());
++        principal.setAuthorized(studentUser);
++
++        runner.runVoid(em -> {
++            EnumSet<PrivilegeLevel> privs = PrivilegeLevel.getPrivilegesByCourse(em, principal, course);
++            assertThat(privs).contains(PrivilegeLevel.STUDENT);
++            assertThat(privs).doesNotContain(PrivilegeLevel.STAFF);
++            assertThat(privs).doesNotContain(PrivilegeLevel.ADMIN);
++        });
++    }
+ }

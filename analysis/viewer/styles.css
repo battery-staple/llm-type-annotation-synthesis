@@ -791,16 +791,23 @@ code, pre {
 .stage-stepper {
   flex: 0 0 auto;
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(105px, 1fr));
   gap: 8px;
   margin-bottom: 16px;
+}
+
+/* Avoid an orphaned last stage card on narrower panes: use two even rows. */
+@media (max-width: 1265px) {
+  .stage-stepper {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
 }
 
 .step-card {
   background: var(--bg-elev);
   border: 1px solid var(--border);
   border-radius: 8px;
-  padding: 10px 12px;
+  padding: 10px;
   cursor: pointer;
   transition: border-color 0.15s, background 0.15s;
   text-align: left;
@@ -834,9 +841,13 @@ code, pre {
 }
 
 .step-name {
+  min-width: 0;
   font-weight: 600;
   text-transform: capitalize;
   font-size: 13px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .stage-dot {
@@ -1454,6 +1465,38 @@ code, pre {
   color: var(--text);
 }
 
+.subagents-section {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.subagents-heading {
+  margin: 0 0 8px 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.subagent-collapse {
+  margin-top: 8px;
+}
+
+.subagent-collapse > summary {
+  font-size: 12px;
+  color: var(--text);
+  padding: 4px 0;
+}
+
+.subagent-collapse > summary .badge {
+  margin-right: 4px;
+}
+
+.subagent-body {
+  margin: 6px 0 10px 10px;
+  padding-left: 10px;
+  border-left: 2px solid var(--border);
+}
+
 /* Rendered Markdown */
 .md-body {
   font-family: var(--sans);
@@ -1911,3 +1954,57 @@ code, pre {
 .run-card.batch-child {
   margin-bottom: 4px;
 }
+
+.batch-family-group {
+  margin-bottom: 6px;
+}
+
+.batch-family-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  cursor: pointer;
+  margin-bottom: 4px;
+  font-size: 12px;
+}
+
+.batch-family-header:hover {
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.batch-family-chevron {
+  font-size: 14px;
+  line-height: 1;
+  color: var(--text-dim, #8b95a7);
+  flex: 0 0 auto;
+}
+
+.batch-family-stats {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.batch-family-children {
+  margin-left: 8px;
+  padding-left: 6px;
+  border-left: 1px solid var(--border, #2a3040);
+}
+
+.matrix-family-header td {
+  background: rgba(91, 141, 239, 0.08);
+  border-top: 1px solid var(--border, #2a3040);
+  padding: 6px 10px;
+}
+
+.matrix-family-header-inner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+

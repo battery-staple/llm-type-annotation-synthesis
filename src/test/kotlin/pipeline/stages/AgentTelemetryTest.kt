@@ -42,12 +42,12 @@ class AgentTelemetryTest {
             AgentTranscriptEvent("t2", AgentEventType.REASONING, 1, content = "thinking", reasoningTokens = 3),
             AgentTranscriptEvent(
                 "t3", AgentEventType.STEP_FINISH, 1,
-                tokenUsage = TokenUsage(10, 5, 18, 3), latencyMs = 50
+                tokenUsage = TokenUsage(10, 5, 118, 3, cacheReadTokens = 80, cacheWriteTokens = 20), latencyMs = 50
             ),
             AgentTranscriptEvent("t4", AgentEventType.INITIAL_PROMPT, 0, content = "session 2"),
             AgentTranscriptEvent(
                 "t5", AgentEventType.STEP_FINISH, 1,
-                tokenUsage = TokenUsage(20, 7, 29, 2), latencyMs = 70
+                tokenUsage = TokenUsage(20, 7, 129, 2, cacheReadTokens = 100, cacheWriteTokens = 0), latencyMs = 70
             )
         )
 
@@ -55,8 +55,10 @@ class AgentTelemetryTest {
 
         assertEquals(2, records.size, "reasoning events have no token usage and must be excluded")
         assertEquals(listOf(50L, 70L), records.map { it.latencyMs })
-        assertEquals(listOf(18, 29), records.map { it.totalTokens })
+        assertEquals(listOf(118, 129), records.map { it.totalTokens })
         assertEquals(listOf(3, 2), records.map { it.reasoningTokens })
+        assertEquals(listOf(80, 100), records.map { it.cacheReadTokens })
+        assertEquals(listOf(20, 0), records.map { it.cacheWriteTokens })
         assertEquals(listOf(1, 2), records.map { it.sessionIndex })
         assertEquals(listOf("repo-42", "repo-42"), records.map { it.repoId })
         assertEquals(listOf("telemetry-step", "telemetry-step"), records.map { it.stepId })
@@ -70,7 +72,7 @@ class AgentTelemetryTest {
             ctx = ctx,
             stage = StageName.TRIAGE,
             model = "fake/triage",
-            usage = TokenUsage(4, 2, 9, 3),
+            usage = TokenUsage(4, 2, 59, 3, cacheReadTokens = 40, cacheWriteTokens = 10),
             latencyMs = 123L,
             turnIndex = 2,
             sessionIndex = 3
@@ -82,8 +84,10 @@ class AgentTelemetryTest {
         assertEquals("triage", record.stage)
         assertEquals(4, record.promptTokens)
         assertEquals(2, record.completionTokens)
-        assertEquals(9, record.totalTokens)
+        assertEquals(59, record.totalTokens)
         assertEquals(3, record.reasoningTokens)
+        assertEquals(40, record.cacheReadTokens)
+        assertEquals(10, record.cacheWriteTokens)
         assertEquals(123L, record.latencyMs)
         assertEquals(2, record.turnIndex)
         assertEquals(3, record.sessionIndex)

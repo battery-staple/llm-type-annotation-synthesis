@@ -96,4 +96,53 @@ class OpenCodeDbTest {
             target.delete()
         }
     }
+
+    @Test
+    fun `cloneForInvocation fails fast when configured seed database is missing`() {
+        val missingSeed = Files.createTempFile("opencode-missing-seed-", ".db").toFile().also { it.delete() }
+        val target = Files.createTempFile("opencode-missing-target-", ".db").toFile().also { it.delete() }
+        try {
+            val error = assertFailsWith<IllegalStateException> {
+                OpenCodeDb.cloneForInvocation(missingSeed, target)
+            }
+            assertTrue(error.message.orEmpty().contains("Seed OpenCode DB missing"))
+        } finally {
+            target.delete()
+        }
+    }
+
+    @Test
+    fun `concurrent cloneForInvocation calls produce non-empty seeded databases`() {
+        val seed = Files.createTempFile("opencode-concurrent-seed-", ".db").toFile()
+        val targets = (1..8).map { Files.createTempFile("opencode-concurrent-$it-", ".db").toFile() }
+        try {
+            DriverManager.getConnection("jdbc:sqlite:${seed.absolutePath}").use { db ->
+                db.createStatement().use { it.execute("CREATE TABLE credential (id TEXT)") }
+                db.createStatement().use { it.execute("INSERT INTO credential VALUES ('ok')") }
+            }
+            val threads = targets.map { target ->
+                Thread {
+                    OpenCodeDb.cloneForInvocation(seed, target)
+                }.apply { start() }
+            }
+            threads.forEach { it.join() }
+            targets.forEach { target ->
+                assertTrue(target.isFile && target.length() > 0L)
+                DriverManager.getConnection("jdbc:sqlite:${target.absolutePath}").use { db ->
+                    db.createStatement().use { statement ->
+                        statement.executeQuery("SELECT count(*) FROM credential").use { rs ->
+                            rs.next()
+                            assertEquals(1, rs.getInt(1))
+                        }
+                    }
+                }
+            }
+        } finally {
+            (listOf(seed) + targets).forEach {
+                it.delete()
+                File(it.path + "-wal").delete()
+                File(it.path + "-shm").delete()
+            }
+        }
+    }
 }

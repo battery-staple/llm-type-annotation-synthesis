@@ -82,6 +82,7 @@ class PipelineOrchestrator(
     private val database: DatabasePort,
     private val config: ProjectConfig,
     private val automatedTriage: PipelineStage<AutomatedTriageInput, VerifiedSample>? = null,
+    private val abstraction: PipelineStage<AbstractionInput, BugAbstraction>? = null,
     /**
      * When set, the run stops once this stage succeeds and every later stage
      * is skipped. `null` (or [StageName.VERIFICATION]) runs the full pipeline.
@@ -450,9 +451,18 @@ class PipelineOrchestrator(
         }
 
         val productionDiff = productionDiff(entry)
+        val bugContext = entry.toBugContext(commitDiff = productionDiff)
+        val bugAbstraction = if (transferredLattice == null && config.synthesis.twoStepAbstraction && abstraction != null) {
+            val abstractionStepNumber = step(StageName.ABSTRACTION)
+            val abstracted = requireStage(baseCtx, abstractionStepNumber, abstraction, AbstractionInput(bugContext))
+            stopIfDue(runId, StageName.ABSTRACTION)?.let { return it }
+            abstracted.invariantText
+        } else {
+            null
+        }
         val synthesisStepNumber = step(StageName.SYNTHESIS)
         val lattice = if (transferredLattice == null) {
-            val synthesisInput = SynthesisInput(entry.toBugContext(commitDiff = productionDiff))
+            val synthesisInput = SynthesisInput(bugContext, bugAbstraction = bugAbstraction)
             val synthCasKey = synthesis.computeCacheKey(
                 baseCtx.copy(stepNumber = synthesisStepNumber, stageName = StageName.SYNTHESIS),
                 synthesisInput
@@ -1187,15 +1197,8 @@ internal suspend fun runManifestBatch(
 }
 
 /**
- * Runs a lattice-generalizability experiment for [family]:
- * 1. Runs [BenchmarkFamily.sourceBenchmark] end-to-end; as soon as its
- *    synthesis stage succeeds, the produced [TransferredLattice] is released.
- * 2. Evaluates all [BenchmarkFamily.targetBenchmarks] in parallel (sharing the
- *    same `Semaphore(jobs)` permit pool with the source run so `--jobs 1` stays
- *    strictly sequential and `--jobs >= 2` overlaps targets with the source's
- *    downstream stages).
- * 3. If source synthesis does not produce a lattice (discard/halt/unsupported)
- *    or [stopAfter] ends at or before `synthesis`, targets are skipped cleanly.
+ * Runs a lattice-generalizability experiment for a single [family].
+ * Delegates to [runFamiliesGeneralization].
  */
 internal suspend fun runFamilyGeneralization(
     family: BenchmarkFamily,
@@ -1205,10 +1208,44 @@ internal suspend fun runFamilyGeneralization(
     orchestratorFor: (BenchmarkEntry) -> PipelineOrchestrator,
     stopAfter: StageName? = null,
     ensureMirror: (repoUrl: String, evalReposDir: File, repoName: String) -> File = Git::ensureMirror
-): FamilyGeneralizationOutcome = coroutineScope {
+): FamilyGeneralizationOutcome =
+    runFamiliesGeneralization(
+        families = listOf(family),
+        sampleSeed = sampleSeed,
+        jobs = jobs,
+        evalReposDir = evalReposDir,
+        orchestratorFor = orchestratorFor,
+        stopAfter = stopAfter,
+        ensureMirror = ensureMirror
+    ).single()
+
+/**
+ * Runs lattice-generalizability experiments for all [families] concurrently:
+ * - Pre-resets [BenchmarkCheckoutGuard], pre-ensures one Git mirror per distinct
+ *   repository, and constructs per-member orchestrators upfront across all families
+ *   before any concurrent run begins.
+ * - Shares a single `Semaphore(jobs)` permit pool across all families (sources and
+ *   targets alike) so `--jobs` bounds total concurrent benchmark runs globally
+ *   without deadlocking (waiting for a family's synthesized lattice never holds a
+ *   permit).
+ * - All families in one invocation share a single `batchId` so they can be viewed
+ *   together as one batch in the database and viewer, while each run retains its
+ *   `familyId` for per-family grouping and filtering.
+ */
+internal suspend fun runFamiliesGeneralization(
+    families: List<BenchmarkFamily>,
+    sampleSeed: Int,
+    jobs: Int,
+    evalReposDir: File,
+    orchestratorFor: (BenchmarkEntry) -> PipelineOrchestrator,
+    stopAfter: StageName? = null,
+    ensureMirror: (repoUrl: String, evalReposDir: File, repoName: String) -> File = Git::ensureMirror
+): List<FamilyGeneralizationOutcome> = coroutineScope {
     require(jobs >= 1) { "jobs must be at least 1" }
+    if (families.isEmpty()) return@coroutineScope emptyList()
+
     val batchId = UUID.randomUUID().toString()
-    val allEntries = family.benchmarks
+    val allEntries = families.flatMap { it.benchmarks }
 
     allEntries.map { File(it.repoUrl) }
         .distinctBy { runCatching { it.canonicalPath }.getOrDefault(it.absolutePath) }
@@ -1221,90 +1258,44 @@ internal suspend fun runFamilyGeneralization(
         ensureMirror(repoUrl, evalReposDir, repoName)
     }
 
-    val sourceEntry = family.sourceBenchmark
-    val targetEntries = family.targetBenchmarks
-    val sourceOrchestrator = orchestratorFor(sourceEntry)
-    val targetOrchestrators = targetEntries.map { it to orchestratorFor(it) }
-
-    val permits = Semaphore(jobs)
-    val latticeDeferred = CompletableDeferred<TransferredLattice?>()
-
-    val sourceJob = async {
-        try {
-            permits.withPermit {
-                withContext(Dispatchers.IO) {
-                    sourceOrchestrator.runSingleSample(
-                        entry = sourceEntry,
-                        sampleSeed = sampleSeed,
-                        batchId = batchId,
-                        resolvedMirror = mirrorsByRepo.getValue(sourceEntry.repoUrl),
-                        familyId = family.id,
-                        onLatticeSynthesized = { transferred -> latticeDeferred.complete(transferred) }
-                    )
-                }
-            }
-        } catch (cancelled: CancellationException) {
-            latticeDeferred.complete(null)
-            throw cancelled
-        } catch (failure: Throwable) {
-            latticeDeferred.complete(null)
-            logger.error(failure) {
-                "Family '${family.id}' source benchmark '${sourceEntry.benchmarkId.canonical}' failed"
-            }
-            val id = RunId(UUID.randomUUID().toString())
-            PipelineRunOutcome(
-                runId = id,
-                result = VerificationResult(
-                    verdict = EvalVerdict.VERIFICATION_MISSING,
-                    regressionTestPassed = null,
-                    originalTestsPassed = null,
-                    remainingCheckerErrors = null,
-                    testResultsXml = null,
-                    suiteResultsXml = null,
-                    verificationSummaryFile = File("verification-missing-$id.md")
-                ),
-                haltMessage = failure.message,
-                benchmarkId = sourceEntry.benchmarkId.canonical,
-                familyId = family.id
-            )
-        } finally {
-            if (!latticeDeferred.isCompleted) {
-                latticeDeferred.complete(null)
-            }
-        }
+    val preparedFamilies = families.map { family ->
+        Triple(
+            family,
+            orchestratorFor(family.sourceBenchmark),
+            family.targetBenchmarks.map { it to orchestratorFor(it) }
+        )
     }
 
-    val transferredLattice = latticeDeferred.await()
+    val permits = Semaphore(jobs)
     val stopBeforeTargets = stopAfter != null && stopAfter.ordinal <= StageName.SYNTHESIS.ordinal
-    val targetOutcomes = if (transferredLattice == null || stopBeforeTargets) {
-        if (transferredLattice == null) {
-            logger.warn {
-                "Family '${family.id}': source benchmark '${sourceEntry.benchmarkId.canonical}' " +
-                    "did not produce a lattice; skipping ${targetEntries.size} target benchmark(s)"
-            }
-        }
-        emptyList()
-    } else {
-        targetOrchestrators.map { (targetEntry, orchestrator) ->
-            async {
+
+    preparedFamilies.map { (family, sourceOrchestrator, targetOrchestrators) ->
+        async {
+            val sourceEntry = family.sourceBenchmark
+            val targetEntries = family.targetBenchmarks
+            val latticeDeferred = CompletableDeferred<TransferredLattice?>()
+
+            val sourceJob = async {
                 try {
                     permits.withPermit {
                         withContext(Dispatchers.IO) {
-                            orchestrator.runSingleSample(
-                                entry = targetEntry,
+                            sourceOrchestrator.runSingleSample(
+                                entry = sourceEntry,
                                 sampleSeed = sampleSeed,
                                 batchId = batchId,
-                                resolvedMirror = mirrorsByRepo.getValue(targetEntry.repoUrl),
+                                resolvedMirror = mirrorsByRepo.getValue(sourceEntry.repoUrl),
                                 familyId = family.id,
-                                transferredLattice = transferredLattice
+                                onLatticeSynthesized = { transferred -> latticeDeferred.complete(transferred) }
                             )
                         }
                     }
                 } catch (cancelled: CancellationException) {
+                    latticeDeferred.complete(null)
                     throw cancelled
                 } catch (failure: Throwable) {
+                    latticeDeferred.complete(null)
                     logger.error(failure) {
-                        "Family '${family.id}' target benchmark '${targetEntry.benchmarkId.canonical}' failed"
+                        "Family '${family.id}' source benchmark '${sourceEntry.benchmarkId.canonical}' failed"
                     }
                     val id = RunId(UUID.randomUUID().toString())
                     PipelineRunOutcome(
@@ -1319,22 +1310,79 @@ internal suspend fun runFamilyGeneralization(
                             verificationSummaryFile = File("verification-missing-$id.md")
                         ),
                         haltMessage = failure.message,
-                        benchmarkId = targetEntry.benchmarkId.canonical,
-                        familyId = family.id,
-                        latticeSourceBenchmarkId = transferredLattice.sourceBenchmarkId.canonical
+                        benchmarkId = sourceEntry.benchmarkId.canonical,
+                        familyId = family.id
                     )
+                } finally {
+                    if (!latticeDeferred.isCompleted) {
+                        latticeDeferred.complete(null)
+                    }
                 }
             }
-        }.awaitAll()
-    }
 
-    val sourceOutcome = sourceJob.await()
-    FamilyGeneralizationOutcome(
-        family = family,
-        batchId = batchId,
-        sourceOutcome = sourceOutcome,
-        targetOutcomes = targetOutcomes
-    )
+            val transferredLattice = latticeDeferred.await()
+            val targetOutcomes = if (transferredLattice == null || stopBeforeTargets) {
+                if (transferredLattice == null) {
+                    logger.warn {
+                        "Family '${family.id}': source benchmark '${sourceEntry.benchmarkId.canonical}' " +
+                            "did not produce a lattice; skipping ${targetEntries.size} target benchmark(s)"
+                    }
+                }
+                emptyList()
+            } else {
+                targetOrchestrators.map { (targetEntry, orchestrator) ->
+                    async {
+                        try {
+                            permits.withPermit {
+                                withContext(Dispatchers.IO) {
+                                    orchestrator.runSingleSample(
+                                        entry = targetEntry,
+                                        sampleSeed = sampleSeed,
+                                        batchId = batchId,
+                                        resolvedMirror = mirrorsByRepo.getValue(targetEntry.repoUrl),
+                                        familyId = family.id,
+                                        transferredLattice = transferredLattice
+                                    )
+                                }
+                            }
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (failure: Throwable) {
+                            logger.error(failure) {
+                                "Family '${family.id}' target benchmark '${targetEntry.benchmarkId.canonical}' failed"
+                            }
+                            val id = RunId(UUID.randomUUID().toString())
+                            PipelineRunOutcome(
+                                runId = id,
+                                result = VerificationResult(
+                                    verdict = EvalVerdict.VERIFICATION_MISSING,
+                                    regressionTestPassed = null,
+                                    originalTestsPassed = null,
+                                    remainingCheckerErrors = null,
+                                    testResultsXml = null,
+                                    suiteResultsXml = null,
+                                    verificationSummaryFile = File("verification-missing-$id.md")
+                                ),
+                                haltMessage = failure.message,
+                                benchmarkId = targetEntry.benchmarkId.canonical,
+                                familyId = family.id,
+                                latticeSourceBenchmarkId = transferredLattice.sourceBenchmarkId.canonical
+                            )
+                        }
+                    }
+                }.awaitAll()
+            }
+
+            val sourceOutcome = sourceJob.await()
+            FamilyGeneralizationOutcome(
+                family = family,
+                batchId = batchId,
+                sourceOutcome = sourceOutcome,
+                targetOutcomes = targetOutcomes
+            )
+        }
+    }.awaitAll()
 }
+
 
 

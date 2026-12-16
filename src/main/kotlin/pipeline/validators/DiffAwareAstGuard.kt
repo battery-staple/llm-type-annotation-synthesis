@@ -17,11 +17,15 @@ import com.github.javaparser.ast.body.Parameter
 import com.github.javaparser.ast.body.TypeDeclaration
 import com.github.javaparser.ast.expr.AnnotationExpr
 import com.github.javaparser.ast.expr.Expression
+import com.github.javaparser.ast.expr.LambdaExpr
 import com.github.javaparser.ast.expr.MethodCallExpr
 import com.github.javaparser.ast.expr.MethodReferenceExpr
+import com.github.javaparser.ast.expr.ObjectCreationExpr
 import com.github.javaparser.ast.expr.VariableDeclarationExpr
 import com.github.javaparser.ast.stmt.AssertStmt
 import com.github.javaparser.ast.stmt.BlockStmt
+import com.github.javaparser.ast.stmt.CatchClause
+import com.github.javaparser.ast.stmt.LocalClassDeclarationStmt
 import com.github.javaparser.ast.type.TypeParameter
 import kotlinx.serialization.json.JsonPrimitive
 import java.io.File
@@ -246,7 +250,7 @@ object DiffAwareAstGuard {
     ): Set<String> {
         val cleanText = readBaseline(worktree, cleanRef, relPath) ?: return emptySet()
         val clean = try {
-            StaticJavaParser.parse(cleanText)
+            StaticJavaParser.parse(cleanText).also(::stripComments)
         } catch (e: Exception) {
             return emptySet()
         }
@@ -266,7 +270,7 @@ object DiffAwareAstGuard {
         which: String
     ): CompilationUnit? {
         return try {
-            StaticJavaParser.parse(text)
+            StaticJavaParser.parse(text).also(::stripComments)
         } catch (e: Exception) {
             violations += RepairViolation(
                 GuardrailViolationCategory.SIGNATURE_TAMPERING, "signature_guard",
@@ -274,6 +278,18 @@ object DiffAwareAstGuard {
             )
             null
         }
+    }
+
+    /**
+     * Comments are not executable, but JavaParser binds them to whichever node
+     * starts at the next token. A comment adjacent to a declaration annotation
+     * can therefore become part of that annotation's [Node.toString] output and
+     * make a comment-only edit look like annotation tampering. Strip comments
+     * before every guard; the declaration digest already does this on its own.
+     */
+    private fun stripComments(cu: CompilationUnit) {
+        cu.allComments.forEach { it.remove() }
+        cu.removeComment()
     }
 
     // --- Guard 1: declaration & suppression lock ---
@@ -291,13 +307,10 @@ object DiffAwareAstGuard {
             val removed = multisetMinus(base.getValue(key), mod.getValue(key))
             val added = multisetMinus(mod.getValue(key), base.getValue(key))
             (removed.map { it to "removed" } + added.map { it to "added" }).forEach { (annotation, direction) ->
-                val simple = simpleAnnotationName(annotation)
-                val isSuppression = simple in suppressionNames ||
-                    annotation.contains("SuppressWarnings") ||
-                    annotation.contains("AssumeAssertion")
+                val isSuppression = isSuppressionAnnotation(annotation)
                 // Suppressions are never relaxable; other annotations are
                 // editable only when application introduced the name.
-                if (!isSuppression && simple in appAddedAnnotationNames) return@forEach
+                if (!isSuppression && simpleAnnotationName(annotation) in appAddedAnnotationNames) return@forEach
                 val category = if (isSuppression) {
                     GuardrailViolationCategory.SUPPRESSION
                 } else {
@@ -310,6 +323,55 @@ object DiffAwareAstGuard {
                 )
             }
         }
+        // Declarations inside executable bodies (anonymous classes, local
+        // classes, lambdas, local variables) are excluded from class-level
+        // declarationAnnotations above, so still block any added suppression
+        // annotations inside executable bodies.
+        val baseBodySuppressions = bodySuppressionAnnotations(baseline)
+        val modBodySuppressions = bodySuppressionAnnotations(modified)
+        multisetMinus(modBodySuppressions, baseBodySuppressions).forEach { annotation ->
+            violations += RepairViolation(
+                GuardrailViolationCategory.SUPPRESSION, "suppression_guard",
+                relPath, null,
+                "Suppression annotation added in executable body: $annotation"
+            )
+        }
+    }
+
+    private fun isSuppressionAnnotation(normalizedAnnotation: String): Boolean {
+        val simple = simpleAnnotationName(normalizedAnnotation)
+        return simple in suppressionNames ||
+            normalizedAnnotation.contains("SuppressWarnings") ||
+            normalizedAnnotation.contains("AssumeAssertion")
+    }
+
+    private fun bodySuppressionAnnotations(cu: CompilationUnit): List<String> =
+        cu.findAll(AnnotationExpr::class.java)
+            .filter(::isInsideExecutableBody)
+            .map { normalize(it.toString()) }
+            .filter(::isSuppressionAnnotation)
+
+    /**
+     * True when [node] lives inside a method/constructor/initializer body,
+     * anonymous class body, local class, lambda, or catch clause. Declarations
+     * in those scopes are implementation details rather than class API
+     * signatures, so they must not be treated as locked type/member
+     * declarations (for example, adding a new anonymous `Iterator` with
+     * `@Override` methods inside a method body is not signature tampering).
+     */
+    private fun isInsideExecutableBody(node: Node): Boolean {
+        var current = node.parentNode.orElse(null)
+        while (current != null) {
+            when (current) {
+                is BlockStmt,
+                is ObjectCreationExpr,
+                is LocalClassDeclarationStmt,
+                is LambdaExpr,
+                is CatchClause -> return true
+            }
+            current = current.parentNode.orElse(null)
+        }
+        return false
     }
 
     /** Simple name of a normalized annotation spelling, without arguments or qualification. */
@@ -321,10 +383,11 @@ object DiffAwareAstGuard {
             .substringAfterLast('.')
 
     /**
-     * Maps each declaration identity to the multiset of its normalized
-     * annotation spellings. Covers types, methods, constructors, fields, enum
-     * constants, parameters (including record components, which JavaParser
-     * models as [Parameter]), and type parameters.
+     * Maps each class-level declaration identity to the multiset of its
+     * normalized annotation spellings. Covers types, methods, constructors,
+     * fields, enum constants, parameters (including record components, which
+     * JavaParser models as [Parameter]), and type parameters outside
+     * executable bodies.
      */
     private fun declarationAnnotations(cu: CompilationUnit): Map<String, List<String>> {
         val result = mutableMapOf<String, MutableList<String>>()
@@ -342,40 +405,56 @@ object DiffAwareAstGuard {
             }
         }
 
-        cu.findAll(TypeDeclaration::class.java).forEach { type ->
-            @Suppress("UNCHECKED_CAST")
-            add("type:${pathOf(type as TypeDeclaration<*>)}:${kindOf(type)}", type.annotations)
-        }
-        cu.findAll(EnumConstantDeclaration::class.java).forEach { constant ->
-            val owner = constant.parentNode.orElse(null)
-            val ownerName = (owner as? TypeDeclaration<*>)?.let {
+        cu.findAll(TypeDeclaration::class.java)
+            .filterNot(::isInsideExecutableBody)
+            .forEach { type ->
                 @Suppress("UNCHECKED_CAST")
-                pathOf(it as TypeDeclaration<*>)
-            } ?: "<unknown>"
-            add("enumconst:$ownerName:${constant.nameAsString}", constant.annotations)
-        }
-        cu.findAll(MethodDeclaration::class.java).forEach { method ->
-            add("method:${ownerPath(method)}:${method.nameAsString}${paramTypes(method)}", method.annotations)
-        }
-        cu.findAll(ConstructorDeclaration::class.java).forEach { ctor ->
-            add("ctor:${ownerPath(ctor)}:${ctor.nameAsString}${paramTypes(ctor)}", ctor.annotations)
-        }
-        cu.findAll(CompactConstructorDeclaration::class.java).forEach { ctor ->
-            add("ctor:${ownerPath(ctor)}:${ctor.nameAsString}()", ctor.annotations)
-        }
-        cu.findAll(FieldDeclaration::class.java).forEach { field ->
-            field.variables.forEach { variable ->
-                add("field:${ownerPath(field)}:${variable.nameAsString}", field.annotations)
+                add("type:${pathOf(type as TypeDeclaration<*>)}:${kindOf(type)}", type.annotations)
             }
-        }
-        cu.findAll(Parameter::class.java).forEach { parameter ->
-            // Record components are modelled as Parameter nodes; the owner key
-            // below covers both cases.
-            add("param:${parameterOwnerKey(parameter)}:${parameter.nameAsString}", parameter.annotations)
-        }
-        cu.findAll(TypeParameter::class.java).forEach { typeParam ->
-            add("typeparam:${typeParameterOwnerKey(typeParam)}:${typeParam.nameAsString}", typeParam.annotations)
-        }
+        cu.findAll(EnumConstantDeclaration::class.java)
+            .filterNot(::isInsideExecutableBody)
+            .forEach { constant ->
+                val owner = constant.parentNode.orElse(null)
+                val ownerName = (owner as? TypeDeclaration<*>)?.let {
+                    @Suppress("UNCHECKED_CAST")
+                    pathOf(it as TypeDeclaration<*>)
+                } ?: "<unknown>"
+                add("enumconst:$ownerName:${constant.nameAsString}", constant.annotations)
+            }
+        cu.findAll(MethodDeclaration::class.java)
+            .filterNot(::isInsideExecutableBody)
+            .forEach { method ->
+                add("method:${ownerPath(method)}:${method.nameAsString}${paramTypes(method)}", method.annotations)
+            }
+        cu.findAll(ConstructorDeclaration::class.java)
+            .filterNot(::isInsideExecutableBody)
+            .forEach { ctor ->
+                add("ctor:${ownerPath(ctor)}:${ctor.nameAsString}${paramTypes(ctor)}", ctor.annotations)
+            }
+        cu.findAll(CompactConstructorDeclaration::class.java)
+            .filterNot(::isInsideExecutableBody)
+            .forEach { ctor ->
+                add("ctor:${ownerPath(ctor)}:${ctor.nameAsString}()", ctor.annotations)
+            }
+        cu.findAll(FieldDeclaration::class.java)
+            .filterNot(::isInsideExecutableBody)
+            .forEach { field ->
+                field.variables.forEach { variable ->
+                    add("field:${ownerPath(field)}:${variable.nameAsString}", field.annotations)
+                }
+            }
+        cu.findAll(Parameter::class.java)
+            .filterNot(::isInsideExecutableBody)
+            .forEach { parameter ->
+                // Record components are modelled as Parameter nodes; the owner key
+                // below covers both cases.
+                add("param:${parameterOwnerKey(parameter)}:${parameter.nameAsString}", parameter.annotations)
+            }
+        cu.findAll(TypeParameter::class.java)
+            .filterNot(::isInsideExecutableBody)
+            .forEach { typeParam ->
+                add("typeparam:${typeParameterOwnerKey(typeParam)}:${typeParam.nameAsString}", typeParam.annotations)
+            }
         return result
     }
 
@@ -541,8 +620,7 @@ object DiffAwareAstGuard {
         appAddedAnnotationNames: Set<String>
     ): CompilationUnit {
         val copy = cu.clone()
-        copy.allComments.forEach { it.remove() }
-        copy.removeComment()
+        stripComments(copy)
         if (appAddedAnnotationNames.isNotEmpty()) {
             copy.findAll(AnnotationExpr::class.java)
                 .filter { simpleAnnotationName(it.toString()) in appAddedAnnotationNames }

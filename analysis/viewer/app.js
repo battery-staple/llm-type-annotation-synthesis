@@ -1,9 +1,10 @@
 (() => {
   "use strict";
 
-  const STAGE_ORDER = ["ingestion", "preflight", "triage", "synthesis", "application", "repair", "verification"];
+  const STAGE_ORDER = ["ingestion", "preflight", "triage", "abstraction", "synthesis", "application", "repair", "verification"];
   const RUN_TABS = ["stages", "config", "log"];
   const STAGE_TABS = ["overview", "patch", "transcript", "diagnostics", "tests", "guardrails"];
+  const RUN_DETAIL_CACHE_LIMIT = 16;
 
   const state = {
     runs: [],
@@ -15,6 +16,10 @@
     selectRunAbort: null,
     detailLoading: false,
     detailError: null,
+    // Recently loaded complete run details keyed by run id. Re-selecting a run
+    // renders the cached payload immediately, then revalidates it with an
+    // If-None-Match request so a server-side change replaces it promptly.
+    runDetailCache: new Map(),
     compareRunDetail: null,
     logRequest: 0,
     compareRequest: 0,
@@ -38,6 +43,7 @@
     highlightedBatchId: null,
     expandedBatches: new Set(),
     collapsedBatches: new Set(),
+    collapsedBatchFamilies: new Set(),
     // Restored from localStorage at startup so a reload does not silently
     // re-show triage skips in the matrix (see persistHideTriageSkipsPreference).
     hideDiscardedInMatrix: false,
@@ -91,7 +97,7 @@
   // Each session begins with an initial_prompt event, and every session after the
   // first is a feedback retry. They are separate layers and stay labelled apart.
   function isSessionStart(ev) {
-    return Boolean(ev) && (ev.event_type === "initial_prompt" || ev.event_type === "prompt" || ev.event_type === "user_prompt");
+    return Boolean(ev) && !ev.subagent_session_id && (ev.event_type === "initial_prompt" || ev.event_type === "prompt" || ev.event_type === "user_prompt");
   }
 
   /** Prefer the CAS copy, but fall back to the durable DB transcript (CAS may be pruned). */
@@ -119,6 +125,7 @@
     let sessionMax = 0;
     let sawTurn = false;
     for (const ev of transcript) {
+      if (ev.subagent_session_id) continue;
       if (isSessionStart(ev)) {
         total += sessionMax;
         sessionMax = 0;
@@ -261,7 +268,7 @@
   }
 
   function zeroTokens() {
-    return { calls: 0, prompt: 0, completion: 0, reasoning: 0, total: 0, latency: 0, unmetered: 0 };
+    return { calls: 0, prompt: 0, completion: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 0, latency: 0, unmetered: 0 };
   }
 
   function tokenAccounting(run) {
@@ -269,12 +276,16 @@
     const prompt = asNum(a.prompt_tokens);
     const completion = asNum(a.completion_tokens);
     const reasoning = asNum(a.reasoning_tokens);
+    const cacheRead = asNum(a.cache_read_tokens);
+    const cacheWrite = asNum(a.cache_write_tokens);
     return {
       calls: asNum(a.llm_calls),
       prompt,
       completion,
       reasoning,
-      total: numOrNull(a.total_tokens) ?? prompt + completion + reasoning,
+      cacheRead,
+      cacheWrite,
+      total: numOrNull(a.total_tokens) ?? prompt + completion + reasoning + cacheRead + cacheWrite,
       latency: asNum(a.total_latency_ms),
       unmetered: asNum(a.unmetered_steps),
       byStage: a.by_stage || {},
@@ -286,12 +297,16 @@
     const prompt = numOrNull(a.prompt_tokens) ?? numOrNull(step?.total_prompt_tokens) ?? 0;
     const completion = numOrNull(a.completion_tokens) ?? numOrNull(step?.total_completion_tokens) ?? 0;
     const reasoning = numOrNull(a.reasoning_tokens) ?? numOrNull(step?.total_reasoning_tokens) ?? 0;
+    const cacheRead = numOrNull(a.cache_read_tokens) ?? numOrNull(step?.total_cache_read_tokens) ?? 0;
+    const cacheWrite = numOrNull(a.cache_write_tokens) ?? numOrNull(step?.total_cache_write_tokens) ?? 0;
     return {
       calls: numOrNull(a.llm_calls) ?? numOrNull(step?.llm_calls) ?? 0,
       prompt,
       completion,
       reasoning,
-      total: numOrNull(a.total_tokens) ?? numOrNull(step?.total_tokens) ?? prompt + completion + reasoning,
+      cacheRead,
+      cacheWrite,
+      total: numOrNull(a.total_tokens) ?? numOrNull(step?.total_tokens) ?? prompt + completion + reasoning + cacheRead + cacheWrite,
       latency: numOrNull(a.total_latency_ms) ?? 0,
       unmetered: numOrNull(a.unmetered_steps) ?? numOrNull(step?.unmetered_steps) ?? 0,
     };
@@ -310,6 +325,8 @@
         prompt: asNum(row.prompt_tokens),
         completion: asNum(row.completion_tokens),
         reasoning: asNum(row.reasoning_tokens),
+        cacheRead: asNum(row.cache_read_tokens),
+        cacheWrite: asNum(row.cache_write_tokens),
         total: asNum(row.total_tokens),
         latency: asNum(row.total_latency_ms),
         unmetered,
@@ -322,10 +339,13 @@
   }
 
   function tokensTooltip(t) {
+    const cacheRead = asNum(t.cacheRead);
+    const cacheWrite = asNum(t.cacheWrite);
     const breakdown =
       `Total LLM tokens: ${fmtNum(t.total)} ` +
-      `(prompt ${fmtNum(t.prompt)} + completion ${fmtNum(t.completion)} + reasoning ${fmtNum(t.reasoning)}). ` +
-      `Reasoning is included in the total`;
+      `(prompt ${fmtNum(t.prompt)} + completion ${fmtNum(t.completion)} + reasoning ${fmtNum(t.reasoning)}` +
+      ` + cache read ${fmtNum(cacheRead)} + cache write ${fmtNum(cacheWrite)}). ` +
+      `Reasoning and cache tokens are included in the total`;
     // Legacy step rows can contribute a token total without a call count; never
     // claim "across 0 recorded calls" next to a non-zero total.
     return t.calls > 0
@@ -1342,7 +1362,7 @@
   function restoreNavFromUrl(saved) {
     state.viewMode = saved.view === "matrix" ? "matrix" : "inspector";
     state.matrixStage = STAGE_ORDER.includes(saved.matrixStage) ? saved.matrixStage : null;
-    const available = new Set(matrixColumns(state.matrixStage).map((c) => c.key));
+    const available = new Set(matrixColumns(state.matrixStage, true).map((c) => c.key));
     const parsedSort = saved.matrixSort || { key: null, dir: "asc" };
     state.matrixSort = parsedSort.key && available.has(parsedSort.key)
       ? { key: parsedSort.key, dir: parsedSort.dir }
@@ -1431,6 +1451,19 @@
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
     return data;
+  }
+
+  async function apiGetConditional(url, etag, signal) {
+    const options = {};
+    if (signal) options.signal = signal;
+    if (etag) options.headers = { "If-None-Match": etag };
+    const res = await fetch(url, Object.keys(options).length ? options : undefined);
+    if (res.status === 304) {
+      return { notModified: true, etag: res.headers.get("ETag") || etag, data: null };
+    }
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    return { notModified: false, etag: res.headers.get("ETag"), data };
   }
 
   async function copyText(text, btnEl) {
@@ -1762,9 +1795,15 @@
       const first = runs[0];
       const batchFamilies = new Set(runs.map((r) => r.family_id).filter(Boolean));
       const repoLabel =
-        batchFamilies.size === 1
-          ? `family: ${[...batchFamilies][0]}`
-          : (first.benchmark_id || "").replace(/-[0-9a-f]{6,}$/i, "") || first.repo_name || "crawl";
+        batchFamilies.size > 1
+          ? `${batchFamilies.size} families`
+          : batchFamilies.size === 1
+            ? `family: ${[...batchFamilies][0]}`
+            : (first.benchmark_id || "").replace(/-[0-9a-f]{6,}$/i, "") || first.repo_name || "crawl";
+      const batchTitle =
+        batchFamilies.size > 1
+          ? `Generalization batch ${item.batchId} (${batchFamilies.size} families)`
+          : `Crawl batch ${item.batchId}`;
       const batchTokens = runs.reduce((acc, r) => {
         const t = tokenAccounting(r);
         acc.total += t.total;
@@ -1800,16 +1839,52 @@
         runningCount ? `<span class="badge badge-blue">${runningCount} running</span>` : "",
       ].filter(Boolean).join("");
 
-      const childrenHtml = isExpanded
-        ? `<div class="batch-children">${runs.map((r) => renderRunCardHtml(r, true)).join("")}</div>`
-        : "";
+      let childrenHtml = "";
+      if (isExpanded) {
+        if (batchFamilies.size > 1) {
+          const familyGroups = new Map();
+          for (const r of runs) {
+            const famKey = r.family_id || "";
+            if (!familyGroups.has(famKey)) familyGroups.set(famKey, []);
+            familyGroups.get(famKey).push(r);
+          }
+          const groupsHtml = [...familyGroups.entries()].map(([famKey, famRuns]) => {
+            const groupKey = `${item.batchId}::${famKey}`;
+            const famCollapsed = state.collapsedBatchFamilies.has(groupKey);
+            const famOutcomes = famRuns.map((r) => deriveOutcome(r));
+            const famPass = famOutcomes.filter((o) => o.key === "full_success" || o.key === "partial_success_regression_only").length;
+            const famFail = famOutcomes.filter((o) => o.kind === "evaluated" && o.key !== "full_success" && o.key !== "partial_success_regression_only").length;
+            const famLabel = famKey
+              ? facetBadge("family", famKey, "badge-blue", famKey, `Filter to family: ${famKey}`, false)
+              : `<span class="badge badge-muted">(no family)</span>`;
+            const famSummary = [
+              famPass ? `<span class="badge badge-green">${famPass} pass</span>` : "",
+              famFail ? `<span class="badge badge-red">${famFail} fail</span>` : "",
+              `<span class="muted" style="font-size:11px;">${famRuns.length}</span>`,
+            ].filter(Boolean).join(" ");
+            return `
+              <div class="batch-family-group">
+                <div class="batch-family-header" data-batch-family-key="${esc(groupKey)}" role="button" tabindex="0" aria-expanded="${!famCollapsed}" title="Click to ${famCollapsed ? "expand" : "collapse"} family">
+                  <span class="batch-family-chevron" aria-hidden="true">${famCollapsed ? "&#x25B8;" : "&#x25BE;"}</span>
+                  ${famLabel}
+                  <span class="batch-family-stats">${famSummary}</span>
+                </div>
+                ${famCollapsed ? "" : `<div class="batch-family-children">${famRuns.map((r) => renderRunCardHtml(r, true)).join("")}</div>`}
+              </div>
+            `;
+          }).join("");
+          childrenHtml = `<div class="batch-children">${groupsHtml}</div>`;
+        } else {
+          childrenHtml = `<div class="batch-children">${runs.map((r) => renderRunCardHtml(r, true)).join("")}</div>`;
+        }
+      }
 
       return `
         <div class="batch-group">
           <div class="batch-card ${isActiveBatch ? "active" : ""}" data-batch-id="${esc(item.batchId)}" role="button" tabindex="0" aria-expanded="${isExpanded}" title="Click to ${isExpanded ? "collapse" : "expand"} this batch">
             <div class="run-card-top">
               <button class="batch-toggle-btn" data-toggle-batch="${esc(item.batchId)}" tabindex="-1" aria-hidden="true" title="${isExpanded ? "Collapse" : "Expand"} commits">${isExpanded ? "&#x25BE;" : "&#x25B8;"}</button>
-              <span class="run-card-bench" title="Crawl batch ${esc(item.batchId)}">${esc(repoLabel)}</span>
+              <span class="run-card-bench" title="${esc(batchTitle)}">${esc(repoLabel)}</span>
               ${facetControl("batch", item.batchId, {
                 cls: "badge-muted batch-filter-btn",
                 label: `${runs.length} commit${runs.length === 1 ? "" : "s"}`,
@@ -1843,6 +1918,28 @@
           ?.focus();
       }
     }
+
+    listEl.querySelectorAll(".batch-family-header").forEach((el) => {
+      const toggleFam = () => {
+        const key = el.dataset.batchFamilyKey;
+        if (state.collapsedBatchFamilies.has(key)) {
+          state.collapsedBatchFamilies.delete(key);
+        } else {
+          state.collapsedBatchFamilies.add(key);
+        }
+        renderRunsList();
+      };
+      el.addEventListener("click", (e) => {
+        if (e.target.closest("[data-facet-key]")) return;
+        toggleFam();
+      });
+      el.addEventListener("keydown", (e) => {
+        if (e.target === el && (e.key === "Enter" || e.key === " ")) {
+          e.preventDefault();
+          toggleFam();
+        }
+      });
+    });
 
     listEl.querySelectorAll(".batch-card").forEach((el) => {
       const isExpanded = () => el.getAttribute("aria-expanded") === "true";
@@ -1909,74 +2006,26 @@
     }
   }
 
-  /**
-   * Select a run and load its full detail. Returns false when a newer selection
-   * superseded this one, so navigate() can avoid pushing a stale history entry.
-   */
-  async function selectRun(runId, preserveStageAndTab = false) {
-    // One selection owns the detail pane at a time. Abort the previous fetch and
-    // invalidate its result so a slow response cannot overwrite this selection.
-    const requestId = ++state.selectRunRequest;
-    if (state.selectRunAbort) state.selectRunAbort.abort();
-    const controller = new AbortController();
-    state.selectRunAbort = controller;
+  function rememberRunDetail(runId, detail, etag) {
+    if (!etag) return;
+    state.runDetailCache.delete(runId);
+    state.runDetailCache.set(runId, { detail, etag });
+    while (state.runDetailCache.size > RUN_DETAIL_CACHE_LIMIT) {
+      const oldest = state.runDetailCache.keys().next().value;
+      state.runDetailCache.delete(oldest);
+    }
+  }
 
-    const sameRun = state.selectedRunId === runId;
-    state.selectedRunId = runId;
-    state.highlightedBatchId = null;
-    if (!sameRun) {
-      // A live refresh re-selects the *current* run; keep its log and config
-      // comparison instead of silently dropping them.
-      state.logText = null;
-      state.compareRunDetail = null;
-      state.logRequest++;
-      state.compareRequest++;
-    }
-    state.detailError = null;
+  /** Mark an entry as most recently used and return it. */
+  function touchRunDetailCache(runId) {
+    const entry = state.runDetailCache.get(runId);
+    if (!entry) return null;
+    state.runDetailCache.delete(runId);
+    state.runDetailCache.set(runId, entry);
+    return entry;
+  }
 
-    // The sidebar already holds the run's summary row. Render the header from it
-    // immediately (token/outcome helpers tolerate the smaller shape), then fill
-    // in the heavier detail — artifacts, transcripts, git diff — when it arrives.
-    const listRow = state.runs.find((r) => r.run_id === runId) || null;
-    state.runDetail = listRow;
-    state.detailLoading = true;
-    renderRunsList();
-    syncViewVisibility();
-    if (listRow) {
-      renderRunHeader();
-      const badge = document.createElement("span");
-      badge.className = "badge badge-blue detail-loading-badge";
-      badge.textContent = "Loading full details…";
-      $("hdrMetrics").prepend(badge);
-    } else {
-      // A run reached by direct URL may not be in the list yet.
-      setEmptyStateLoading(true);
-    }
-    showDetailPending();
-    updateHiddenRunBanner(getFilteredRuns());
-
-    let detail;
-    try {
-      detail = await apiGet(`/api/runs/${encodeURIComponent(runId)}`, controller.signal);
-    } catch (err) {
-      if (err?.name === "AbortError" || requestId !== state.selectRunRequest) {
-        // A live refresh may re-select the *same* run while its first load is
-        // in flight; that click still changed the URL and must be recorded.
-        return state.selectedRunId === runId;
-      }
-      state.detailLoading = false;
-      state.detailError = err?.message || "Unknown error";
-      // Drop the provisional row too: rendering the full stage view from a
-      // summary-only row would be wrong, and the failure must be visible.
-      state.runDetail = null;
-      syncViewVisibility();
-      setEmptyStateError(state.detailError);
-      return true;
-    }
-    if (requestId !== state.selectRunRequest) {
-      return state.selectedRunId === runId; // stale response
-    }
-    state.selectRunAbort = null;
+  function applyRunDetail(detail, preserveStageAndTab, sameRun) {
     state.detailLoading = false;
     state.runDetail = detail;
 
@@ -2005,6 +2054,116 @@
     if (!sameRun) $("configCompareSelect").value = "";
     switchRunTab(state.activeRunTab);
     updateHiddenRunBanner(getFilteredRuns());
+  }
+
+  /**
+   * Select a run and load its full detail. Returns false when a newer selection
+   * superseded this one, so navigate() can avoid pushing a stale history entry.
+   */
+  async function selectRun(runId, preserveStageAndTab = false) {
+    // One selection owns the detail pane at a time. Abort the previous fetch and
+    // invalidate its result so a slow response cannot overwrite this selection.
+    const requestId = ++state.selectRunRequest;
+    if (state.selectRunAbort) state.selectRunAbort.abort();
+    const controller = new AbortController();
+    state.selectRunAbort = controller;
+
+    const sameRun = state.selectedRunId === runId;
+    // Background refreshes re-fetch the run currently on screen. Once its full
+    // detail has rendered, keep that DOM intact and swap in the new data when
+    // it arrives instead of replacing the view with loading placeholders.
+    const backgroundRefresh =
+      sameRun && preserveStageAndTab && Boolean(state.runDetail) && !state.detailLoading;
+    state.selectedRunId = runId;
+    state.highlightedBatchId = null;
+    if (!sameRun) {
+      // A live refresh re-selects the *current* run; keep its log and config
+      // comparison instead of silently dropping them.
+      state.logText = null;
+      state.compareRunDetail = null;
+      state.logRequest++;
+      state.compareRequest++;
+    }
+    state.detailError = null;
+
+    // Revisiting a recently loaded run renders its cached detail immediately;
+    // the conditional request below still validates it against the server.
+    const cachedEntry = state.runDetailCache.get(runId) || null;
+    const cachedEtag = cachedEntry?.etag || null;
+    const usingCache = !backgroundRefresh && Boolean(cachedEntry?.detail && cachedEntry?.etag);
+    if (usingCache) touchRunDetailCache(runId);
+
+    // The sidebar already holds the run's summary row. Render the header from it
+    // immediately (token/outcome helpers tolerate the smaller shape), then fill
+    // in the heavier detail — artifacts, transcripts, git diff — when it arrives.
+    const listRow = state.runs.find((r) => r.run_id === runId) || null;
+    if (usingCache) {
+      renderRunsList();
+      applyRunDetail(cachedEntry.detail, preserveStageAndTab, sameRun);
+    } else if (!backgroundRefresh) {
+      state.runDetail = listRow;
+      state.detailLoading = true;
+      renderRunsList();
+      syncViewVisibility();
+      if (listRow) {
+        renderRunHeader();
+        const badge = document.createElement("span");
+        badge.className = "badge badge-blue detail-loading-badge";
+        badge.textContent = "Loading full details…";
+        $("hdrMetrics").prepend(badge);
+      } else {
+        // A run reached by direct URL may not be in the list yet.
+        setEmptyStateLoading(true);
+      }
+      showDetailPending();
+    }
+    updateHiddenRunBanner(getFilteredRuns());
+
+    let response;
+    try {
+      response = await apiGetConditional(
+        `/api/runs/${encodeURIComponent(runId)}`,
+        cachedEtag,
+        controller.signal,
+      );
+    } catch (err) {
+      if (err?.name === "AbortError" || requestId !== state.selectRunRequest) {
+        // A live refresh may re-select the *same* run while its first load is
+        // in flight; that click still changed the URL and must be recorded.
+        return state.selectedRunId === runId;
+      }
+      if (backgroundRefresh || usingCache) {
+        // Keep the last rendered detail rather than blanking the page for a
+        // transient refresh failure; the next refresh will retry.
+        state.selectRunAbort = null;
+        return state.selectedRunId === runId;
+      }
+      state.detailLoading = false;
+      state.detailError = err?.message || "Unknown error";
+      // Drop the provisional row too: rendering the full stage view from a
+      // summary-only row would be wrong, and the failure must be visible.
+      state.runDetail = null;
+      syncViewVisibility();
+      setEmptyStateError(state.detailError);
+      return true;
+    }
+    if (requestId !== state.selectRunRequest) {
+      return state.selectedRunId === runId; // stale response
+    }
+    state.selectRunAbort = null;
+    if (response.notModified) {
+      if (usingCache) {
+        rememberRunDetail(runId, cachedEntry.detail, response.etag || cachedEntry.etag);
+      }
+      // Either the cached detail was just rendered above or the current DOM
+      // already holds it (background refresh); nothing else to update.
+      return true;
+    }
+    const detail = response.data;
+    rememberRunDetail(runId, detail, response.etag);
+    // When a cached render already happened, preserve whatever stage/tab or
+    // comparison the user chose while the revalidation was in flight.
+    applyRunDetail(detail, preserveStageAndTab || usingCache, sameRun || usingCache);
     return true;
   }
 
@@ -2063,7 +2222,7 @@
       ${familyHeaderHtml}
       ${latticeSourceHtml}
       <span>Duration: <strong>${runDuration}</strong></span>
-      <span title="${esc(tokensTooltip(runTokens))}">Tokens: <strong>${tokensHtml(runTokens)}</strong> <span class="muted">(${esc(fmtNum(runTokens.prompt))} + ${esc(fmtNum(runTokens.completion))} + ${esc(fmtNum(runTokens.reasoning))} reasoning)</span></span>
+      <span title="${esc(tokensTooltip(runTokens))}">Tokens: <strong>${tokensHtml(runTokens)}</strong> <span class="muted">(${esc(fmtNum(runTokens.prompt))} + ${esc(fmtNum(runTokens.completion))} + ${esc(fmtNum(runTokens.reasoning))} reasoning + ${esc(fmtNum(runTokens.cacheRead))} cache read + ${esc(fmtNum(runTokens.cacheWrite))} cache write)</span></span>
       ${unmeteredBadge(runTokens)}
       <span title="Sum of latency_ms recorded for each LLM call.${esc(legacyLatencyWarning(r, runTokens))}">LLM Latency (sum of calls): <strong>${esc(fmtNum(runTokens.latency))} ms</strong>${legacyLatencyWarning(r, runTokens) ? " <span class=\"badge badge-yellow\">legacy inflation possible</span>" : ""}</span>
       ${r.remaining_type_errors !== null && r.remaining_type_errors !== undefined ? `<span>Remaining Errors: <strong>${esc(r.remaining_type_errors)}</strong></span>` : ""}
@@ -2435,13 +2594,29 @@
     const compact = stagesVisible && (wasCompact ? y > COMPACT_EXIT_PX : y > COMPACT_ENTER_PX);
     if (compact === wasCompact) return;
 
+    if (!compact) {
+      // Expanding the chrome moves the scroll container's top edge down. Do not
+      // compensate here: at the top of the content, keeping the same visual
+      // position would increase scrollTop and hide the first rows above the
+      // viewport (and could re-trigger compact mode in a feedback loop).
+      view.classList.remove("chrome-compact");
+      return;
+    }
+
     // Shrinking the chrome moves the scroll container's top edge up, so the
     // same scroll offset would make the content jump. Move scrollTop by the
     // opposite amount to keep the text under the cursor visually stationary.
     const beforeHeight = container.clientHeight;
-    view.classList.toggle("chrome-compact", compact);
+    view.classList.add("chrome-compact");
     const heightDelta = container.clientHeight - beforeHeight;
-    container.scrollTop -= heightDelta;
+    const anchoredTop = container.scrollTop - heightDelta;
+    // If shrinking the chrome leaves too little scroll offset, the next scroll
+    // event would immediately expand it again. Wait until there is enough room.
+    if (anchoredTop <= COMPACT_EXIT_PX) {
+      view.classList.remove("chrome-compact");
+      return;
+    }
+    container.scrollTop = anchoredTop;
   }
 
   function scheduleCompactChrome() {
@@ -2822,6 +2997,15 @@
       `;
     }
 
+    if (step.bug_abstraction) {
+      stageSpecific += `
+        <div class="card">
+          <h4><span>Bug-Class Abstraction (<code>bug_abstraction.md</code>)</span></h4>
+          <div class="md-body">${renderMarkdown(step.bug_abstraction)}</div>
+        </div>
+      `;
+    }
+
     if (step.placement_guide) {
       stageSpecific += `
         <div class="card">
@@ -3167,6 +3351,103 @@
     return new Set(rows.map(sessionIndexOf)).size;
   }
 
+  function sumLlmTokens(llmCalls) {
+    const tok = { calls: 0, prompt: 0, completion: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+    for (const c of (llmCalls || [])) {
+      const prompt = asNum(c.prompt_tokens);
+      const completion = asNum(c.completion_tokens);
+      const reasoning = asNum(c.reasoning_tokens);
+      const cacheRead = asNum(c.cache_read_tokens);
+      const cacheWrite = asNum(c.cache_write_tokens);
+      const total = asNum(c.total_tokens) || (prompt + completion + reasoning + cacheRead + cacheWrite);
+      tok.calls += 1;
+      tok.prompt += prompt;
+      tok.completion += completion;
+      tok.reasoning += reasoning;
+      tok.cacheRead += cacheRead;
+      tok.cacheWrite += cacheWrite;
+      tok.total += total;
+    }
+    return tok;
+  }
+
+  function synthesizeLlmCallsFromEvents(events) {
+    return (events || [])
+      .filter((ev) => ev.event_type === "step_finish" && ev.token_usage)
+      .map((ev) => {
+        const u = ev.token_usage;
+        const prompt = asNum(u.prompt_tokens);
+        const completion = asNum(u.completion_tokens);
+        const reasoning = asNum(u.reasoning_tokens ?? ev.reasoning_tokens);
+        const cacheRead = asNum(u.cache_read_tokens);
+        const cacheWrite = asNum(u.cache_write_tokens);
+        const total = asNum(u.total_tokens) || (prompt + completion + reasoning + cacheRead + cacheWrite);
+        return {
+          turn_index: ev.turn_index ?? 0,
+          prompt_tokens: prompt,
+          completion_tokens: completion,
+          reasoning_tokens: reasoning,
+          cache_read_tokens: cacheRead,
+          cache_write_tokens: cacheWrite,
+          total_tokens: total,
+          latency_ms: asNum(ev.latency_ms),
+        };
+      });
+  }
+
+  function buildSubagents(subagentEvents, step, sessionIndex, sessionTelemetry) {
+    if (!subagentEvents || subagentEvents.length === 0) return [];
+    const byId = new Map();
+    for (const ev of subagentEvents) {
+      const subId = ev.subagent_session_id;
+      if (!subId) continue;
+      if (!byId.has(subId)) {
+        byId.set(subId, {
+          id: subId,
+          parentSessionId: ev.parent_session_id || null,
+          title: "",
+          prompt: null,
+          rawEvents: [],
+        });
+      }
+      const sub = byId.get(subId);
+      if (!sub.parentSessionId && ev.parent_session_id) {
+        sub.parentSessionId = ev.parent_session_id;
+      }
+      if (!sub.title && ev.subagent_title && String(ev.subagent_title).trim()) {
+        sub.title = String(ev.subagent_title).trim();
+      }
+      if (ev.event_type === "initial_prompt" || ev.event_type === "prompt" || ev.event_type === "user_prompt") {
+        const text = ev.content ?? ev.prompt ?? "";
+        sub.prompt = sub.prompt === null ? text : (text ? `${sub.prompt}\n\n${text}` : sub.prompt);
+      } else {
+        sub.rawEvents.push(ev);
+      }
+    }
+
+    const sessionLlms = sessionTelemetry?.llm_invocations || [];
+    const allStepLlms = step?.llm_invocations || [];
+    return [...byId.values()].map((sub) => {
+      let matchedLlms = sessionLlms.filter((llm) => llm.subagent_session_id === sub.id);
+      if (matchedLlms.length === 0) {
+        matchedLlms = allStepLlms.filter(
+          (llm) =>
+            llm.subagent_session_id === sub.id &&
+            (llm.session_index === null || llm.session_index === undefined || llm.session_index === "" || sessionIndexOf(llm) === sessionIndex)
+        );
+      }
+      const llmCalls = matchedLlms.length > 0 ? matchedLlms : synthesizeLlmCallsFromEvents(sub.rawEvents);
+      return {
+        id: sub.id,
+        parentSessionId: sub.parentSessionId,
+        title: sub.title || sub.id,
+        prompt: sub.prompt,
+        turns: buildTurnsFromEvents(sub.rawEvents, { llm_invocations: llmCalls }, sessionIndex, false),
+        tokens: sumLlmTokens(llmCalls),
+      };
+    });
+  }
+
   function buildInvocations(step) {
     // Durable transcripts win (CAS first, then the DB copy); while a step runs,
     // fall back to the provisional live stream.
@@ -3203,16 +3484,26 @@
       }
 
       const showSessions = invocations.length > 1 || distinctSessionCount(step) > 1;
-      return invocations.map((inv) => ({
-        ...inv,
-        showSession: showSessions,
-        turns: buildTurnsFromEvents(
-          inv.events,
-          telemetryForSession(step, inv.sessionIndex),
-          inv.sessionIndex,
-          showSessions
-        ),
-      }));
+      return invocations.map((inv) => {
+        const parentEvents = inv.events.filter((ev) => !ev.subagent_session_id);
+        const subagentEvents = inv.events.filter((ev) => Boolean(ev.subagent_session_id));
+        const sessionTelemetry = telemetryForSession(step, inv.sessionIndex);
+        const parentTelemetry = {
+          ...sessionTelemetry,
+          llm_invocations: (sessionTelemetry.llm_invocations || []).filter((llm) => !llm.subagent_session_id),
+        };
+        return {
+          ...inv,
+          showSession: showSessions,
+          turns: buildTurnsFromEvents(
+            parentEvents,
+            parentTelemetry,
+            inv.sessionIndex,
+            showSessions
+          ),
+          subagents: buildSubagents(subagentEvents, step, inv.sessionIndex, sessionTelemetry),
+        };
+      });
     }
 
     // No transcript at all: DB-only telemetry, still split by session_index.
@@ -3224,6 +3515,7 @@
       prompt: step.initial_prompt || null,
       showSession: turns.some((t) => t.showSession),
       turns,
+      subagents: [],
     }];
   }
 
@@ -3387,13 +3679,7 @@
   }
 
   function renderTurnGroup(t) {
-    const tok = {
-      calls: t.llmCalls.length,
-      prompt: t.llmCalls.reduce((a, c) => a + asNum(c.prompt_tokens), 0),
-      completion: t.llmCalls.reduce((a, c) => a + asNum(c.completion_tokens), 0),
-      reasoning: t.llmCalls.reduce((a, c) => a + asNum(c.reasoning_tokens), 0),
-      total: t.llmCalls.reduce((a, c) => a + (asNum(c.total_tokens) || asNum(c.prompt_tokens) + asNum(c.completion_tokens) + asNum(c.reasoning_tokens)), 0),
-    };
+    const tok = sumLlmTokens(t.llmCalls);
     const lat = t.llmCalls.reduce((a, c) => a + asNum(c.latency_ms), 0);
     const tools = [...new Set(t.events.map((e) => e.toolName).filter(Boolean))];
     const hasGuard = t.events.some((e) => e.kind === "guardrail");
@@ -3447,9 +3733,44 @@
     `;
   }
 
+  function renderSubagentsSection(subagents) {
+    if (!subagents || subagents.length === 0) return "";
+    return `
+      <div class="subagents-section">
+        <h5 class="subagents-heading">Subagents (${subagents.length})</h5>
+        ${subagents.map((sub) => {
+          const titleHtml = sub.title && sub.title !== sub.id
+            ? `${esc(sub.title)} <code class="muted">${esc(sub.id)}</code>`
+            : `<code>${esc(sub.id)}</code>`;
+          const promptHtml = sub.prompt
+            ? `<div style="margin-bottom:8px;">${renderCollapsibleCode("Subagent prompt", sub.prompt, false)}</div>`
+            : "";
+          const turnsHtml = sub.turns.length > 0
+            ? sub.turns.map((t) => renderTurnGroup(t)).join("")
+            : `<div class="muted" style="font-size:11px;padding:4px 0;">No turns recorded for this subagent.</div>`;
+          return `
+            <details class="code-collapse subagent-collapse" data-label="Subagent ${esc(sub.id)}" data-subagent="${esc(sub.id)}">
+              <summary>
+                <span class="badge badge-purple">subagent</span>
+                <strong>${titleHtml}</strong>
+                <span class="muted">&middot; ${sub.turns.length} ${sub.turns.length === 1 ? "turn" : "turns"} &middot; ${tokensHtml(sub.tokens)}</span>
+              </summary>
+              <div class="subagent-body">
+                ${promptHtml}
+                ${turnsHtml}
+              </div>
+            </details>
+          `;
+        }).join("")}
+      </div>
+    `;
+  }
+
   function renderStageTranscript(step) {
     const invocations = buildInvocations(step);
-    const hasAnyTurns = invocations.some((inv) => inv.turns.length > 0 || inv.prompt);
+    const hasAnyTurns = invocations.some(
+      (inv) => inv.turns.length > 0 || inv.prompt || (inv.subagents && inv.subagents.length > 0)
+    );
 
     if (!hasAnyTurns) {
       return `<div class="card"><div class="muted">No agent turns or transcript recorded for this stage.</div></div>`;
@@ -3471,6 +3792,7 @@
           </h4>
           ${promptHtml}
           ${inv.turns.map((t) => renderTurnGroup(t)).join("")}
+          ${renderSubagentsSection(inv.subagents)}
         </div>
       `;
     }).join("");
@@ -3510,12 +3832,14 @@
   // section and shift all the later indices.
   function collapseSectionKey(details) {
     const card = details.closest(".card[data-invocation]");
+    const subagent = details.closest("details[data-subagent]");
+    const insideSubagent = Boolean(subagent && subagent !== details);
     const group = details.closest(".turn-group");
     const event = details.closest(".event-item");
     const labelOf = (el) => el.dataset.label ||
       (el.querySelector("summary")?.firstChild?.textContent || "").trim();
     const label = labelOf(details);
-    const scope = event || card || details.parentElement;
+    const scope = event || (insideSubagent ? subagent : null) || card || details.parentElement;
     const labelPeers = [...(scope?.querySelectorAll("details.code-collapse") || [])]
       .filter((el) => labelOf(el) === label);
     // Session prompts live outside any event; their "event" is the invocation.
@@ -3533,6 +3857,7 @@
       state.selectedRunId,
       state.selectedStepId,
       card?.dataset.invocation || "",
+      insideSubagent ? (subagent.dataset.subagent || "") : "",
       group?.dataset.session || "",
       group?.dataset.turn || "",
       ...eventSignature,
@@ -3849,6 +4174,15 @@
           if (show) anyVisible = true;
         });
         tg.classList.toggle("hidden", !anyVisible);
+      });
+      container.querySelectorAll(".subagent-collapse").forEach((subEl) => {
+        if (!q && !kind) {
+          subEl.classList.remove("hidden");
+          return;
+        }
+        const hasVisibleTurn = Boolean(subEl.querySelector(".turn-group:not(.hidden)"));
+        const summaryMatches = !kind && Boolean(q) && (subEl.querySelector("summary")?.textContent || "").toLowerCase().includes(q);
+        subEl.classList.toggle("hidden", !hasVisibleTurn && !summaryMatches);
       });
     };
 
@@ -4510,7 +4844,7 @@
    * header (label, sort affordance, focus control) and extracts the value used
    * to order rows, so a column always sorts by what it displays.
    */
-  function matrixColumns(stage) {
+  function matrixColumns(stage, hasFamilies = false) {
     const commitColumn = {
       key: "benchmark",
       label: "Commit / Benchmark",
@@ -4518,6 +4852,14 @@
       defaultDir: "asc",
       value: (r) => String(r.benchmark_id || ""),
     };
+    const familyColumn = {
+      key: "family",
+      label: "Family",
+      kind: "text",
+      defaultDir: "asc",
+      value: (r) => String(r.family_id || ""),
+    };
+    const leadingColumns = hasFamilies ? [commitColumn, familyColumn] : [commitColumn];
     const triageModeColumn = (label) => ({
       key: "triageMode",
       label,
@@ -4549,7 +4891,7 @@
 
     if (stage === null) {
       return [
-        commitColumn,
+        ...leadingColumns,
         expectedResultColumn,
         triageModeColumn("Triage"),
         ...STAGE_ORDER.map((s) => ({
@@ -4590,7 +4932,7 @@
 
     if (stage === "triage") {
       return [
-        commitColumn,
+        ...leadingColumns,
         triageModeColumn("Mode"),
         {
           key: "triageStatus",
@@ -4640,7 +4982,7 @@
     }
 
     return [
-      commitColumn,
+      ...leadingColumns,
       {
         key: "status",
         label: "Status",
@@ -4758,9 +5100,54 @@
     if (state.hideDiscardedInMatrix) {
       runs = runs.filter((r) => !isTriageSkipped(r));
     }
+    const distinctFamilies = new Set(runs.map((r) => r.family_id).filter(Boolean));
+    const hasFamilies = distinctFamilies.size > 0;
     const stage = state.matrixStage;
-    const columns = matrixColumns(stage);
+    const columns = matrixColumns(stage, hasFamilies);
     const sortedRuns = sortMatrixRuns(runs, columns);
+    const groupByFamily = distinctFamilies.size > 1 && state.matrixSort.key === null;
+
+    const renderFamilyCell = (r) => {
+      if (!hasFamilies) return "";
+      if (!r.family_id) return `<td><span class="muted">-</span></td>`;
+      const srcTag = !r.transferred_from_run_id
+        ? ` <span class="badge badge-muted" title="Synthesis source benchmark for family ${esc(r.family_id)}">src</span>`
+        : "";
+      return `<td>${facetBadge("family", r.family_id, "badge-blue", r.family_id, `Filter to family: ${r.family_id}`)}${srcTag}</td>`;
+    };
+
+    const renderMatrixRows = (rowRenderer) => {
+      if (!groupByFamily) {
+        return sortedRuns.map(rowRenderer).join("");
+      }
+      const famGroups = new Map();
+      for (const r of sortedRuns) {
+        const key = r.family_id || "";
+        if (!famGroups.has(key)) famGroups.set(key, []);
+        famGroups.get(key).push(r);
+      }
+      return [...famGroups.entries()].map(([famKey, famRuns]) => {
+        const famOutcomes = famRuns.map((r) => deriveOutcome(r));
+        const famPass = famOutcomes.filter((o) => o.key === "full_success" || o.key === "partial_success_regression_only").length;
+        const famFail = famOutcomes.filter((o) => o.kind === "evaluated" && o.key !== "full_success" && o.key !== "partial_success_regression_only").length;
+        const famLabel = famKey
+          ? facetBadge("family", famKey, "badge-blue", famKey, `Filter to family: ${famKey}`)
+          : `<span class="badge badge-muted">(no family)</span>`;
+        const famMeta = [
+          `<span class="muted" style="font-size:11px;">${famRuns.length} run${famRuns.length === 1 ? "" : "s"}</span>`,
+          famPass ? `<span class="badge badge-green">${famPass} pass</span>` : "",
+          famFail ? `<span class="badge badge-red">${famFail} fail</span>` : "",
+        ].filter(Boolean).join(" ");
+        return `
+          <tr class="matrix-family-header">
+            <td colspan="${columns.length}">
+              <div class="matrix-family-header-inner">${famLabel} ${famMeta}</div>
+            </td>
+          </tr>
+          ${famRuns.map(rowRenderer).join("")}
+        `;
+      }).join("");
+    };
 
     const stagePills = [
       `<button class="stage-pill ${stage === null ? "active" : ""}" data-matrix-stage="">All Stages</button>`,
@@ -4777,7 +5164,7 @@
             <tr>${columns.map(matrixHeaderHtml).join("")}</tr>
           </thead>
           <tbody>
-            ${sortedRuns.map((r) => {
+            ${renderMatrixRows((r) => {
               const mode = r.key_config?.triage_mode || "manifest";
               const outcome = deriveOutcome(r);
               const runTokens = tokenAccounting(r);
@@ -4789,6 +5176,7 @@
                       <span class="muted" style="font-size:11px;">${esc((r.commit_hash || "").slice(0, 8))}</span>
                     </button>
                   </td>
+                  ${renderFamilyCell(r)}
                   <td>${(() => {
                     const expVal = expectedResultValue(r);
                     return facetBadge("expectedResult", expVal, expectedResultBadgeClass(expVal), expVal, `Expected result: ${expVal}`);
@@ -4803,7 +5191,7 @@
                   <td>${tokensHtml(runTokens)}${unmeteredBadge(runTokens)}</td>
                 </tr>
               `;
-            }).join("")}
+            })}
           </tbody>
         </table>
       `;
@@ -4814,7 +5202,7 @@
             <tr>${columns.map(matrixHeaderHtml).join("")}</tr>
           </thead>
           <tbody>
-            ${sortedRuns.map((r) => {
+            ${renderMatrixRows((r) => {
               const st = latestStep(r, "triage");
               const mode = r.key_config?.triage_mode || "manifest";
               const triageStatus = effectiveTriageStatus(r);
@@ -4827,6 +5215,7 @@
               return `
                 <tr class="matrix-focus-row" data-run-id="${esc(r.run_id)}" data-stage="triage">
                   <td><strong>${esc(r.benchmark_id)}</strong> <span class="muted" style="font-size:11px;">${esc((r.commit_hash || "").slice(0, 8))}</span></td>
+                  ${renderFamilyCell(r)}
                   <td>${facetBadge("triageMode", mode, "badge-muted", mode, `Triage mode: ${mode}`)}</td>
                   <td>${facetBadge("triageStatus", triageStatus, triageMeta.cls, triageMeta.label, triageMeta.tooltip)}</td>
                   <td>${classification ? facetControl("classification", classification, { plain: true, inner: `<code>${esc(classification)}</code>`, label: classification, tooltip: "LLM triage classification" }) : `<span class="muted">-</span>`}</td>
@@ -4837,7 +5226,7 @@
                   <td>${tokensHtml(triageTokens)}</td>
                 </tr>
               `;
-            }).join("")}
+            })}
           </tbody>
         </table>
       `;
@@ -4848,7 +5237,7 @@
             <tr>${columns.map(matrixHeaderHtml).join("")}</tr>
           </thead>
           <tbody>
-            ${sortedRuns.map((r) => {
+            ${renderMatrixRows((r) => {
               const st = latestStep(r, stage);
               const stageTotals = stageTokens(r, stage);
               const outcome = deriveOutcome(r);
@@ -4859,6 +5248,7 @@
               return `
                 <tr class="matrix-focus-row" data-run-id="${esc(r.run_id)}" data-stage="${esc(stage)}">
                   <td><strong>${esc(r.benchmark_id)}</strong> <span class="muted" style="font-size:11px;">${esc((r.commit_hash || "").slice(0, 8))}</span></td>
+                  ${renderFamilyCell(r)}
                   <td>${statusBadge}</td>
                   <td>${st ? (st.cache_hit ? '<span class="badge badge-muted">hit</span>' : "miss") : "-"}</td>
                   <td>${st?.turns_taken ?? "-"}</td>
@@ -4869,9 +5259,73 @@
                   <td class="muted" style="font-size:12px;">${esc(note)}</td>
                 </tr>
               `;
-            }).join("")}
+            })}
           </tbody>
         </table>
+      `;
+    }
+
+    const fmtRate = (num, den) => (den > 0 ? `${((num / den) * 100).toFixed(1)}%` : "n/a");
+
+    let familyBreakdownHtml = "";
+    if (hasFamilies && runs.length) {
+      const famBuckets = new Map();
+      for (const r of runs) {
+        const key = r.family_id || "";
+        let acc = famBuckets.get(key);
+        if (!acc) {
+          acc = { runs: 0, evaluated: 0, full_success: 0, reg_passed: 0, type_ok_rt_fail: 0, tokens: zeroTokens() };
+          famBuckets.set(key, acc);
+        }
+        acc.runs += 1;
+        const isEvaluated = r.outcome_kind === "evaluated" || (r.status === "success" && Boolean(r.completed_at));
+        if (isEvaluated) acc.evaluated += 1;
+        if (r.verdict === "full_success") acc.full_success += 1;
+        if (r.reg_test_passed === 1) acc.reg_passed += 1;
+        if (r.verdict === "type_success_runtime_fail") acc.type_ok_rt_fail += 1;
+        const t = tokenAccounting(r);
+        acc.tokens.total += t.total;
+        acc.tokens.prompt += t.prompt;
+        acc.tokens.completion += t.completion;
+        acc.tokens.reasoning += t.reasoning;
+        acc.tokens.calls += t.calls;
+        acc.tokens.unmetered += t.unmetered;
+      }
+      familyBreakdownHtml = `
+        <div class="card" style="margin-bottom:16px;">
+          <h3>Family Breakdown</h3>
+          <p class="muted" style="font-size:11px;">Per-family summary across ${distinctFamilies.size} famil${distinctFamilies.size === 1 ? "y" : "ies"} (${runs.length} filtered run${runs.length === 1 ? "" : "s"}). Click a family badge to filter.</p>
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Family</th>
+                <th>Runs</th>
+                <th>Evaluated</th>
+                <th>Full success</th>
+                <th>Success rate</th>
+                <th>Reg passed</th>
+                <th>Reg pass rate</th>
+                <th>Type OK / RT fail</th>
+                <th>Tokens</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${[...famBuckets.entries()].map(([famKey, acc]) => `
+                <tr>
+                  <td>${famKey ? facetBadge("family", famKey, "badge-blue", famKey, `Filter by family: ${famKey}`) : `<span class="badge badge-muted">(no family)</span>`}</td>
+                  <td>${esc(fmtNum(acc.runs))}</td>
+                  <td>${esc(fmtNum(acc.evaluated))}</td>
+                  <td>${esc(fmtNum(acc.full_success))}</td>
+                  <td><strong>${esc(fmtRate(acc.full_success, acc.evaluated))}</strong></td>
+                  <td>${esc(fmtNum(acc.reg_passed))}</td>
+                  <td>${esc(fmtRate(acc.reg_passed, acc.evaluated))}</td>
+                  <td>${esc(fmtNum(acc.type_ok_rt_fail))}</td>
+                  <td>${tokensHtml(acc.tokens)}${unmeteredBadge(acc.tokens)}</td>
+                </tr>
+              `).join("")}
+            </tbody>
+          </table>
+        </div>
       `;
     }
 
@@ -4891,7 +5345,6 @@
       if (r.verdict === "type_success_runtime_fail") acc.type_ok_rt_fail += 1;
     }
     const orderedExpectedKeys = [...expectedBuckets.keys()].sort(compareExpectedResultValues);
-    const fmtRate = (num, den) => (den > 0 ? `${((num / den) * 100).toFixed(1)}%` : "n/a");
     const expectedBreakdownHtml = runs.length
       ? `
         <div class="card" style="margin-bottom:16px;">
@@ -4946,7 +5399,7 @@
     el.innerHTML = `
       <div class="matrix-toolbar">
         <div>
-          <h2 style="margin:0 0 4px 0;">Stage Matrix <span class="muted" style="font-size:13px;font-weight:400;">(${runs.length} commit${runs.length === 1 ? "" : "s"})</span>${batchId ? `<span class="badge badge-muted" style="margin-left:8px;">Batch: <code>${esc(batchId.slice(0, 8))}</code></span>` : ""}</h2>
+          <h2 style="margin:0 0 4px 0;">Stage Matrix <span class="muted" style="font-size:13px;font-weight:400;">(${runs.length} commit${runs.length === 1 ? "" : "s"})</span>${batchId ? `<span class="badge badge-muted" style="margin-left:8px;">Batch: <code>${esc(batchId.slice(0, 8))}</code></span>` : ""}${distinctFamilies.size > 1 ? `<span class="badge badge-blue" style="margin-left:6px;">${distinctFamilies.size} families</span>` : ""}</h2>
           <div class="muted" style="font-size:12px;">Click a column header to sort rows; click it again to reverse the order. Click a stage pill (or ↗ on a stage column) to compare one stage across all commits; click any row or cell to inspect that commit. “Stage retries” are whole-stage orchestrator retries; agent session retries are shown per stage in the Transcript tab.</div>
         </div>
         <div class="matrix-stage-pills">
@@ -4958,6 +5411,7 @@
         </div>
       </div>
       <div class="card matrix-table-card">${tableHtml}</div>
+      ${familyBreakdownHtml}
       ${expectedBreakdownHtml}
       ${telemetryHtml}
     `;

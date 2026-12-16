@@ -133,6 +133,12 @@ data class SynthesisSection(
     @SerialName("builtin_checker") val builtinChecker: String = "org.checkerframework.checker.nullness.NullnessChecker",
     /** Number of agent sessions (feedback rounds) inside one stage execution. */
     @SerialName("retry_sessions") val retrySessions: Int = 3,
+    /**
+     * When true, synthesis runs a two-step information-bottleneck pass:
+     * Stage 1 distills the production diff into a repo-agnostic bug-class invariant,
+     * and Stage 2 synthesizes the lattice and placement guide only from that invariant.
+     */
+    @SerialName("two_step_abstraction") val twoStepAbstraction: Boolean = true,
     @SerialName("feature_levels") val featureLevels: Map<String, String> = emptyMap()
 ) {
     init {
@@ -199,6 +205,14 @@ data class RepairSection(
     @SerialName("declaration_annotations")
     val declarationAnnotations: DeclarationAnnotationPolicy = DeclarationAnnotationPolicy.FROZEN,
     @SerialName("internet_access") val internetAccess: Boolean = false,
+    /**
+     * Whether checker diagnostics shown to the repair agent (and emitted by its
+     * `run-checker.sh` helper) are sanitized. True replaces sensitive annotation
+     * arguments, quoted found/required values and literal comparison arguments
+     * with redaction tokens and canonicalizes worktree paths. False exposes the
+     * raw diagnostics.
+     */
+    @SerialName("redact_diagnostics") val redactDiagnostics: Boolean = true,
     /** Turn budget; still bounded by agent.max_checker_invocations at runtime. */
     @SerialName("retry_turns") val retryTurns: Int = 4
 ) {
@@ -226,12 +240,26 @@ data class BuildSection(
     @SerialName("test_compile_task") val testCompileTask: String = "testClasses",
     @SerialName("checker_task") val checkerTask: String = "checkerPass",
     /**
+     * Extra Gradle compile tasks the agent's `run-checker.sh` runs before the
+     * checker whenever it falls back to Gradle (for example a project-specific
+     * generated-source compile task). This keeps the agent's own feedback loop
+     * aligned with sources the harness compile gate builds, without pulling the
+     * full test-compilation task into every checker invocation.
+     */
+    @SerialName("pre_checker_compile_tasks")
+    val preCheckerCompileTasks: List<String> = emptyList(),
+    /**
      * Feature version of the JDK that runs Gradle in the runtime image (set as
      * `JAVA_HOME` there). Old Gradle wrappers cannot run on JDK 21, and some
      * build plugins need a newer one. The local backend ignores it and uses
      * `environment.java_home` or the inherited `JAVA_HOME`.
      */
-    @SerialName("runtime_jdk") val runtimeJdk: String = "21"
+    @SerialName("runtime_jdk") val runtimeJdk: String = "21",
+    /**
+     * Test patterns excluded when running the full pre-existing suite
+     * (e.g., `com.pkg.TestClass.brokenMethod` or `ClassName#method`).
+     */
+    @SerialName("excluded_tests") val excludedTests: List<String> = emptyList()
 )
 
 @Serializable

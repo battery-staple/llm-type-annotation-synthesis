@@ -565,4 +565,143 @@ class VerificationStageApplicationTest {
             tmp.deleteRecursively()
         }
     }
+
+    @Test
+    fun `pre-existing suite reverts test-side patches while preserving repair patch and ignored build cache`() = runBlocking {
+        val tmp = Files.createTempDirectory("verification-suite-revert-").toFile()
+        try {
+            val repo = newRepo(tmp)
+            // Add a .gitignore for build/ and a tracked production file so we can
+            // verify both repair.patch and ignored build/ survive the pre-suite reset.
+            File(repo, ".gitignore").writeText("build/\n")
+            File(repo, "src/main/java/com/example").mkdirs()
+            File(repo, "src/main/java/com/example/App.java").writeText("class App { int v() { return 1; } }\n")
+            Git.requireOk(Git.run(repo, "add", "."), "git add")
+            Git.requireOk(Git.run(repo, "commit", "-q", "--no-gpg-sign", "-m", "add app"), "git commit")
+
+            val repairPatchText = """
+                diff --git a/src/main/java/com/example/App.java b/src/main/java/com/example/App.java
+                --- a/src/main/java/com/example/App.java
+                +++ b/src/main/java/com/example/App.java
+                @@ -1 +1 @@
+                -class App { int v() { return 1; } }
+                +class App { int v() { return 2; } }
+            """.trimIndent() + "\n"
+
+            val ctx = newContext(tmp, repo)
+            val log = newPatch(tmp, "checker.log", "no checker diagnostics\n")
+            var regSawTestPatch = false
+            var regSawSupportPatch = false
+            var suiteSawTestPatch = true
+            var suiteSawSupportPatch = true
+            var suiteSawRepairPatch = false
+            var suiteSawBuildCache = false
+
+            val runner = object : BuildRunner {
+                override suspend fun compile(
+                    worktreeDir: File,
+                    checker: CheckerConfig?,
+                    extraClasspath: List<File>
+                ): BuildResult = BuildResult(true, 0, "ok")
+
+                override suspend fun runTests(
+                    worktreeDir: File,
+                    testFilter: TestCoordinate?,
+                    checker: CheckerConfig?,
+                    extraClasspath: List<File>
+                ): TestRunResult {
+                    val xml = newPatch(tmp, if (testFilter != null) "TEST-reg.xml" else "TEST-suite.xml", "<testsuite/>")
+                    return if (testFilter != null) {
+                        regSawTestPatch = File(worktreeDir, "src/test/java/com/example/AppTest.java").isFile
+                        regSawSupportPatch = File(worktreeDir, "build.gradle").isFile
+                        // Simulate Gradle populating an ignored build/ directory during T_reg.
+                        File(worktreeDir, "build/classes").mkdirs()
+                        File(worktreeDir, "build/classes/marker.txt").writeText("warm")
+                        TestRunResult(
+                            success = false,
+                            exitCode = 1,
+                            outcomes = listOf(
+                                TestOutcome(
+                                    Fqcn("com.example.AppTest"),
+                                    "testFix",
+                                    TestStatus.FAILED,
+                                    1L,
+                                    "bug still fails",
+                                    "AssertionError"
+                                )
+                            ),
+                            xmlPaths = listOf(xml),
+                            compileFailed = false,
+                            testsFound = 1,
+                            output = ""
+                        )
+                    } else {
+                        suiteSawTestPatch = File(worktreeDir, "src/test/java/com/example/AppTest.java").exists()
+                        suiteSawSupportPatch = File(worktreeDir, "build.gradle").exists()
+                        suiteSawRepairPatch = File(worktreeDir, "src/main/java/com/example/App.java").readText().contains("return 2;")
+                        suiteSawBuildCache = File(worktreeDir, "build/classes/marker.txt").isFile
+                        TestRunResult(
+                            success = true,
+                            exitCode = 0,
+                            outcomes = listOf(
+                                TestOutcome(
+                                    Fqcn("com.example.ExistingTest"),
+                                    "existingPasses",
+                                    TestStatus.PASSED,
+                                    1L,
+                                    null,
+                                    null
+                                )
+                            ),
+                            xmlPaths = listOf(xml),
+                            compileFailed = false,
+                            testsFound = 1,
+                            output = ""
+                        )
+                    }
+                }
+
+                override suspend fun runChecker(
+                    worktreeDir: File,
+                    checkerHome: File,
+                    customQualsJar: File,
+                    processor: String,
+                    quals: List<Fqcn>,
+                    checkerCategory: CheckerCategory,
+                    guardrailsMode: GuardrailsMode
+                ): CheckerResult = CheckerResult(
+                    success = true,
+                    exitCode = 0,
+                    checkerInvoked = true,
+                    errorCount = 0,
+                    warningCount = 0,
+                    diagnostics = emptyList(),
+                    diagnosticsLog = log
+                )
+            }
+
+            val base = newInput(
+                tmp,
+                repo,
+                newPatch(tmp, ArtifactNames.TEST_SUPPORT_PATCH, supportPatch),
+                newPatch(tmp, ArtifactNames.TEST_PATCH, testPatch)
+            )
+            val input = base.copy(
+                repair = base.repair.copy(repairPatch = newPatch(tmp, "repair.patch", repairPatchText)),
+                verificationScope = VerificationScope.FULL_SUITE
+            )
+
+            val result = VerificationStage(runner).execute(ctx, input)
+            assertTrue(result is StageResult.Success, "verification should complete: $result")
+            assertTrue(regSawTestPatch, "T_reg must see test_patch.diff")
+            assertTrue(regSawSupportPatch, "T_reg must see test_support.diff")
+            assertFalse(suiteSawTestPatch, "pre-existing suite must not see test_patch.diff")
+            assertFalse(suiteSawSupportPatch, "pre-existing suite must not see test_support.diff")
+            assertTrue(suiteSawRepairPatch, "pre-existing suite must still have repair.patch applied")
+            assertTrue(suiteSawBuildCache, "pre-existing suite reset must preserve ignored build/ caches")
+            assertEquals(EvalVerdict.TYPE_SUCCESS_RUNTIME_FAIL, result.data.verdict)
+        } finally {
+            tmp.deleteRecursively()
+        }
+    }
 }

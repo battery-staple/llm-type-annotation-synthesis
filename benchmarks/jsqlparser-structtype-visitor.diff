@@ -1,0 +1,77 @@
+diff --git a/src/test/java/net/sf/jsqlparser/util/deparser/StructTypeExpressionVisitorTest.java b/src/test/java/net/sf/jsqlparser/util/deparser/StructTypeExpressionVisitorTest.java
+new file mode 100644
+index 00000000..5cd28f99
+--- /dev/null
++++ b/src/test/java/net/sf/jsqlparser/util/deparser/StructTypeExpressionVisitorTest.java
+@@ -0,0 +1,71 @@
++/*-
++ * #%L
++ * JSQLParser library
++ * %%
++ * Copyright (C) 2004 - 2026 JSQLParser
++ * %%
++ * Dual licensed under GNU LGPL 2.1 or Apache License 2.0
++ * #L%
++ */
++package net.sf.jsqlparser.util.deparser;
++
++import net.sf.jsqlparser.expression.LongValue;
++import net.sf.jsqlparser.expression.StringValue;
++import net.sf.jsqlparser.expression.StructType;
++import net.sf.jsqlparser.statement.select.SelectItem;
++import org.junit.jupiter.api.Test;
++
++import java.util.List;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++class StructTypeExpressionVisitorTest {
++
++    private static final class RecordingExpressionDeParser extends ExpressionDeParser {
++        private int visitedArguments;
++
++        RecordingExpressionDeParser(StringBuilder buffer) {
++            super(null, buffer);
++        }
++
++        @Override
++        public void visit(LongValue longValue) {
++            visitedArguments++;
++            buffer.append("LONG(").append(longValue.getStringValue()).append(")");
++        }
++
++        @Override
++        public void visit(StringValue stringValue) {
++            visitedArguments++;
++            buffer.append("STRING(").append(stringValue.getValue()).append(")");
++        }
++    }
++
++    @Test
++    void structTypeArgumentsAreDispatchedThroughExpressionVisitor() {
++        StructType bigQueryStructType = new StructType(StructType.Dialect.BIG_QUERY,
++                List.of(
++                        new SelectItem<>(new LongValue(1), "a"),
++                        new SelectItem<>(new StringValue("abc"), "b")));
++        StringBuilder bigQueryBuffer = new StringBuilder();
++        RecordingExpressionDeParser bigQueryDeParser =
++                new RecordingExpressionDeParser(bigQueryBuffer);
++
++        bigQueryStructType.accept(bigQueryDeParser);
++
++        assertEquals(2, bigQueryDeParser.visitedArguments);
++        assertEquals("(LONG(1) as a,STRING(abc) as b)", bigQueryBuffer.toString());
++
++        StructType duckDbStructType = new StructType(StructType.Dialect.DUCKDB,
++                List.of(
++                        new SelectItem<>(new LongValue(1), "a"),
++                        new SelectItem<>(new StringValue("abc"), "b")));
++        StringBuilder duckDbBuffer = new StringBuilder();
++        RecordingExpressionDeParser duckDbDeParser = new RecordingExpressionDeParser(duckDbBuffer);
++
++        duckDbStructType.accept(duckDbDeParser);
++
++        assertEquals(2, duckDbDeParser.visitedArguments);
++        assertEquals("{ a : LONG(1),b : STRING(abc) }", duckDbBuffer.toString());
++    }
++}

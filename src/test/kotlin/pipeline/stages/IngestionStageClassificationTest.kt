@@ -138,4 +138,19 @@ class IngestionStageClassificationTest {
         val failure = classify("${"x".repeat(8192)}\n$socketTimeout")
         assertEquals(PrewarmFailureClass.DETERMINISTIC_COMPILE, failure.kind)
     }
+
+    @Test
+    fun `journal cache lock timeout wrapped in service creation failure is TRANSIENT_NETWORK`() {
+        val output = """
+            * What went wrong:
+            Gradle could not start your build.
+            > Could not create service of type FileAccessTimeJournal using GradleUserHomeScopeServices.createFileAccessTimeJournal().
+               > Timeout waiting to lock journal cache (/gradle-home/caches/journal-1). It is currently in use by another process.
+                 Owner PID: 41
+                 Our PID: 41
+        """.trimIndent()
+        val failure = classify(output)
+        assertEquals(PrewarmFailureClass.TRANSIENT_NETWORK, failure.kind)
+        assertEquals("timeout waiting to lock", failure.signature)
+    }
 }

@@ -13,11 +13,13 @@ import pipeline.ports.BuildResult
 import pipeline.ports.GradleTaskRunner
 import pipeline.ports.JavacCompiler
 import pipeline.ports.TestStatus
+import pipeline.runners.DOCKER_BUILD_WORKSPACE
 import pipeline.runners.findTestXml
 import pipeline.runners.outputShowsCheckerCrash
 import pipeline.runners.parseCheckerDiagnostics
 import pipeline.runners.parseTestXml
 import pipeline.runners.qualifiedTask
+import pipeline.runners.remapContainerPaths
 import pipeline.util.FileOps
 import pipeline.util.Git
 import pipeline.util.Hashing
@@ -296,7 +298,7 @@ class PreflightStage(
                 return fail("P2", PreflightSupport.classify("P2", result.output, result.timedOut),
                     "baseline compile failed (exit ${result.exitCode})", result.output, duration)
             }
-            val classes = (probe["compile"] as? JsonObject)?.let { str(it, "destination_dir") }?.let(::File)
+            val classes = (probe["compile"] as? JsonObject)?.let { str(it, "destination_dir") }?.let(::resolveProbePath)
             val observed = PreflightSupport.observedLevel(classes)
             report = report.copy(sourceLevelObserved = observed?.toString())
             if (observed != null && observed > MAX_SOURCE_LEVEL) {
@@ -488,13 +490,19 @@ class PreflightStage(
 
         private suspend fun p7(checker: CheckerConfig, env: Map<String, String>): Boolean {
             clearTestResults()
+            val excludedEnv = pipeline.runners.excludedTestsEnv(ctx.build.excludedTests)
+            val initScripts = if (excludedEnv.isEmpty()) {
+                emptyList()
+            } else {
+                listOf(pipeline.runners.CheckerInitScript.writeGuardTo(harnessDir()))
+            }
             val (result, duration) = gradle(
                 "P7-suite",
                 listOf(task("clean" + ctx.build.testTask.replaceFirstChar { it.uppercaseChar() }), task(ctx.build.testTask)),
-                checker, env = env,
+                checker, initScripts = initScripts, env = env + excludedEnv,
             )
             val outcomes = findTestXml(worktree).flatMap { parseTestXml(it) }
-            val failing = failing(outcomes)
+            val failing = failing(outcomes).filterNot { isTestExcludedByConfig(it, ctx.build.excludedTests) }
             report = report.copy(
                 suiteDurationMs = duration,
                 suiteTests = outcomes.size,
@@ -610,9 +618,12 @@ class PreflightStage(
         private fun harnessDir(): File =
             worktree.absoluteFile.parentFile.resolve(".preflight-harness").apply { mkdirs() }
 
+        private fun resolveProbePath(raw: String): File =
+            File(remapContainerPaths(raw, listOf(DOCKER_BUILD_WORKSPACE to worktree.absolutePath)))
+
         private fun dirs(probe: JsonObject, key: String): List<File> =
             (probe[key] as? kotlinx.serialization.json.JsonArray)?.mapNotNull {
-                (it as? JsonPrimitive)?.contentOrNull?.let(::File)
+                (it as? JsonPrimitive)?.contentOrNull?.let(::resolveProbePath)
             } ?: emptyList()
 
         /** The directory and package of the first Java source (sorted by path) in [dirs]. */

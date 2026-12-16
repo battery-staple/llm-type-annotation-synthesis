@@ -1,0 +1,248 @@
+[
+  {
+    "proposed_id": "resilience4j-retry-checked-sleep-failure",
+    "commit_hash": "bb639b7d231ea6cf7e5a7a598c5749dddb3a30fc",
+    "parent_hash": "8d6dbda9519fa7ee86190b33b93206591fb6c681",
+    "parent_date": "2022-12-13",
+    "subject": "Use separate wait functions for Exception vs RuntimeException (#1846)",
+    "subproject": "resilience4j-retry",
+    "production_files": [
+      {"path": "resilience4j-retry/src/main/java/io/github/resilience4j/retry/internal/RetryImpl.java", "added": 17, "deleted": 7}
+    ],
+    "test_files": ["resilience4j-retry/src/test/java/io/github/resilience4j/retry/internal/CallableTest.java"],
+    "regression_test_class": "io.github.resilience4j.retry.internal.CallableTest",
+    "regression_test_method": "shouldPropagateLastExceptionWhenSleepFunctionThrowsException",
+    "test_method_new_at_C": true,
+    "test_flags": "none (JUnit 4); order-dependent if run in the same JVM after SupplierRetryTest (static RetryImpl.sleepFunction)",
+    "description": "When the wait between retries of a call that threw a checked exception failed (for example because the interval function returned a negative interval), Retry threw a NullPointerException instead of rethrowing the call's last exception.",
+    "stratum": "negative_near_miss",
+    "defect_class": "wrong exception reference rethrown (NPE from throw null)",
+    "why_not_type_fit": "The NPE comes from `throw lastRuntimeException.get()` on the checked-exception path. The fix rethrows `lastException.get()` from a new path-specific helper. Both holders are AtomicReferences that start empty and are set just before the wait, so any nullness typing that flags the C-1 throw (AtomicReference<@Nullable ...>) flags the C throw the same way, and a null guard is not the fix. A thrown expression is not a pseudo-assignment for the SubtypingChecker, so a marker on either holder has no check site where C-1 and C differ.",
+    "tempting_lattice": "NullnessChecker with AtomicReference<@Nullable RuntimeException>/<@Nullable Exception>: it raises throwing.nullable in both C-1 and C and pushes the fixer toward a null guard. A marker pair like @CheckedPath/@UncheckedPath on the two exception holders fails because the wrong holder's value is thrown, never assigned, passed or returned.",
+    "risk_notes": "Outside the 2026 window: the parent is in the Gradle 7.4.2 / Java 17 source era with JUnit 4 tests. Preflight must confirm the old build. CallableTest relies on the default Thread::sleep rejecting -1, and SupplierRetryTest replaces the static RetryImpl.sleepFunction without resetting it, so run the method alone. The fix splits one private method into two, and the new one needs a `throws Exception` clause. A repair stage that may not change signatures may only be able to fix it with a new method."
+  },
+  {
+    "proposed_id": "resilience4j-retry-zero-interval-async",
+    "commit_hash": "a1a4acb85c83dbd1b1a67cd97dac994fb8bb034c",
+    "parent_hash": "12f66a31d7b4619ed0ffd1fddee9da683c41b9b7",
+    "parent_date": "2023-11-18",
+    "subject": "Issue #1565: Do not retry if IntervalFunction returns interval less than 0. Emit correct events based on result of IF. (#2067)",
+    "subproject": "resilience4j-retry",
+    "production_files": [
+      {"path": "resilience4j-retry/src/main/java/io/github/resilience4j/retry/Retry.java", "added": 2, "deleted": 2},
+      {"path": "resilience4j-retry/src/main/java/io/github/resilience4j/retry/internal/RetryImpl.java", "added": 21, "deleted": 5}
+    ],
+    "test_files": [
+      "resilience4j-retry/src/test/java/io/github/resilience4j/retry/internal/CallableTest.java",
+      "resilience4j-retry/src/test/java/io/github/resilience4j/retry/internal/CompletionStageRetryTest.java"
+    ],
+    "regression_test_class": "io.github.resilience4j.retry.internal.CompletionStageRetryTest",
+    "regression_test_method": "shouldContinueRetryingAndEmitProperEventsIfIntervalFunctionReturnsZeroOrMore",
+    "test_method_new_at_C": true,
+    "test_flags": "none (JUnit 4); real single-thread scheduler with 0-1 ms delays, failsWithin(5s), low flake risk",
+    "description": "An asynchronous Retry treated a 0 ms wait interval from the interval function as a signal to stop, so the call completed exceptionally after the first failure instead of being retried immediately.",
+    "stratum": "negative_near_miss",
+    "defect_class": "wrong comparison threshold on a millisecond delay (< 1 vs < 0)",
+    "why_not_type_fit": "The retry context returns a long delay in milliseconds, with -1 meaning stop. C-1 tested `delay < 1` and C tests `delay < 0`. The values 0 and -1 come from the same return with the same role and unit, both versions pass the delay to scheduler.schedule(..., MILLISECONDS) correctly, and comparisons are neither checked nor used for refinement. The event-type part of the fix is a branch choice on the same value.",
+    "tempting_lattice": "@StopSignal vs @Delay (or @Millis vs @Nanos) on the long returned by AsyncContext.onError/onResult. The unit is already correct, and stop vs delay is decided only by the comparison. To reject C-1, the qualifier would have to say that 0 is a valid delay, which just encodes the fixed threshold.",
+    "risk_notes": "Outside the 2026 window: the parent is in the Gradle 7.4.2 / Java 17 era with JUnit 4. There are two production files. The chosen test covers only the Retry.java threshold. The RetryImpl event-type change is covered by the sibling tests CompletionStageRetryTest#shouldStopRetryingAndEmitProperEventsIfIntervalFunctionReturnsLessThanZero and CallableTest#shouldStopRetryingAndEmitProperEventsIfIntervalFunctionReturnsLessThanZero. The CallableTest variant depends on the static sleepFunction and on Thread.sleep(-1) throwing. Issue #1565 also defines new semantics for negative intervals, so part of the commit is a behavior change."
+  },
+  {
+    "proposed_id": "resilience4j-core-randomization-factor-bound",
+    "commit_hash": "01be4a16a8dc599737699bfb8c005be1b807cde8",
+    "parent_hash": "dc9505a09291dcdf82a06c98d181d269dda0f075",
+    "parent_date": "2024-04-15",
+    "subject": "Ensure the randomize function always returns a number greater than 1.0 (#2152)",
+    "subproject": "resilience4j-core",
+    "production_files": [
+      {"path": "resilience4j-core/src/main/java/io/github/resilience4j/core/IntervalFunction.java", "added": 3, "deleted": 2}
+    ],
+    "test_files": ["resilience4j-core/src/test/java/io/github/resilience4j/core/IntervalFunctionTest.java"],
+    "regression_test_class": "io.github.resilience4j.core.IntervalFunctionTest",
+    "regression_test_method": "shouldPassPositiveRandomizationFactor",
+    "test_method_new_at_C": false,
+    "test_flags": "none (JUnit 4); modified test (1.0f added to the accepted-factor list)",
+    "description": "IntervalFunction.ofRandomized and ofExponentialRandomBackoff rejected a randomization factor of exactly 1.0 with an IllegalArgumentException, although 1.0 is a valid factor.",
+    "stratum": "negative_near_miss",
+    "defect_class": "off-by-one boundary in range validation (>= vs >)",
+    "why_not_type_fit": "checkRandomizationFactor rejected factor == 1.0. The fix changes `>= 1.0` to `> 1.0` and clamps the randomized interval with Math.max(1.0, value). The defect is a comparison inside a validator, and the test fails because a valid value is rejected. Rejecting too much cannot be a type error, and no assignment, argument or return changes qualifier between C-1 and C.",
+    "tempting_lattice": "@ValidFactor vs @UncheckedFactor on randomizationFactor, or @AtLeastOneMs on the randomized interval. The validator's comparison produces no qualifier. Math.max's result takes the LUB of the literal and the unchecked value, so C-1 and C type-check the same unless the fixed code is trusted by fiat.",
+    "risk_notes": "Outside the 2026 window: the parent is in the Gradle 7.4.2 / Java 17 era with JUnit 4. The test method is modified, not new: one list literal changed, and the only assertion is that no exception is thrown. The Math.max clamp is not covered by this test."
+  },
+  {
+    "proposed_id": "resilience4j-retry-interrupt-flag",
+    "commit_hash": "1d0d303c59fe4d4fb562ee14e9851e5531f0f3fd",
+    "parent_hash": "bb639b7d231ea6cf7e5a7a598c5749dddb3a30fc",
+    "parent_date": "2022-12-20",
+    "subject": "Set thread interrupted on InteruptedException (#1859)",
+    "subproject": "resilience4j-retry",
+    "production_files": [
+      {"path": "resilience4j-retry/src/main/java/io/github/resilience4j/retry/internal/RetryImpl.java", "added": 3, "deleted": 0}
+    ],
+    "test_files": ["resilience4j-retry/src/test/java/io/github/resilience4j/retry/internal/SupplierRetryTest.java"],
+    "regression_test_class": "io.github.resilience4j.retry.internal.SupplierRetryTest",
+    "regression_test_method": "shouldMarkThreadInterruptedWhenInterruptedDuringRetry",
+    "test_method_new_at_C": true,
+    "test_flags": "none (JUnit 4); test leaves the worker thread interrupted and replaces static RetryImpl.sleepFunction",
+    "description": "When the wait between retries of a checked call was interrupted, Retry rethrew the call's last exception but did not restore the thread's interrupt status.",
+    "stratum": "negative_near_miss",
+    "defect_class": "interrupt status not restored",
+    "why_not_type_fit": "The fix adds a `catch (InterruptedException)` clause that calls Thread.currentThread().interrupt() before rethrowing the same lastException. Interrupt status is per-thread state, not a value carried by an assignment, argument or return. Leaving out a side-effecting call creates no pseudo-assignment, so no qualifier on any expression differs between C-1 and C.",
+    "tempting_lattice": "@Interrupted vs @InterruptHandled on the caught InterruptedException or on the rethrown exception. Catch parameters and thrown values are not pseudo-assignment checks, and both versions rethrow the same object. A contract on Thread.currentThread() has no stable expression to attach to.",
+    "risk_notes": "Outside the 2026 window: the parent is in the Gradle 7.4.2 / Java 17 era with JUnit 4. The test leaves the thread interrupted (a later upstream commit added Thread.interrupted() cleanup), and setUp overrides the static sleepFunction, so run the method alone. The parent is candidate resilience4j-retry-checked-sleep-failure's commit, which is fine."
+  },
+  {
+    "proposed_id": "resilience4j-circuitbreaker-cancel-auto-transition",
+    "commit_hash": "6c47dfbd440bfc62fe6f3ad3ce4ed683bf6a7de6",
+    "parent_hash": "5707c4a0c9ea2b47c517326ec9a6b5fbe7fa909f",
+    "parent_date": "2023-12-10",
+    "subject": "Do not interrupt future if running (#2072)",
+    "subproject": "resilience4j-circuitbreaker",
+    "production_files": [
+      {"path": "resilience4j-circuitbreaker/src/main/java/io/github/resilience4j/circuitbreaker/internal/CircuitBreakerStateMachine.java", "added": 2, "deleted": 2}
+    ],
+    "test_files": ["resilience4j-circuitbreaker/src/test/java/io/github/resilience4j/circuitbreaker/internal/CircuitBreakerAutoTransitionStateMachineTest.java"],
+    "regression_test_class": "io.github.resilience4j.circuitbreaker.internal.CircuitBreakerAutoTransitionStateMachineTest",
+    "regression_test_method": "shouldCancelAutoTransition",
+    "test_method_new_at_C": false,
+    "test_flags": "none (JUnit 4); modified test, mock-based, no timing",
+    "description": "When a CircuitBreaker left the OPEN state, it cancelled the scheduled automatic transition to HALF_OPEN with mayInterruptIfRunning=true, so a transition task already running on the scheduler thread could be interrupted.",
+    "stratum": "negative_near_miss",
+    "defect_class": "wrong boolean argument to Future.cancel (interrupt policy)",
+    "why_not_type_fit": "The only value change is the literal passed to the JDK method ScheduledFuture.cancel (true becomes false), plus a dropped isDone() condition. That parameter belongs to a JDK interface that annotation-only setups cannot qualify, and both literals carry the same default qualifier. The @Nullable future is null-checked the same way in both versions, so NullnessChecker sees no difference.",
+    "tempting_lattice": "@MayInterrupt vs @NoInterrupt on a boolean. No annotatable declaration receives the cancel argument, so this works only as a single-use tag on the literal itself.",
+    "risk_notes": "Outside the 2026 window: the parent is in the Gradle 7.4.2 / Java 17 era with JUnit 4. The test method is modified, not new: the expected mock interaction changed from cancel(true) to cancel(false). It is an implementation-detail assertion, but deterministic."
+  },
+  {
+    "proposed_id": "resilience4j-retry-async-result-consumer",
+    "commit_hash": "758810132202876e93241583e14d660484cbfe05",
+    "parent_hash": "53ceebc98df629af4446b6f2b4d032ba07826f92",
+    "parent_date": "2023-12-17",
+    "subject": "Fix bug in Retry AsyncContext's onResult consumeResultBaeforeRetryAttempt (#2035)",
+    "subproject": "resilience4j-retry",
+    "production_files": [
+      {"path": "resilience4j-retry/src/main/java/io/github/resilience4j/retry/internal/RetryImpl.java", "added": 16, "deleted": 17}
+    ],
+    "test_files": ["resilience4j-retry/src/test/java/io/github/resilience4j/retry/internal/SupplierRetryTest.java"],
+    "regression_test_class": "io.github.resilience4j.retry.internal.SupplierRetryTest",
+    "regression_test_method": "shouldPerformConsumeResultBeforeRetryAttemptOnRetryAsync",
+    "test_method_new_at_C": true,
+    "test_flags": "timing (mild): real single-thread scheduler with the default 500 ms wait, about 1 s per run, 5 s await timeout",
+    "description": "For asynchronous retries on a result, the consumeResultBeforeRetryAttempt callback was invoked once after the final attempt instead of before each retry attempt.",
+    "stratum": "negative_near_miss",
+    "defect_class": "callback invoked in the wrong branch with the attempt counter",
+    "why_not_type_fit": "In AsyncContextImpl.onResult, C-1 called the consumer with the attempt count only inside `if (attempt >= maxAttempts)`. C calls it after that early return. The same int counter from incrementAndGet() is passed in both versions, and which branch reaches the call depends only on a comparison that neither refines nor is checked. A qualifier on the consumer's argument therefore sees identical types at C-1 and C.",
+    "tempting_lattice": "@RetryAttempt vs @FinalAttempt (or @BelowMax) on the BiConsumer<Integer, T> type argument. The counter has the same qualifier on both sides of `attempt >= maxAttempts`, so C-1 and C pass or fail together. Without helper methods, no @EnsuresQualifierIf contract can introduce the refinement.",
+    "risk_notes": "Outside the 2026 window: the parent is in the Gradle 7.4.2 / Java 17 era with JUnit 4. The diff restructures both the sync and async onResult (16+/17-); the sync half is behavior-preserving. The same commit also adds a Thread.interrupted() cleanup line to another test."
+  },
+  {
+    "proposed_id": "resilience4j-ratelimiter-duration-overflow",
+    "commit_hash": "f25e5d22d057080a040257ec6e7eedcfc7410def",
+    "parent_hash": "1a426a600f5362ee76ffff5ab226c58237d28e89",
+    "parent_date": "2022-07-18",
+    "subject": "Issue #1701: added validation to duration value (#1732)",
+    "subproject": "resilience4j-ratelimiter",
+    "production_files": [
+      {"path": "resilience4j-ratelimiter/src/main/java/io/github/resilience4j/ratelimiter/RateLimiterConfig.java", "added": 16, "deleted": 2}
+    ],
+    "test_files": ["resilience4j-ratelimiter/src/test/java/io/github/resilience4j/ratelimiter/RateLimiterConfigTest.java"],
+    "regression_test_class": "io.github.resilience4j.ratelimiter.RateLimiterConfigTest",
+    "regression_test_method": "buildTimeoutDurationIsNotWithinLimits",
+    "test_method_new_at_C": true,
+    "test_flags": "none (JUnit 4 ExpectedException rule + hamcrest ThrowableCauseMatcher)",
+    "description": "RateLimiterConfig accepted timeout and limit-refresh-period durations too large to represent in nanoseconds, so the overflow showed up later as an ArithmeticException during rate limiting instead of when the configuration was built.",
+    "stratum": "negative_near_miss",
+    "defect_class": "missing range validation (Duration to nanos overflow)",
+    "why_not_type_fit": "C-1 stored any non-null Duration. C also calls toNanos() inside a new validateDurationWithinRange helper that rethrows on overflow. The overflow is a range property of a Duration that already has the right role and unit. The only possible qualifier source would be the new helper's return, blessed by fiat, since its body returns its unqualified parameter. For limitRefreshPeriod the helper's result is discarded, so even that tag would not reach the stored value.",
+    "tempting_lattice": "@NanosRepresentable vs @Unchecked on the Duration config fields. Without a trusted source, C-1 and C both store an unqualified value. Making C pass while C-1 fails needs a single-use 'validated by the new helper' tag.",
+    "risk_notes": "Outside the 2026 window and the oldest candidate: the parent is in the Gradle 7.4.2 era with Java 11 source level and JUnit 4. The subject says 'added validation', so it is borderline feature vs fix; the commit message calls it a fix for Issue #1701. A trusted-validator qualifier could be argued as general (F4), so this is the weakest near-miss."
+  },
+  {
+    "proposed_id": "resilience4j-retry-async-retry-event",
+    "commit_hash": "302df7553749e71081b26b73cdb3b52fd0817eda",
+    "parent_hash": "c18ed1f8facb68d0b67a21d5d52bd16a12039942",
+    "parent_date": "2023-06-29",
+    "subject": "Issue #1761: Async retry doesn't emit event bugfix (#1986)",
+    "subproject": "resilience4j-retry",
+    "production_files": [
+      {"path": "resilience4j-retry/src/main/java/io/github/resilience4j/retry/internal/RetryImpl.java", "added": 3, "deleted": 1}
+    ],
+    "test_files": ["resilience4j-retry/src/test/java/io/github/resilience4j/retry/internal/EventPublisherTest.java"],
+    "regression_test_class": "io.github.resilience4j.retry.internal.EventPublisherTest",
+    "regression_test_method": "asyncShouldReturnAfterThreeAttempts",
+    "test_method_new_at_C": true,
+    "test_flags": "none (JUnit 4); uses a real ScheduledThreadPoolExecutor(1) with 1 ms waits and an RxJava2 TestSubscriber, low flake risk",
+    "description": "An asynchronous Retry configured with retryOnResult did not publish RETRY events for the attempts it retried; only the final ERROR event was emitted.",
+    "stratum": "negative_obvious",
+    "defect_class": "omitted event publication",
+    "why_not_type_fit": "The fix inserts a publishRetryEvent(...) call before returning the interval, which is the same value in both versions. A missing side-effecting call creates no assignment, argument or return whose qualifier could differ between C-1 and C.",
+    "tempting_lattice": "",
+    "risk_notes": "Outside the 2026 window: the parent is in the Gradle 7.4.2 / Java 17 era with JUnit 4. The event assertions run after result.get() and depend on the event being published before the promise completes, which holds at C."
+  },
+  {
+    "proposed_id": "resilience4j-retry-async-predicate-throws",
+    "commit_hash": "a662dad254fd310c88de980f357d815f8650ef88",
+    "parent_hash": "5d794b9fcdab505f37b410bf851fa316b5cb6751",
+    "parent_date": "2024-10-03",
+    "subject": "Fix: CompletionStage does not complete on user supplied predicate failures (#2209)",
+    "subproject": "resilience4j-retry",
+    "production_files": [
+      {"path": "resilience4j-retry/src/main/java/io/github/resilience4j/retry/Retry.java", "added": 10, "deleted": 6}
+    ],
+    "test_files": ["resilience4j-retry/src/test/java/io/github/resilience4j/retry/internal/CompletionStageRetryTest.java"],
+    "regression_test_class": "io.github.resilience4j.retry.internal.CompletionStageRetryTest",
+    "regression_test_method": "shouldCompleteExceptionallyWhenRetryOnExPredicateThrows",
+    "test_method_new_at_C": true,
+    "test_flags": "timing: at C-1 the test fails only after awaitResult's 5 s timeout because the promise never completes; fast at C",
+    "description": "If a user-supplied retry predicate threw an exception during an asynchronous Retry, the CompletionStage returned by the decorated supplier never completed.",
+    "stratum": "negative_obvious",
+    "defect_class": "missing exception handling in async callback",
+    "why_not_type_fit": "The fix wraps the whenComplete callback body in try/catch and completes the promise exceptionally. Exception flow and future completion are control flow, not values crossing an assignment, argument or return with a different qualifier.",
+    "tempting_lattice": "",
+    "risk_notes": "Outside the 2026 window: the parent is in the Gradle 7.4.2 / Java 17 era with JUnit 4. The C-1 failure is a timeout (the TimeoutException cause fails the isInstanceOf(RuntimeException) check), so triage on C-1 takes about 5 s more."
+  },
+  {
+    "proposed_id": "resilience4j-core-duplicate-event-consumer",
+    "commit_hash": "e701693ca4198f354f884c15dd46a92df6dfa9a6",
+    "parent_hash": "6c47dfbd440bfc62fe6f3ad3ce4ed683bf6a7de6",
+    "parent_date": "2023-12-13",
+    "subject": "Avoid to add  duplicate consumer (#2074)",
+    "subproject": "resilience4j-core",
+    "production_files": [
+      {"path": "resilience4j-core/src/main/java/io/github/resilience4j/core/EventProcessor.java", "added": 6, "deleted": 5}
+    ],
+    "test_files": ["resilience4j-core/src/test/java/io/github/resilience4j/core/EventProcessorTest.java"],
+    "regression_test_class": "io.github.resilience4j.core.EventProcessorTest",
+    "regression_test_method": "testRegisterOnEventConsumer",
+    "test_method_new_at_C": false,
+    "test_flags": "none (JUnit 4); modified test (expected sizes and counts changed from 2 to 1); sibling testRegisterConsumer modified the same way",
+    "description": "Registering the same event consumer twice on an EventProcessor stored it twice, so it received every event twice.",
+    "stratum": "negative_obvious",
+    "defect_class": "duplicate registration (wrong collection semantics)",
+    "why_not_type_fit": "The defect is that a List accepts duplicates. Uniqueness of elements is not a qualifier property, and adding the same consumer is an identical pseudo-assignment in both versions.",
+    "tempting_lattice": "",
+    "risk_notes": "Outside the 2026 window: the parent is in the Gradle 7.4.2 / Java 17 era with JUnit 4. The test method is modified, not new, and the previous test explicitly asserted the duplicate behavior, so this is borderline intended-behavior change. The upstream fix changes field types from List to Set, which the repair stage may not do. A same-type alternative (addIfAbsent or a contains check) passes the test."
+  },
+  {
+    "proposed_id": "resilience4j-retry-interval-function-override",
+    "commit_hash": "27b21ffc0ca51eccb7da49215c53dc9feb24f1ce",
+    "parent_hash": "2ceed9563c661ef30bb0ef893d6c539acc5e6b48",
+    "parent_date": "2024-07-26",
+    "subject": "fix 2097 (#2193)",
+    "subproject": "resilience4j-retry",
+    "production_files": [
+      {"path": "resilience4j-retry/src/main/java/io/github/resilience4j/retry/RetryConfig.java", "added": 3, "deleted": 1}
+    ],
+    "test_files": ["resilience4j-retry/src/test/java/io/github/resilience4j/retry/RetryConfigBuilderTest.java"],
+    "regression_test_class": "io.github.resilience4j.retry.RetryConfigBuilderTest",
+    "regression_test_method": "intervalFunctionClearIntervalBiFunction",
+    "test_method_new_at_C": true,
+    "test_flags": "none (JUnit 4); sibling new test intervalBiFunctionClearIntervalFunction",
+    "description": "Configuring both an interval function and an interval bi-function on RetryConfig.Builder (including through waitDuration followed by intervalFunction) made build() throw IllegalStateException instead of using the last setting.",
+    "stratum": "negative_obvious",
+    "defect_class": "builder configuration logic (mutually exclusive setters)",
+    "why_not_type_fit": "The fix makes each interval setter clear the other field and routes waitDuration through the bi-function setter. The failing behavior is a `!= null && != null` check in build(). Comparisons are not checked, and nullness typing can only make C look worse, since C adds null assignments to the @Nullable builder fields.",
+    "tempting_lattice": "",
+    "risk_notes": "Outside the 2026 window: the parent is in the Gradle 7.4.2 / Java 17 era with JUnit 4. The C-1 behavior was explicitly asserted by intervalFunctionUsedWithIntervalBiFunctionShouldFail, which is replaced at C, so this is borderline design change vs defect. The new method name does not exist at C-1."
+  }
+]

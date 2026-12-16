@@ -1,0 +1,63 @@
+diff --git a/src/test/java/net/sf/jsqlparser/util/deparser/ExpressionContextRegressionTest.java b/src/test/java/net/sf/jsqlparser/util/deparser/ExpressionContextRegressionTest.java
+new file mode 100644
+index 00000000..00000000
+--- /dev/null
++++ b/src/test/java/net/sf/jsqlparser/util/deparser/ExpressionContextRegressionTest.java
+@@ -0,0 +1,57 @@
++/*-
++ * #%L
++ * JSQLParser library
++ * %%
++ * Copyright (C) 2004 - 2026 JSQLParser
++ * %%
++ * Dual licensed under GNU LGPL 2.1 or Apache License 2.0
++ * #L%
++ */
++package net.sf.jsqlparser.util.deparser;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertSame;
++
++import java.util.ArrayList;
++import java.util.List;
++import net.sf.jsqlparser.expression.Expression;
++import net.sf.jsqlparser.expression.LongValue;
++import net.sf.jsqlparser.parser.CCJSqlParserUtil;
++import org.junit.jupiter.params.ParameterizedTest;
++import org.junit.jupiter.params.provider.ValueSource;
++
++class ExpressionContextRegressionTest {
++    @ParameterizedTest
++    @ValueSource(strings = {"7 + 8 * 9", "COALESCE(7, ABS(8 + 9))",
++            "CASE WHEN 7 < 8 AND 9 <> 10 THEN 11 ELSE 12 END",
++            "(7, 8, 9)", "7 IN (8, 9)", "7 BETWEEN 8 AND 9",
++            "7 / 8 - 9 % 10", "7 || 8", "7 & 8 | 9 ^ 10",
++            "sum(7) FILTER (WHERE 8 > 9) OVER (PARTITION BY 10 ORDER BY 11)",
++            "array_agg(7 ORDER BY 8 LIMIT 9)"})
++    void preservesCallerContextThroughNestedExpressions(String sql) throws Exception {
++        Object context = new Object();
++        List<Long> seen = new ArrayList<>();
++        StringBuilder output = new StringBuilder();
++        ExpressionDeParser visitor = visitor(output, seen, context);
++        Expression expression = CCJSqlParserUtil.parseExpression(sql);
++        expression.accept(visitor, context);
++        assertFalse(seen.isEmpty());
++        assertEquals(expression.toString(), output.toString());
++        assertEquals(output.toString(),
++                CCJSqlParserUtil.parseExpression(output.toString()).toString());
++    }
++
++    private static ExpressionDeParser visitor(StringBuilder out, List<Long> seen, Object expected) {
++        ExpressionDeParser visitor = new ExpressionDeParser() {
++            @Override
++            public <S> StringBuilder visit(LongValue value, S context) {
++                assertSame(expected, context);
++                seen.add(value.getValue());
++                return getBuilder().append(value.getValue());
++            }
++        };
++        visitor.setBuilder(out);
++        return visitor;
++    }
++}

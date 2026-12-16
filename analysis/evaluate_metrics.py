@@ -113,16 +113,23 @@ def main() -> int:
     step_cols = columns(connection, "step_trajectories")
     view_cols = columns(connection, "v_step_summaries")
     reasoning_col = "reasoning_tokens" if "reasoning_tokens" in invocation_cols else "0"
+    cache_read_col = "cache_read_tokens" if "cache_read_tokens" in invocation_cols else "0"
+    cache_write_col = "cache_write_tokens" if "cache_write_tokens" in invocation_cols else "0"
     unmetered_col = "unmetered_steps" if "unmetered_steps" in step_cols else "0"
-    if "total_reasoning_tokens" in view_cols:
-        step_reasoning = "vs.total_reasoning_tokens"
-    elif reasoning_col == "reasoning_tokens":
-        step_reasoning = (
-            "(SELECT COALESCE(SUM(llm.reasoning_tokens), 0) FROM llm_invocations llm "
-            "WHERE llm.step_id = st.step_id)"
-        )
-    else:
-        step_reasoning = "0"
+
+    def step_token_expr(view_col: str, inv_col: str) -> str:
+        if view_col in view_cols:
+            return f"vs.{view_col}"
+        if inv_col in invocation_cols:
+            return (
+                f"(SELECT COALESCE(SUM(llm.{inv_col}), 0) FROM llm_invocations llm "
+                "WHERE llm.step_id = st.step_id)"
+            )
+        return "0"
+
+    step_reasoning = step_token_expr("total_reasoning_tokens", "reasoning_tokens")
+    step_cache_read = step_token_expr("total_cache_read_tokens", "cache_read_tokens")
+    step_cache_write = step_token_expr("total_cache_write_tokens", "cache_write_tokens")
     unmetered_select = (
         "COALESCE(st.unmetered_steps, 0) AS unmetered_steps"
         if unmetered_col == "unmetered_steps"
@@ -217,6 +224,8 @@ def main() -> int:
                vs.total_prompt_tokens AS prompt_tokens,
                vs.total_completion_tokens AS completion_tokens,
                {step_reasoning} AS reasoning_tokens,
+               {step_cache_read} AS cache_read_tokens,
+               {step_cache_write} AS cache_write_tokens,
                vs.total_tokens,
                {unmetered_select},
                vs.checker_invocations, vs.test_invocations
@@ -224,8 +233,8 @@ def main() -> int:
         LEFT JOIN step_trajectories st ON st.step_id = vs.step_id
         ORDER BY vs.run_id, vs.step_number, vs.attempt_number
     """))
-    print("  reasoning_tokens are included in total_tokens; unmetered_steps counts agent steps")
-    print("  that consumed provider calls but reported no token usage (0 tokens != free).")
+    print("  reasoning_tokens and cache_read/cache_write_tokens are included in total_tokens;")
+    print("  unmetered_steps counts agent steps that consumed provider calls but reported no token usage (0 tokens != free).")
 
     section("Token totals")
     totals = query(connection, f"""
@@ -233,11 +242,13 @@ def main() -> int:
                COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
                COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
                COALESCE(SUM({reasoning_col}), 0) AS reasoning_tokens,
+               COALESCE(SUM({cache_read_col}), 0) AS cache_read_tokens,
+               COALESCE(SUM({cache_write_col}), 0) AS cache_write_tokens,
                COALESCE(SUM(total_tokens), 0) AS total_tokens
         FROM llm_invocations
     """)
     print_table(totals)
-    print("  total_tokens = prompt + completion + reasoning (reasoning is not double-counted).")
+    print("  total_tokens = prompt + completion + reasoning + cache_read + cache_write (none double-counted).")
     print()
     print("  By stage (includes triage calls that have no step_id):")
     print_table(query(connection, f"""
@@ -245,6 +256,8 @@ def main() -> int:
                COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
                COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
                COALESCE(SUM({reasoning_col}), 0) AS reasoning_tokens,
+               COALESCE(SUM({cache_read_col}), 0) AS cache_read_tokens,
+               COALESCE(SUM({cache_write_col}), 0) AS cache_write_tokens,
                COALESCE(SUM(total_tokens), 0) AS total_tokens
         FROM llm_invocations
         GROUP BY stage

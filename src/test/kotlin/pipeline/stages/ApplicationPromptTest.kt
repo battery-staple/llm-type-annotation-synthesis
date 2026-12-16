@@ -509,14 +509,32 @@ class ApplicationPromptTest {
     @Test
     fun `checker self-check states the budget and contract argument rules`() {
         val prompt = render(false)
+        val normalized = prompt.replace(Regex("\\s+"), " ")
         assertTrue(prompt.contains("## Checker self-check"), prompt)
         assertTrue(prompt.contains("./run-checker.sh"), prompt)
         assertTrue(prompt.contains("budget-limited to 20"), prompt)
         assertTrue(prompt.contains("`#1`, `#2`"), prompt)
         assertTrue(prompt.contains("this.field"), prompt)
         assertTrue(prompt.contains("proof obligation, not a cast"), prompt)
-        assertTrue(prompt.contains("every path that returns the stated result"), prompt)
+        assertTrue(normalized.contains("every path that returns the stated result"), prompt)
         assertFalse(prompt.contains("{{"), "every placeholder must be replaced")
+
+        // Fix #2: result/#result is invalid in CF contracts; @EnsuresQualifierIf is only on boolean-returning methods.
+        assertFalse(
+            normalized.contains("result is valid only in a non-void method's postcondition"),
+            prompt,
+        )
+        assertTrue(normalized.contains("`result`/`#result` is NOT a valid Checker Framework contract expression"), prompt)
+        assertTrue(normalized.contains("place the type-use annotation directly on the method's return type"), prompt)
+        assertTrue(normalized.contains("`@EnsuresQualifierIf` is valid ONLY on `boolean`-returning methods"), prompt)
+
+        // Fix #6: flow/type errors are expected and required; only malformed/syntax/override errors must be fixed.
+        assertTrue(normalized.contains("Flow/type errors"), prompt)
+        assertTrue(normalized.contains("expected and required"), prompt)
+        assertTrue(normalized.contains("NEVER remove or weaken annotations"), prompt)
+        assertTrue(normalized.contains("pass with 0 errors"), prompt)
+        assertTrue(normalized.contains("malformed-declaration / syntax / override-compatibility errors"), prompt)
+        assertTrue(normalized.contains("contracts.conditional.postcondition.returntype"), prompt)
 
         assertTrue(
             PromptTemplates.load("application.md").contains("{{max_checker_invocations}}"),

@@ -50,11 +50,11 @@ guardrails:
 model:
   # The pipeline seeds its isolated OpenCode DB with the global account and
   # credential rows, so opencode-go/* routes resolve normally.
-  default: "opencode-go/hy4-flash"
-  triage: "opencode-go/hy4-flash"
-  synthesis: "opencode-go/hy4-flash"
-  application: "opencode-go/hy4-flash"
-  repair: "opencode-go/hy4-flash"
+  default: "commandcode/deepseek/deepseek-v4.1-flash"
+  triage: "commandcode/deepseek/deepseek-v4.1-flash"
+  synthesis: "commandcode/deepseek/deepseek-v4.1-flash"
+  application: "commandcode/deepseek/deepseek-v4.1-flash"
+  repair: "commandcode/deepseek/deepseek-v4.1-flash"
 
 agent:
   # Experiment profile: these are overrides of the code defaults (25/20/50).
@@ -132,6 +132,10 @@ repair:
   # absent from clean C-1 (annotations already in C-1 stay frozen).
   declaration_annotations: "application_added"
   internet_access: false
+  # Replace sensitive annotation arguments, quoted found/required values and
+  # literal comparison arguments in repair diagnostics (and filter the repair
+  # agent's run-checker.sh output). Set false to show raw checker output.
+  redact_diagnostics: true
   # Feedback turns per repair execution. The effective bound is
   # min(retry_turns, agent.max_checker_invocations).
   retry_turns: 2
@@ -178,7 +182,7 @@ execution:
   # The only hosts agent containers can reach (HTTPS, through a proxy on an
   # internal network), unless repair.internet_access is true. opencode-go
   # models are served by opencode.ai.
-  agent_egress_hosts: ["opencode.ai"]
+  agent_egress_hosts: ["opencode.ai", "api.commandcode.ai", "commandcode.ai"]
 
 verification:
   scope: "full_suite"

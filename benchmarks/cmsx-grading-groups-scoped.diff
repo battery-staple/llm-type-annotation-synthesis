@@ -1,0 +1,130 @@
+diff --git a/test/cms/www/action/actions/GradeMultipleActionAssignmentGroupTest.java b/test/cms/www/action/actions/GradeMultipleActionAssignmentGroupTest.java
+new file mode 100644
+index 000000000..5f4af5143
+--- /dev/null
++++ b/test/cms/www/action/actions/GradeMultipleActionAssignmentGroupTest.java
+@@ -0,0 +1,124 @@
++package cms.www.action.actions;
++
++import cms.auth.Principal;
++import cms.constants.JspURL;
++import cms.constants.RequestParam;
++import cms.constants.SessionAttr;
++import cms.controller.persistence.CMSXEntityManager;
++import cms.model.Assignment;
++import cms.model.CMSXRoot;
++import cms.model.Course;
++import cms.model.Group;
++import cms.model.PrivilegeLevel;
++import cms.model.Semester;
++import cms.util.TestDatabase;
++import cms.util.TestTxnRunner;
++import cms.util.TestUserFactory;
++import cms.www.action.ActionResult;
++import cms.www.xml.XMLBuilder;
++import jakarta.servlet.http.HttpServletRequest;
++import jakarta.servlet.http.HttpServletResponse;
++import jakarta.servlet.http.HttpSession;
++import org.junit.Rule;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.junit.runners.JUnit4;
++import org.w3c.dom.Document;
++
++import java.lang.reflect.Proxy;
++import java.util.Collections;
++import java.util.Date;
++import java.util.HashMap;
++import java.util.Map;
++
++import static cms.util.PersistenceHelper.createTestPrincipal;
++import static com.google.common.truth.Truth.assertThat;
++
++/** A grading page request must only act on groups belonging to the requested assignment. */
++@RunWith(JUnit4.class)
++public class GradeMultipleActionAssignmentGroupTest {
++    @Rule public TestDatabase testdb = new TestDatabase();
++
++    private final TestTxnRunner runner = new TestTxnRunner();
++
++    @Test
++    public void execute_groupSelectedFromAnotherAssignment_doesNotUseThatGroup() {
++        TestUserFactory users = TestUserFactory.create(runner);
++
++        Course course = runner.run(em -> {
++            Semester semester = Semester.create(em, Semester.Term.Spring, 2020);
++            return Course.newBuilder()
++                    .semester(semester)
++                    .name("Intro to Testing")
++                    .description("Learn to test")
++                    .code("TEST 2110")
++                    .displayedCode("TEST 2110")
++                    .build(em);
++        });
++        Assignment requested = runner.run(em -> Assignment.newBuilder()
++                .name("Assignment 1").nameShort("A1").description("First assignment")
++                .course(course).dueDate(new Date()).status(Assignment.AssignStatus.Open).build(em));
++        Assignment other = runner.run(em -> Assignment.newBuilder()
++                .name("Assignment 2").nameShort("A2").description("Other assignment")
++                .course(course).dueDate(new Date()).status(Assignment.AssignStatus.Open).build(em));
++        Group foreignGroup = runner.run(em -> Group.create(em, other, 1));
++
++        Principal principal = runner.run(em -> createTestPrincipal(em, users.builder()
++                .withNetid("stf123").withFirstName("Sam").withLastName("Staff")
++                .addCourse(course, PrivilegeLevel.GRADES)
++                .build(em)));
++
++        Map<String, String[]> params = new HashMap<>();
++        params.put(RequestParam.Grading.GRADEGROUP + foreignGroup.id, new String[]{"on"});
++        Map<String, String> singleParams = new HashMap<>();
++        singleParams.put(RequestParam.Assignment.ID, String.valueOf(requested.id));
++        singleParams.put(RequestParam.Grading.CURRENTGRADEGROUP, String.valueOf(foreignGroup.id));
++        singleParams.put(RequestParam.Grading.GRADEGROUPACTION,
++                RequestParam.Grading.SingleGroupGradingAction.NEXT);
++
++        HttpServletRequest request = (HttpServletRequest) Proxy.newProxyInstance(
++                HttpServletRequest.class.getClassLoader(),
++                new Class<?>[]{HttpServletRequest.class},
++                (proxy, method, args) -> {
++                    if (method.getName().equals("getParameterMap")) return params;
++                    if (method.getName().equals("getParameter")) return singleParams.get(args[0]);
++                    return defaultValue(method.getReturnType());
++                });
++        HttpServletResponse response = (HttpServletResponse) Proxy.newProxyInstance(
++                HttpServletResponse.class.getClassLoader(),
++                new Class<?>[]{HttpServletResponse.class},
++                (proxy, method, args) -> defaultValue(method.getReturnType()));
++        HttpSession session = (HttpSession) Proxy.newProxyInstance(
++                HttpSession.class.getClassLoader(),
++                new Class<?>[]{HttpSession.class},
++                (proxy, method, args) -> {
++                    if (method.getName().equals("getAttribute")
++                            && SessionAttr.ALLGRADEGROUPS.equals(args[0])) {
++                        return null;
++                    }
++                    return defaultValue(method.getReturnType());
++                });
++
++        ActionResult result = runner.run((CMSXEntityManager em) -> {
++            XMLBuilder xmlBuilder = new XMLBuilder(new CMSXRoot(em), null) {
++                @Override
++                public Document buildGradeAssignPage(Principal p, Assignment assign) {
++                    return null;
++                }
++            };
++            return new GradeMultipleAction().execute(
++                    request, response, Collections.emptyList(), session, principal,
++                    xmlBuilder, new CMSXRoot(em), null);
++        });
++
++        assertThat(result.getBuildURL()).isEqualTo(JspURL.GRADEASSIGN);
++    }
++
++    private static Object defaultValue(Class<?> type) {
++        if (type == boolean.class) return false;
++        if (type == byte.class || type == short.class || type == int.class || type == long.class) return 0;
++        if (type == float.class || type == double.class) return 0.0;
++        if (type == char.class) return '\0';
++        return null;
++    }
++}

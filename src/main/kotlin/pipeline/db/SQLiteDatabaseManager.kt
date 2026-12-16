@@ -206,11 +206,20 @@ class SQLiteDatabaseManager(
             var columnsAdded = false
 
             val llmColumns = tableColumns("llm_invocations")
-            if (llmColumns.isNotEmpty() && "reasoning_tokens" !in llmColumns) {
-                connection.createStatement().use { statement ->
-                    statement.execute("ALTER TABLE llm_invocations ADD COLUMN reasoning_tokens INTEGER NOT NULL DEFAULT 0")
+            if (llmColumns.isNotEmpty()) {
+                for (column in listOf("reasoning_tokens", "cache_read_tokens", "cache_write_tokens")) {
+                    if (column !in llmColumns) {
+                        connection.createStatement().use { statement ->
+                            statement.execute("ALTER TABLE llm_invocations ADD COLUMN $column INTEGER NOT NULL DEFAULT 0")
+                        }
+                        columnsAdded = true
+                    }
                 }
-                columnsAdded = true
+                if ("subagent_session_id" !in llmColumns) {
+                    connection.createStatement().use { statement ->
+                        statement.execute("ALTER TABLE llm_invocations ADD COLUMN subagent_session_id TEXT")
+                    }
+                }
             }
 
             val stepColumns = tableColumns("step_trajectories")
@@ -233,12 +242,12 @@ class SQLiteDatabaseManager(
                     "SELECT sql FROM sqlite_master WHERE type='view' AND name='v_step_summaries'"
                 ).use { rs -> if (rs.next()) rs.getString(1) else null }
             }
-            // The current view exposes both new aggregates. A database opened by
-            // an intermediate migration can already have the table columns and a
-            // view carrying only `total_reasoning_tokens`, so require both here;
-            // otherwise that stale view would never be rebuilt.
+            // The current view exposes all token aggregates and unmetered_steps;
+            // require every one here so intermediate views are also rebuilt.
             val viewIsStale = viewSql == null ||
                 "total_reasoning_tokens" !in viewSql ||
+                "total_cache_read_tokens" !in viewSql ||
+                "total_cache_write_tokens" !in viewSql ||
                 "unmetered_steps" !in viewSql
             if (columnsAdded || viewIsStale) {
                 connection.createStatement().use { statement ->

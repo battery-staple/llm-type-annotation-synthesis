@@ -57,23 +57,8 @@ class CheckerQualsArgumentProvider implements org.gradle.process.CommandLineArgu
     }
 }
 
-// The checker's own flags (-processor, -Xmaxerrs, guardrail options). A provider,
-// not options.compilerArgs: projects may assign an immutable list to compilerArgs
-// in withType(JavaCompile) (RoaringBitmap assigns a Kotlin listOf), and a provider
-// survives a later reassignment while still being an @Input of the task.
-class CheckerArgumentsProvider implements org.gradle.process.CommandLineArgumentProvider {
-    @org.gradle.api.tasks.Input
-    List<String> checkerArgs
-
-    @Override
-    Iterable<String> asArguments() {
-        return checkerArgs
-    }
-}
-
 // Harness-owned library boundary stubs. CF_ASTUBS is a File.pathSeparator-separated
 // list of paths supplied by the harness; agents never see or edit these files.
-// A provider is required because CheckerCompileSanitizer drops -Astubs from compilerArgs.
 class CheckerStubsArgumentProvider implements org.gradle.process.CommandLineArgumentProvider {
     @org.gradle.api.tasks.Input
     String astubs
@@ -205,24 +190,18 @@ class ModuleReadsArgumentProvider implements org.gradle.process.CommandLineArgum
     }
 }
 
-// Gives checkerPass exactly the checker's compiler configuration.
+// Gives checkerPassCached exactly the checker's compiler configuration.
 //
-// Projects configure every JavaCompile task through withType(JavaCompile), and
-// checkerPass is one. Inherited flags change what the checker reports: -Werror
-// turns "No processor claimed any of these annotations" into a failure that
-// prints no file-level errors, -Xlint adds warnings, Error Prone adds a compiler
-// plugin, -proc:none disables the checker, and -Xmaxerrs truncates diagnostics.
-// Only flags that decide whether the sources compile at all are kept (allowlist);
-// everything else is dropped. Unknown flags are dropped too: a missing flag makes
-// the compile fail visibly, while an unknown kept flag could silently change the
+// Projects configure every JavaCompile task through withType(JavaCompile).
+// Inherited flags change what the checker reports: -Werror turns "No processor
+// claimed any of these annotations" into a failure that prints no file-level
+// errors, -Xlint adds warnings, Error Prone adds a compiler plugin, -proc:none
+// disables the checker, and -Xmaxerrs truncates diagnostics. Only flags that
+// decide whether the sources compile at all are kept (allowlist); everything
+// else is dropped. Unknown flags are dropped too: a missing flag makes the
+// compile fail visibly, while an unknown kept flag could silently change the
 // diagnostics.
-//
-// Placement: it must run after every other configuration of the task, including
-// doFirst actions a project adds (which can append -proc:none at execution
-// time). After the task graph is ready, install() inserts it directly before
-// the task's compile action, behind every doFirst. If that action cannot be
-// identified, it falls back to running first.
-class CheckerCompileSanitizer implements org.gradle.api.Action<org.gradle.api.Task> {
+class CheckerCompileSanitizer {
     // Flags whose value is the next argument.
     static final Set<String> KEEP_WITH_VALUE = [
         '--release', '--add-exports', '--add-modules', '--limit-modules', '-encoding',
@@ -244,12 +223,6 @@ class CheckerCompileSanitizer implements org.gradle.api.Action<org.gradle.api.Ta
         '--source-path', '-source', '--source', '-target', '--target', '-profile',
         '--default-module-for-created-files'
     ] as Set
-
-    List<String> forkJvmArgs
-
-    String forkMaxHeap
-
-    org.gradle.api.file.FileCollection processorPath
 
     static List<String> keepCompileSemantics(List<String> args) {
         def kept = []
@@ -275,69 +248,323 @@ class CheckerCompileSanitizer implements org.gradle.api.Action<org.gradle.api.Ta
         return kept
     }
 
-    @Override
-    void execute(org.gradle.api.Task task) {
-        def compile = (org.gradle.api.tasks.compile.JavaCompile) task
-        def ours = { it instanceof CheckerQualsArgumentProvider ||
-                     it instanceof CheckerArgumentsProvider ||
-                     it instanceof CheckerStubsArgumentProvider }
-        // Arguments from the project's own providers pass through the same
-        // allowlist as compilerArgs: an --add-exports from a provider is kept,
-        // and Error Prone's -Xplugin:ErrorProne is dropped. A provider that
-        // fails is dropped.
-        def provided = compile.options.compilerArgumentProviders.findAll { !ours(it) }.collectMany { provider ->
+    static boolean isHarnessProvider(Object it) {
+        return it instanceof ModuleReadsArgumentProvider ||
+               it instanceof CheckerQualsArgumentProvider ||
+               it instanceof CheckerStubsArgumentProvider
+    }
+}
+
+class CheckerJavac {
+    static File javaHome(Project project) {
+        def compileTask = project.tasks.findByName('compileJava')
+        if (compileTask != null) {
             try {
-                provider.asArguments().collect { it.toString() }
-            } catch (Exception ignored) {
-                []
-            }
-        }
-        // New lists throughout: the project may have assigned immutable ones.
-        def inherited = compile.options.compilerArgs.collect { it.toString() }
-        compile.options.compilerArgs = new ArrayList<String>(
-            keepCompileSemantics(inherited) + keepCompileSemantics(provided))
-        // (The provider list itself is Gradle's own; CompileOptions has no setter for it.)
-        compile.options.compilerArgumentProviders.retainAll { ours(it) }
-        // The checker needs the javac internals exported to its fork, whatever the
-        // project set for its own compile forks.
-        def jvm = (compile.options.forkOptions.jvmArgs ?: []).collect { it.toString() }
-        compile.options.forkOptions.jvmArgs = new ArrayList<String>(jvm.findAll { !(it in forkJvmArgs) } + forkJvmArgs)
-        compile.options.forkOptions.memoryMaximumSize = forkMaxHeap
-        def errorprone = compile.options.extensions.findByName('errorprone')
-        if (errorprone != null) {
+                def forkHome = compileTask.options.forkOptions.javaHome
+                if (forkHome != null) return forkHome
+            } catch (Exception ignored) {}
             try {
-                errorprone.enabled = false
-            } catch (Exception ignored) {
-                // Older plugin versions; their provider was removed above.
-            }
+                def compiler = compileTask.javaCompiler.getOrNull()
+                if (compiler != null) {
+                    def install = compiler.metadata.installationPath
+                    File dir = null
+                    if (install != null) {
+                        try {
+                            dir = install.asFile
+                        } catch (Exception ignored) {
+                            try {
+                                def resolved = install.getOrNull()
+                                if (resolved != null) dir = resolved.asFile
+                            } catch (Exception ignored2) {}
+                        }
+                    }
+                    if (dir != null && dir.isDirectory()) return dir
+                }
+            } catch (Throwable ignored) {}
         }
-        compile.options.annotationProcessorPath = processorPath
+        def runtimeHome = System.getProperty('java.home')
+        if (runtimeHome != null && !runtimeHome.trim().isEmpty()) return new File(runtimeHome)
+        def env = System.getenv('JAVA_HOME')
+        if (env != null && !env.trim().isEmpty()) return new File(env)
+        return new File(System.getProperty('java.home'))
     }
 
-    static final String EXTRA_PROPERTY = 'lltasCheckerCompileSanitizer'
-
-    private static boolean isClosureAction(Object action) {
-        def name = action instanceof org.gradle.api.Describable ? action.displayName : ''
-        return name ==~ /Execute do(First|Last) \{\} action/
+    static String executablePath(Project project) {
+        def bin = new File(javaHome(project), 'bin/javac')
+        return bin.isFile() ? bin.absolutePath : 'javac'
     }
 
-    /** Inserts the sanitizer directly before the compile action of [task]. */
-    static void install(org.gradle.api.Task task) {
-        if (!(task instanceof org.gradle.api.plugins.ExtensionAware)) return
-        def extra = task.extensions.extraProperties
-        if (!extra.has(EXTRA_PROPERTY)) return
-        def sanitizer = extra.get(EXTRA_PROPERTY)
-        def index = task.actions.findIndexOf { !isClosureAction(it) }
-        if (index >= 0) {
-            task.actions.add(index, sanitizer)
-        } else {
-            task.doFirst(sanitizer)
+    static String version(Project project) {
+        def exe = executablePath(project)
+        try {
+            def pb = new ProcessBuilder([exe, '-version'])
+            pb.redirectErrorStream(true)
+            def p = pb.start()
+            def out = p.inputStream.getText('UTF-8').trim()
+            p.waitFor()
+            return out
+        } catch (Exception e) {
+            return 'unknown'
         }
     }
 }
 
-gradle.taskGraph.whenReady { graph ->
-    graph.allTasks.each { CheckerCompileSanitizer.install(it) }
+// Source-generator JavaExec tasks such as Agrona's generatePrimitiveSpecialisations
+// often declare generated outputs without inputs, so Gradle marks them UP-TO-DATE
+// and reuses stale sources after a generator source edit. Recognize only generator
+// tasks: those named generate* or whose outputs land in generated source dirs.
+class SourceGeneratorTasks {
+    static boolean isGenerator(org.gradle.api.tasks.JavaExec task, Iterable<File> generatedSourceDirs) {
+        if (task.name.toLowerCase(java.util.Locale.ROOT).startsWith('generate')) return true
+        return task.outputs.files.files.any { File output ->
+            def outputPath = output.canonicalPath
+            if (isGeneratedSourcePath(outputPath)) return true
+            return generatedSourceDirs.any { File dir ->
+                def dirPath = dir.canonicalPath
+                outputPath == dirPath || outputPath.startsWith(dirPath + File.separator)
+            }
+        }
+    }
+
+    static boolean isGeneratedSourcePath(String path) {
+        def segments = path.replace('\\', '/').toLowerCase(java.util.Locale.ROOT).split('/')
+        return segments.any { segment ->
+            segment == 'generated' || segment == 'generated-src' ||
+                segment == 'generated-sources' || segment == 'generatedsrc' ||
+                segment == 'gensrc'
+        }
+    }
+}
+
+@org.gradle.api.tasks.CacheableTask
+abstract class CheckerCachedTask extends org.gradle.api.DefaultTask {
+    @org.gradle.api.tasks.InputFiles
+    @org.gradle.api.tasks.PathSensitive(org.gradle.api.tasks.PathSensitivity.RELATIVE)
+    org.gradle.api.file.FileCollection sources
+
+    @org.gradle.api.tasks.CompileClasspath
+    org.gradle.api.file.FileCollection classpath
+
+    @org.gradle.api.tasks.Classpath
+    org.gradle.api.file.FileCollection processorClasspath
+
+    @org.gradle.api.tasks.InputFiles
+    @org.gradle.api.tasks.PathSensitive(org.gradle.api.tasks.PathSensitivity.NONE)
+    org.gradle.api.file.FileCollection stubFiles
+
+    @org.gradle.api.tasks.Input
+    org.gradle.api.provider.Provider<String> stubSignature
+
+    @org.gradle.api.tasks.Internal
+    List<File> orderedStubFiles
+
+    @org.gradle.api.tasks.Input
+    String sourceCompatLevel
+
+    @org.gradle.api.tasks.Input
+    String targetCompatLevel
+
+    @org.gradle.api.tasks.Input
+    String processorClass
+
+    @org.gradle.api.tasks.Input
+    org.gradle.api.provider.Provider<List<String>> qualsArgs
+
+    @org.gradle.api.tasks.Input
+    List<String> guardrailArgs
+
+    @org.gradle.api.tasks.Input
+    String onlyDefsPattern
+
+    @org.gradle.api.tasks.Input
+    String forkMaxHeapSize
+
+    @org.gradle.api.tasks.Input
+    List<String> forkJvmArgsList
+
+    @org.gradle.api.tasks.Input
+    org.gradle.api.provider.Provider<String> javacExecutable
+
+    @org.gradle.api.tasks.Input
+    org.gradle.api.provider.Provider<String> javacVersion
+
+    @org.gradle.api.tasks.Input
+    org.gradle.api.provider.Provider<List<String>> inheritedCompileArgs
+
+    @org.gradle.api.tasks.Internal
+    File projectDir
+
+    @org.gradle.api.tasks.Internal
+    File workspaceRoot
+
+    @org.gradle.api.tasks.Internal
+    org.gradle.api.provider.Provider<Boolean> requiresFreshCompile
+
+    @org.gradle.api.tasks.OutputFile
+    abstract org.gradle.api.file.RegularFileProperty getDiagnosticsFile()
+
+    @org.gradle.api.tasks.OutputFile
+    abstract org.gradle.api.file.RegularFileProperty getExitCodeFile()
+
+    static String quoteArg(String arg) {
+        if (arg.isEmpty() || arg.any { it == ' ' || it == '\t' || it == '"' || it == '\\' || it == '#' }) {
+            return '"' + arg.replace('\\', '\\\\').replace('"', '\\"') + '"'
+        }
+        return arg
+    }
+
+    static String normalizeOutput(String output, File root) {
+        def normalized = output
+        def roots = [root.canonicalPath, root.absolutePath].unique()
+        roots.each { prefix ->
+            if (prefix != null && prefix.length() > 1) {
+                normalized = normalized.replace(prefix + File.separator, '')
+            }
+        }
+        return normalized
+    }
+
+    static boolean hasSourceDiagnostic(String output) {
+        return (output =~ /(?m)^[^\r\n]+\.java:\d+:\s*(?:error|warning):/).find()
+    }
+
+    static boolean isInfrastructureFailure(int exitCode, String output) {
+        if (exitCode != 0 && exitCode != 1) return true
+        def marker = /OutOfMemoryError|There is insufficient memory|Killed|A fatal error has been detected|Exception in thread|TypeSystemError|BugInCF|The Checker Framework crashed|\bUserError\b|directSuperMap/
+        if ((output =~ marker).find()) return true
+        if (exitCode == 1 && !hasSourceDiagnostic(output)) return true
+        return false
+    }
+
+    List<File> checkerSources() {
+        return sources.files.findAll { it.isFile() && it.name.endsWith('.java') }
+            .sort { it.absolutePath }
+    }
+
+    List<String> stubFlags() {
+        def files = (orderedStubFiles ?: []).findAll { it.exists() }
+        if (files.isEmpty()) files = stubFiles.files.findAll { it.exists() }.sort { it.name }
+        if (files.isEmpty()) return []
+        return ["-Astubs=${files.collect { it.absolutePath }.join(File.pathSeparator)}".toString()]
+    }
+
+    List<String> javacArguments() {
+        def sourceList = checkerSources().collect { it.absolutePath }
+        if (sourceList.isEmpty()) return []
+
+        def cpStr = classpath.files.findAll { it.exists() }.collect { it.absolutePath }.join(File.pathSeparator)
+        def ppStr = processorClasspath.files.findAll { it.exists() }.collect { it.absolutePath }.join(File.pathSeparator)
+
+        def javacArgs = []
+        javacArgs.addAll(inheritedCompileArgs.getOrElse([]))
+        if (!javacArgs.any { it == '--release' || it.startsWith('--release=') }) {
+            javacArgs += ['-source', sourceCompatLevel, '-target', targetCompatLevel]
+        }
+        if (!cpStr.isEmpty()) {
+            javacArgs += ['-classpath', cpStr]
+        }
+        javacArgs += ['-sourcepath', '']
+        if (!ppStr.isEmpty()) {
+            javacArgs += ['-processorpath', ppStr]
+        }
+        javacArgs += [
+            '-proc:only',
+            '-processor', processorClass,
+            '-Xmaxerrs', '10000',
+            '-Xmaxwarns', '10000'
+        ]
+        javacArgs.addAll(qualsArgs.getOrElse([]))
+        javacArgs.addAll(guardrailArgs ?: [])
+        javacArgs.addAll(stubFlags())
+        javacArgs.addAll(sourceList)
+        return javacArgs
+    }
+
+    List<String> jvmFlags() {
+        return forkJvmArgsList.collect { "-J${it}".toString() } + ["-J-Xmx${forkMaxHeapSize}".toString()]
+    }
+
+    String sourcePathForManifest(File file) {
+        def root = workspaceRoot.canonicalFile.toPath()
+        def path = file.canonicalFile.toPath()
+        if (path.startsWith(root)) return root.relativize(path).toString().replace(File.separator, '/')
+        return file.absolutePath
+    }
+
+    void writeJavacArtifacts() {
+        def cacheDir = diagnosticsFile.get().asFile.parentFile
+        cacheDir.mkdirs()
+        def args = javacArguments()
+        def argsFile = new File(cacheDir, 'javac.args')
+        argsFile.setText(args.isEmpty() ? '' : args.collect { quoteArg(it) }.join('\n') + '\n', 'UTF-8')
+
+        def jvmFile = new File(cacheDir, 'javac.jvm-args')
+        jvmFile.setText(jvmFlags().join('\n') + '\n', 'UTF-8')
+
+        new File(cacheDir, 'javac.bin').setText(javacExecutable.get() + '\n', 'UTF-8')
+        new File(cacheDir, 'javac.workdir').setText(projectDir.canonicalPath + '\n', 'UTF-8')
+        new File(cacheDir, 'workspace.txt').setText(workspaceRoot.canonicalPath + '\n', 'UTF-8')
+
+        def sourceLines = checkerSources().collect { sourcePathForManifest(it) }
+        new File(cacheDir, 'sources.txt').setText(
+            sourceLines.isEmpty() ? '' : sourceLines.join('\n') + '\n', 'UTF-8')
+
+        def fresh = true
+        try {
+            fresh = requiresFreshCompile.getOrElse(true)
+        } catch (Exception ignored) {
+            fresh = true
+        }
+        new File(cacheDir, 'fastpath-fresh.txt').setText((fresh ? '1' : '0') + '\n', 'UTF-8')
+        def stamp = new File(cacheDir, 'javac.stamp')
+        stamp.setText(String.valueOf(System.currentTimeMillis()) + '\n', 'UTF-8')
+        stamp.setLastModified(System.currentTimeMillis())
+    }
+
+    @org.gradle.api.tasks.TaskAction
+    void runChecker() {
+        def diagOut = diagnosticsFile.get().asFile
+        def codeOut = exitCodeFile.get().asFile
+        diagOut.parentFile.mkdirs()
+
+        def javacArgs = javacArguments()
+        if (javacArgs.isEmpty()) {
+            diagOut.setText('', 'UTF-8')
+            codeOut.setText('0', 'UTF-8')
+            return
+        }
+
+        def tempArgs = File.createTempFile('checker-args-', '.txt', diagOut.parentFile)
+        try {
+            tempArgs.setText(javacArgs.collect { CheckerCachedTask.quoteArg(it) }.join('\n') + '\n', 'UTF-8')
+            def executable = javacExecutable.get()
+            def cmd = [executable]
+            cmd.addAll(jvmFlags())
+            cmd.add("@${tempArgs.absolutePath}".toString())
+            if (onlyDefsPattern != null && !onlyDefsPattern.trim().isEmpty()) {
+                cmd.add("-AonlyDefs=${onlyDefsPattern.trim()}".toString())
+            }
+
+            def pb = new ProcessBuilder(cmd)
+            pb.directory(projectDir)
+            pb.redirectErrorStream(true)
+            def proc = pb.start()
+            def output = proc.inputStream.getText('UTF-8')
+            def exitCode = proc.waitFor()
+
+            if (isInfrastructureFailure(exitCode, output)) {
+                diagOut.delete()
+                codeOut.delete()
+                throw new org.gradle.api.GradleException(
+                    "checkerPassCached failed before producing checker diagnostics (exit=${exitCode}):\n${output.take(8000)}")
+            }
+
+            diagOut.setText(normalizeOutput(output, workspaceRoot), 'UTF-8')
+            codeOut.setText(String.valueOf(exitCode), 'UTF-8')
+        } finally {
+            tempArgs.delete()
+        }
+    }
 }
 
 // beforeProject, not allprojects: an init-script allprojects block, even an empty
@@ -395,7 +622,7 @@ gradle.beforeProject { project ->
 
             def javacPackages = ['api', 'code', 'comp', 'file', 'main', 'model',
                                  'parser', 'processing', 'tree', 'util', 'jvm']
-            def jvmArgs = []
+            def jvmArgs = ['-XX:TieredStopAtLevel=1']
             javacPackages.each { pkg ->
                 jvmArgs += "--add-exports=jdk.compiler/com.sun.tools.javac.${pkg}=ALL-UNNAMED".toString()
                 jvmArgs += "--add-opens=jdk.compiler/com.sun.tools.javac.${pkg}=ALL-UNNAMED".toString()
@@ -409,76 +636,134 @@ gradle.beforeProject { project ->
             def extraFiles = project.files(extraJars)
             def harnessJars = [checkerQualJar, customQualJar] + extraJars
 
+            def forkMaxHeap = optional(project, 'CF_FORK_MAX_HEAP', '4g')
+            def onlyDefs = optional(project, 'CF_ONLY_DEFS', '')
+            def processorPath = project.files(checkerJar, customQualJar)
             def main = project.sourceSets.main
-            project.tasks.register('checkerPass', JavaCompile) {
-                // checkerPass alone compiles in classpath mode: module boundaries do
-                // not affect type checking, and its output is discarded. The project's
-                // own compile keeps module-info.java (see ModuleReadsArgumentProvider).
-                source = main.allJava.matching { exclude '**/module-info.java' }
+
+            def qualsProvider = new CheckerQualsArgumentProvider(checkerCategory: checkerCategory, quals: quals)
+            def stubsProvider = new CheckerStubsArgumentProvider(astubs: astubs)
+            def javacExecutableProvider = project.provider { CheckerJavac.executablePath(project) }
+            def javacVersionProvider = project.provider { CheckerJavac.version(project) }
+            def stubSignatureProvider = project.provider {
+                def digest = java.security.MessageDigest.getInstance('SHA-256')
+                def paths = stubsProvider.stubPaths
+                digest.update((paths.size().toString() + '|').getBytes('UTF-8'))
+                paths.each { path ->
+                    def file = new File(path)
+                    if (file.isFile()) digest.update(file.bytes)
+                    else digest.update('missing'.getBytes('UTF-8'))
+                    digest.update((byte) 0)
+                }
+                return digest.digest().collect { String.format('%02x', it & 0xff) }.join()
+            }
+
+            // Cacheable task that runs Checker Framework via forked javac (-proc:only)
+            // and caches only relocatable results: relative-path diagnostics and exit
+            // code. Worktree-local fast-path files are regenerated by checkerPass on
+            // every invocation, including FROM-CACHE and UP-TO-DATE hits.
+            def checkerPassCached = project.tasks.register('checkerPassCached', CheckerCachedTask) {
+                dependsOn project.tasks.named('compileJava')
+                sources = main.allJava.matching { exclude '**/module-info.java' }
                 // `main.output` makes classes produced by the project's own
                 // annotation processors (for example AutoValue's generated
                 // `AutoValue_*` subclasses) and static weaving available to the
                 // post-pass. Without it, recompiling `main.allJava` with only
                 // the checker processor fails on sources that reference
-                // generated types. The task therefore also depends on the
-                // normal compile, which runs those processors.
+                // generated types.
                 classpath = project.files(main.output, main.compileClasspath, checkerQualJar, customQualJar, extraFiles)
-                dependsOn project.tasks.named('compileJava')
-                destinationDirectory.set(project.layout.buildDirectory.dir('checker-classes'))
-                // The harness harvests diagnostics from stdout, so this task must
-                // execute on every invocation: a FROM-CACHE or UP-TO-DATE
-                // checkerPass prints no diagnostics and would look like a clean
-                // run. Only checkerPass is uncacheable; its compileJava
-                // dependency can still restore FROM-CACHE.
+                processorClasspath = processorPath
+                stubFiles = project.files(stubsProvider.stubFiles)
+                orderedStubFiles = stubsProvider.stubPaths.collect { new File(it) }
+                stubSignature = stubSignatureProvider
+                sourceCompatLevel = sourceCompat
+                targetCompatLevel = targetCompat
+                processorClass = processorName
+                qualsArgs = project.provider { qualsProvider.asArguments().collect { it.toString() } }
+                guardrailArgs = (guardrailsMode == 'strict')
+                    ? ['-AignoreRawTypeArguments=false', '-AinvariantArrays', '-AcheckPurityAnnotations', '-Alint=cast:unsafe']
+                    : []
+                onlyDefsPattern = onlyDefs
+                forkMaxHeapSize = forkMaxHeap
+                forkJvmArgsList = new ArrayList<String>(jvmArgs)
+                javacExecutable = javacExecutableProvider
+                javacVersion = javacVersionProvider
+                projectDir = project.projectDir
+                workspaceRoot = project.rootProject.projectDir
+                requiresFreshCompile = project.provider {
+                    def compileTask = project.tasks.findByName('compileJava')
+                    if (!(compileTask instanceof org.gradle.api.tasks.compile.JavaCompile)) return false
+                    def sourceDirs = main.java.srcDirs.collect { it.canonicalPath }
+                    def generated = main.allJava.files
+                        .findAll { it.isFile() && it.name.endsWith('.java') && it.name != 'module-info.java' }
+                        .any { f ->
+                            def sourcePath = f.canonicalPath
+                            !sourceDirs.any { root ->
+                                sourcePath == root || sourcePath.startsWith(root + File.separator)
+                            }
+                        }
+                    def annotationProcessorConf = project.configurations.findByName('annotationProcessor')
+                    def declaresProcessor = annotationProcessorConf != null &&
+                        !annotationProcessorConf.dependencies.isEmpty()
+                    def apPath = compileTask.options.annotationProcessorPath
+                    def hasProcessorPath = apPath != null && !apPath.files.isEmpty()
+                    return generated || declaresProcessor || hasProcessorPath
+                }
+                inheritedCompileArgs = project.provider {
+                    def compileTask = project.tasks.findByName('compileJava')
+                    if (!(compileTask instanceof org.gradle.api.tasks.compile.JavaCompile)) return []
+                    def inherited = compileTask.options.compilerArgs.collect { it.toString() }
+                    def provided = compileTask.options.compilerArgumentProviders
+                        .findAll { p -> !CheckerCompileSanitizer.isHarnessProvider(p) }
+                        .collectMany { p ->
+                            try { p.asArguments().collect { it.toString() } } catch (Exception ignored) { [] }
+                        }
+                    CheckerCompileSanitizer.keepCompileSemantics(inherited) +
+                        CheckerCompileSanitizer.keepCompileSemantics(provided)
+                }
+                diagnosticsFile.set(project.layout.buildDirectory.file('checker-cache/diagnostics.txt'))
+                exitCodeFile.set(project.layout.buildDirectory.file('checker-cache/exit-code.txt'))
+            }
+
+            // Thin uncached wrapper task: regenerates worktree-local javac args and
+            // metadata for the fast path, replays diagnostics from checkerPassCached
+            // (including on FROM-CACHE/UP-TO-DATE hits), and fails when exit code != 0.
+            project.tasks.register('checkerPass') {
+                dependsOn checkerPassCached
                 outputs.cacheIf { false }
                 outputs.upToDateWhen { false }
-                sourceCompatibility = sourceCompat
-                targetCompatibility = targetCompat
-                options.fork = true
-                // Keep every jar (checker-qual, qualifiers) and main.output on the plain
-                // classpath even if a module-info.class sits in the build outputs, and
-                // give javac no source path through which it could rediscover the
-                // excluded descriptor.
-                modularity.inferModulePath.set(false)
-                options.sourcepath = project.files()
-                // Gradle's forked compiler worker defaults to a 512m heap, which the
-                // Checker Framework exhausts on large or generated sources (e.g. a JavaCC
-                // parser). Override with CF_FORK_MAX_HEAP.
-                def forkMaxHeap = optional(project, 'CF_FORK_MAX_HEAP', '4g')
-                options.forkOptions.memoryMaximumSize = forkMaxHeap
-                options.forkOptions.jvmArgs = new ArrayList<String>(jvmArgs)
-                def processorPath = project.files(checkerJar, customQualJar)
-                options.annotationProcessorPath = processorPath
-
-                // Do not add -Aonelinemsg or -AshowPrefixInWarningMessages here. They are
-                // version-specific Checker Framework options and cause "unrecognized option"
-                // failures on some pinned releases; enable them only after verifying the
-                // exact checker version used by the harness.
-                def checkerArgs = [
-                    '-processor', processorName,
-                    '-Xmaxerrs', '10000',
-                    '-Xmaxwarns', '10000'
-                ]
-                options.compilerArgumentProviders.add(
-                    new CheckerQualsArgumentProvider(checkerCategory: checkerCategory, quals: quals))
-                if (guardrailsMode == 'strict') {
-                    checkerArgs.addAll([
-                        '-AignoreRawTypeArguments=false',
-                        '-AinvariantArrays',
-                        '-AcheckPurityAnnotations',
-                        '-Alint=cast:unsafe'
-                    ])
+                outputs.files(
+                    project.layout.buildDirectory.file('checker-cache/javac.args'),
+                    project.layout.buildDirectory.file('checker-cache/javac.jvm-args'),
+                    project.layout.buildDirectory.file('checker-cache/javac.bin'),
+                    project.layout.buildDirectory.file('checker-cache/javac.workdir'),
+                    project.layout.buildDirectory.file('checker-cache/workspace.txt'),
+                    project.layout.buildDirectory.file('checker-cache/sources.txt'),
+                    project.layout.buildDirectory.file('checker-cache/fastpath-fresh.txt'),
+                    project.layout.buildDirectory.file('checker-cache/javac.stamp')
+                )
+                doLast {
+                    def cached = checkerPassCached.get()
+                    cached.writeJavacArtifacts()
+                    def diag = cached.diagnosticsFile.get().asFile
+                    if (diag.isFile()) {
+                        def text = diag.getText('UTF-8')
+                        if (!text.isEmpty()) {
+                            System.err.print(text)
+                            if (!text.endsWith('\n')) System.err.println()
+                        }
+                    }
+                    def codeFile = cached.exitCodeFile.get().asFile
+                    def code = codeFile.isFile() ? codeFile.getText('UTF-8').trim().toInteger() : 1
+                    if (code != 0) {
+                        throw new GradleException("checkerPass failed with exit code ${code}")
+                    }
                 }
-                options.compilerArgumentProviders.add(new CheckerArgumentsProvider(checkerArgs: checkerArgs))
-                options.compilerArgumentProviders.add(new CheckerStubsArgumentProvider(astubs: astubs))
-                extensions.extraProperties.set(CheckerCompileSanitizer.EXTRA_PROPERTY, new CheckerCompileSanitizer(
-                    forkJvmArgs: jvmArgs, forkMaxHeap: forkMaxHeap, processorPath: processorPath))
             }
 
             // Every other compile task whose sources declare a module reads the
             // harness jars; tasks without a descriptor get no extra arguments.
             project.tasks.withType(JavaCompile).configureEach { compileTask ->
-                if (compileTask.name == 'checkerPass') return
                 compileTask.options.compilerArgumentProviders.add(new ModuleReadsArgumentProvider(
                     sources: compileTask.source,
                     inferModulePath: compileTask.modularity.inferModulePath,
@@ -492,9 +777,30 @@ gradle.beforeProject { project ->
             // annotation method 'value()' in type 'SubtypeOf'", which -Werror builds
             // turn into a failure. The processor is never attached to normal
             // compileJava/test tasks; only the dedicated checkerPass above runs it.
-            project.sourceSets.main.compileClasspath += project.files(checkerQualJar, customQualJar, extraFiles)
-            project.sourceSets.test.compileClasspath += project.files(checkerQualJar, customQualJar, extraFiles)
-            project.sourceSets.test.runtimeClasspath += project.files(checkerQualJar, customQualJar, extraFiles)
+            // Configure every source set (not only main/test) so extra source sets
+            // such as generated sources also resolve qualifier imports.
+            project.sourceSets.configureEach { ss ->
+                ss.compileClasspath += project.files(checkerQualJar, customQualJar, extraFiles)
+                ss.runtimeClasspath += project.files(checkerQualJar, customQualJar, extraFiles)
+            }
+
+            // Source-generator JavaExec tasks such as Agrona's
+            // generatePrimitiveSpecialisations declare generated outputs but no
+            // inputs, so Gradle leaves stale generated sources after a main source
+            // edit. Wire the main source set into generator tasks only, preserving
+            // UP-TO-DATE behavior for everything else.
+            def mainSourceSet = project.sourceSets.findByName('main')
+            if (mainSourceSet != null) {
+                def generatedSourceDirs = project.sourceSets
+                    .findAll { it.name != 'main' }
+                    .collectMany { it.java.srcDirs }
+                project.tasks.withType(org.gradle.api.tasks.JavaExec).configureEach { execTask ->
+                    if (!SourceGeneratorTasks.isGenerator(execTask, generatedSourceDirs)) return
+                    execTask.inputs.files(mainSourceSet.allSource.minus(execTask.outputs.files))
+                        .withPathSensitivity(org.gradle.api.tasks.PathSensitivity.RELATIVE)
+                        .withPropertyName('harnessMainSources')
+                }
+            }
 
             // Tests receive the checker/custom qualifier classes but never the processor.
             project.tasks.withType(Test).configureEach { testTask ->

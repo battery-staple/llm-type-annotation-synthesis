@@ -283,9 +283,14 @@ class CoroutineOpenCodeRunner(
                     cumPrompt += usage?.promptTokens ?: 0
                     cumCompletion += usage?.completionTokens ?: 0
                     val elapsed = (System.nanoTime() - startedNanos) / 1_000_000_000L
+                    val cacheSuffix = if ((usage?.cacheReadTokens ?: 0) > 0 || (usage?.cacheWriteTokens ?: 0) > 0) {
+                        " cache_r=${usage?.cacheReadTokens ?: 0} cache_w=${usage?.cacheWriteTokens ?: 0}"
+                    } else {
+                        ""
+                    }
                     log.info {
                         "agent[$agentRole] turn $turnIndex/$maxSteps done tools=$toolsThisTurn " +
-                            "tokens in=${usage?.promptTokens ?: 0} out=${usage?.completionTokens ?: 0} " +
+                            "tokens in=${usage?.promptTokens ?: 0} out=${usage?.completionTokens ?: 0}$cacheSuffix " +
                             "(cum in=$cumPrompt out=$cumCompletion) elapsed=${elapsed / 60}m${"%02d".format(elapsed % 60)}s"
                     }
                 }
@@ -441,6 +446,10 @@ class CoroutineOpenCodeRunner(
                             insertReasoningEvent(transcript, event)
                             runCatching { onEvent?.invoke(event) }
                         }
+                    OpenCodeDb.readChildSessions(databaseFile, sessionIds).forEach { childEvent ->
+                        transcript.add(childEvent)
+                        runCatching { onEvent?.invoke(childEvent) }
+                    }
                 } else {
                     if (databaseFile != null && sessionIds.isEmpty()) {
                         log.warn { "OpenCode stream did not expose a session ID; cannot associate persisted reasoning with this run" }
@@ -477,7 +486,9 @@ class CoroutineOpenCodeRunner(
             runCatching { onEvent?.invoke(event) }
         }
         val meteredSteps = transcript.count {
-            it.eventType == AgentEventType.STEP_FINISH && it.tokenUsage != null
+            it.eventType == AgentEventType.STEP_FINISH &&
+                it.subagentSessionId == null &&
+                it.tokenUsage != null
         }
         val unmeteredSteps = (stepsCounted - meteredSteps).coerceAtLeast(0)
         AgentRunResult(
@@ -615,30 +626,9 @@ class CoroutineOpenCodeRunner(
         return events
     }
 
-    private fun parseTokenUsage(part: JsonObject?): TokenUsage? {
-        val tokens = part?.get("tokens") as? JsonObject ?: return null
-        val prompt = tokens["input"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 0
-        val completion = tokens["output"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 0
-        // `tokens.total` ordinarily covers prompt + completion only; reasoning
-        // is reported separately and must be added to the real spend.
-        val baseTotal = tokens["total"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: (prompt + completion)
-        val reasoning =
-            tokens["reasoning"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
-                ?: part["reasoning_tokens"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
-                ?: 0
-        return TokenUsage(
-            promptTokens = prompt,
-            completionTokens = completion,
-            totalTokens = baseTotal + reasoning,
-            reasoningTokens = reasoning
-        )
-    }
+    private fun parseTokenUsage(part: JsonObject?): TokenUsage? = OpenCodeDb.parseTokenUsage(part)
 
-    private fun parseReasoningTokens(part: JsonObject?): Int? {
-        val tokens = part?.get("tokens") as? JsonObject
-        return tokens?.get("reasoning")?.jsonPrimitive?.contentOrNull?.toIntOrNull()
-            ?: part?.get("reasoning_tokens")?.jsonPrimitive?.contentOrNull?.toIntOrNull()
-    }
+    private fun parseReasoningTokens(part: JsonObject?): Int? = OpenCodeDb.parseReasoningTokens(part)
 
     private fun lineMetadata(line: String): OpenCodeLineMetadata {
         val element = runCatching { json.parseToJsonElement(line) as? JsonObject }.getOrNull()
@@ -674,12 +664,7 @@ class CoroutineOpenCodeRunner(
         transcript.add(insertAt, event)
     }
 
-    private fun primitiveOrText(element: JsonElement): String =
-        when (element) {
-            is kotlinx.serialization.json.JsonPrimitive ->
-                if (element.isString) element.contentOrNull ?: element.toString() else element.toString()
-            else -> element.toString()
-        }
+    private fun primitiveOrText(element: JsonElement): String = OpenCodeDb.primitiveOrText(element)
 
     /** Best-effort removal of a throwaway pipeline DB and its SQLite sidecars. */
     private fun deleteIsolatedDb(path: String) {

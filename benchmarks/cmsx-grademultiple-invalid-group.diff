@@ -1,0 +1,107 @@
+diff --git a/test/cms/www/action/actions/GradeMultipleActionInvalidGroupTest.java b/test/cms/www/action/actions/GradeMultipleActionInvalidGroupTest.java
+new file mode 100644
+index 000000000..3a9bd131b
+--- /dev/null
++++ b/test/cms/www/action/actions/GradeMultipleActionInvalidGroupTest.java
+@@ -0,0 +1,101 @@
++package cms.www.action.actions;
++
++import cms.auth.Principal;
++import cms.constants.JspURL;
++import cms.constants.RequestParam;
++import cms.constants.SessionAttr;
++import cms.model.Assignment;
++import cms.model.CMSXRoot;
++import cms.model.Course;
++import cms.model.Group;
++import cms.model.PrivilegeLevel;
++import cms.model.Problem;
++import cms.model.Semester;
++import cms.util.PersistenceHelper;
++import cms.util.TestDatabaseExtension;
++import cms.util.TestRequestPropertiesExtension;
++import cms.util.TestSystemPropertiesExtension;
++import cms.util.TestTxnRunner;
++import cms.util.TestUserFactory;
++import cms.www.TransactionHandler;
++import cms.www.action.ActionResult;
++import cms.www.xml.XMLBuilder;
++import jakarta.servlet.http.HttpServletRequest;
++import jakarta.servlet.http.HttpServletResponse;
++import jakarta.servlet.http.HttpSession;
++import org.junit.jupiter.api.BeforeEach;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.extension.ExtendWith;
++import org.mockito.Mock;
++import org.mockito.MockitoAnnotations;
++
++import java.util.Date;
++import java.util.List;
++import java.util.Map;
++
++import static cms.util.PersistenceHelper.createTestPrincipal;
++import static cms.util.PersistenceHelper.getEm;
++import static com.google.common.truth.Truth.assertThat;
++import static org.mockito.Mockito.when;
++
++/** Grading one group at a time must reject a current group that was never selected. */
++@ExtendWith({TestDatabaseExtension.class, TestRequestPropertiesExtension.class, TestSystemPropertiesExtension.class})
++public class GradeMultipleActionInvalidGroupTest {
++    private final TestTxnRunner runner = new TestTxnRunner();
++    private CMSXRoot database;
++    private XMLBuilder xmlBuilder;
++    private TransactionHandler transactions;
++    private Course course;
++    private Assignment assignment;
++    private Problem problem;
++    private Principal graderPrincipal;
++
++    @Mock private HttpServletRequest request;
++    @Mock private HttpServletResponse response;
++    @Mock private HttpSession session;
++
++    @BeforeEach
++    public void setUp() throws Exception {
++        MockitoAnnotations.openMocks(this);
++        database = new CMSXRoot(getEm());
++        xmlBuilder = new XMLBuilder(database);
++        transactions = runner.run(PersistenceHelper::createTxnHandler);
++        TestUserFactory users = TestUserFactory.create(runner);
++
++        Semester semester = runner.run(em -> Semester.create(em, Semester.Term.Spring, 2020));
++        course = runner.run(em -> new Course.Builder()
++                .semester(semester).name("Intro to Testing").description("Intro to Testing")
++                .code("TEST 2110").displayedCode("TEST 2110").build(em));
++        assignment = runner.run(em -> Assignment.newBuilder()
++                .name("Assignment 1").nameShort("A1").description("Assignment 1")
++                .course(course).dueDate(new Date()).status(Assignment.AssignStatus.Open).build(em));
++        problem = runner.run(em -> Problem.create(
++                em, assignment, assignment.getName(), assignment.getMaxScore(),
++                Problem.MULTIPLE_CHOICE, 0, null));
++        graderPrincipal = runner.run(em -> createTestPrincipal(users.builder()
++                .withNetid("jef762").withFirstName("Jeff").withLastName("Furton")
++                .addCourse(course, PrivilegeLevel.GRADES).build(em)));
++    }
++
++    @Test
++    public void execute_currentGroupNotAmongSelectedGroups_isForbidden() {
++        Group selected = runner.run(em -> Group.create(em, assignment, 1));
++        Group unchosen = runner.run(em -> Group.create(em, assignment, 2));
++
++        when(request.getParameter(RequestParam.Assignment.ID))
++                .thenReturn(String.valueOf(assignment.id));
++        when(request.getParameterMap()).thenReturn(
++                Map.of(RequestParam.Grading.GRADEGROUP + selected.id, new String[]{"on"}));
++        when(request.getParameter(RequestParam.Grading.CURRENTGRADEGROUP))
++                .thenReturn(String.valueOf(unchosen.id));
++        when(request.getParameter(RequestParam.Grading.GRADEGROUPACTION))
++                .thenReturn(RequestParam.Grading.SingleGroupGradingAction.NEXT);
++
++        ActionResult result = runner.run(em -> new GradeMultipleAction().execute(
++                request, response, List.of(), session, graderPrincipal, xmlBuilder,
++                database, transactions));
++
++        assertThat(result).isInstanceOf(ActionResult.BuildJSP.class);
++        assertThat(result.getBuildURL()).isEqualTo(JspURL.FORBIDDEN);
++    }
++}

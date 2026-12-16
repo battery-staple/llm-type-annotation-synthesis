@@ -39,6 +39,8 @@ class BenchmarkManifestTest {
                         default_branch: trunk
                         build:
                           compile_task: buildJava
+                          excluded_tests:
+                            - com.example.BrokenTest.templatizeBodyFile
                     """.trimIndent()
                 )
             )
@@ -50,7 +52,14 @@ class BenchmarkManifestTest {
             assertEquals("trunk", entry.defaultBranch)
             assertEquals("buildJava", entry.build.compileTask)
             assertEquals("test", entry.build.testTask)
-            assertEquals(BuildSection().copy(compileTask = "buildJava"), entry.build)
+            assertEquals(listOf("com.example.BrokenTest.templatizeBodyFile"), entry.build.excludedTests)
+            assertEquals(
+                BuildSection().copy(
+                    compileTask = "buildJava",
+                    excludedTests = listOf("com.example.BrokenTest.templatizeBodyFile"),
+                ),
+                entry.build
+            )
         } finally {
             dir.deleteRecursively()
         }

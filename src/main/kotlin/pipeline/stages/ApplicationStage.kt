@@ -62,6 +62,7 @@ private val logger = KotlinLogging.logger {}
 class ApplicationStage(
     private val agentRunner: AgentRunner,
     private val buildRunner: BuildRunner,
+    private val startupRetryConfig: AgentStartupRetryConfig = AgentStartupRetryConfig(),
 ) : PipelineStage<ApplicationInput, AnnotatedRepo> {
 
     override val stageName: StageName = StageName.APPLICATION
@@ -93,6 +94,7 @@ class ApplicationStage(
         } else {
             mapOf("test_view_redactions_sha" to redactions.fingerprint())
         }
+        val preCheckerCompileTasks = ctx.build.preCheckerCompileTasks
         val configSlice = buildStageRetryConfig(ctx) + mapOf(
             "model_application" to ctx.config.model.applicationModel,
             "agent_steps_application" to ctx.config.agent.steps.application,
@@ -123,6 +125,14 @@ class ApplicationStage(
             emptyMap()
         } else {
             mapOf("coverage_gate" to coverageMode.name.lowercase())
+        } + if (ctx.build.excludedTests.isNotEmpty()) {
+            mapOf("excluded_tests" to ctx.build.excludedTests)
+        } else {
+            emptyMap()
+        } + if (preCheckerCompileTasks.isNotEmpty()) {
+            mapOf("pre_checker_compile_tasks" to preCheckerCompileTasks)
+        } else {
+            emptyMap()
         }
         return CacheKeys.compute(ctx, stageName, stageInput, emptyList(), configSlice, template, includeSampleIdentity = !isDeterministic)
     }
@@ -245,27 +255,39 @@ class ApplicationStage(
             } else {
                 basePrompt + "\n\n## Feedback from previous attempt (the tree was reset to clean C-1; re-apply annotations from scratch):\n$feedback"
             }
-            val runResult = agentRunner.runAgent(
-                effectivePrompt,
-                workspace,
-                "application-agent",
-                ctx.config.model.applicationModel,
-                ctx.config.agent.steps.application,
-                timeoutSeconds,
-                ctx.sampleIndex.toLong(),
-                ctx.sampleTemperature,
-                emptyMap(),
+            val startupOutcome = runAgentWithStartupRetry(
+                ctx = ctx,
+                stage = StageName.APPLICATION,
+                agentRunner = agentRunner,
+                prompt = effectivePrompt,
+                cwd = workspace,
+                agentRole = "application-agent",
+                model = ctx.config.model.applicationModel,
+                maxSteps = ctx.config.agent.steps.application,
+                timeoutSeconds = timeoutSeconds,
+                seed = ctx.sampleIndex.toLong(),
+                temperature = ctx.sampleTemperature,
+                environment = emptyMap(),
+                retryConfig = startupRetryConfig,
             )
+            val runResult = startupOutcome.result
             stepsTaken += runResult.stepsCounted
-            state.unmeteredSteps += runResult.unmeteredSteps
-            fullTranscript += runResult.transcript
-            agentStartupFailure(runResult)?.let { failure ->
+            state.unmeteredSteps += startupOutcome.unmeteredSteps
+            fullTranscript += startupOutcome.transcript
+            startupOutcome.startupFailure?.let { failure ->
                 DiscardedAttemptRecorder.record(
                     ctx, StageName.APPLICATION, attempt, attemptStartedMs, effectivePrompt,
-                    runResult.transcript, runResult, ctx.config.agent.steps.application,
+                    startupOutcome.transcript, runResult, ctx.config.agent.steps.application,
                     DiscardCheck.OTHER, failure,
                     patchOmittedReason = "agent failed to start; no edits were produced",
                 )
+                if (startupOutcome.transientExhausted) {
+                    return StageResult.TransientFailure(
+                        RuntimeException(failure),
+                        stepsTaken,
+                        fullTranscript.toList(),
+                    )
+                }
                 throw StageHaltException(failure)
             }
             try {
@@ -372,7 +394,16 @@ class ApplicationStage(
                 redactedSnapshots = prepareWorkspace(worktree, workspace, lattice, ctx, agentRunner.layout, redactions)
                 continue
             }
-            val tests = metrics.tests("pre-existing suite", worktree, null, lattice.toCheckerConfig())
+            val rawTests = metrics.tests("pre-existing suite", worktree, null, lattice.toCheckerConfig())
+            val tests = resolvePreExistingSuiteWithFlakeRetry(
+                ctx = ctx,
+                metrics = metrics,
+                worktree = worktree,
+                checker = lattice.toCheckerConfig(),
+                initial = rawTests,
+                stageLabel = "application",
+                isExcluded = { isTestExcludedByConfig(it, ctx.build.excludedTests) },
+            )
             val runId = TelemetryIds.id()
             state.testRun = TestRunRecord(
                 runId,
@@ -410,7 +441,8 @@ class ApplicationStage(
                     outcome.failureMessage,
                 )
             }
-            if (tests.success && tests.outcomes.any { it.status == TestStatus.FAILED || it.status == TestStatus.ERROR }) {
+            val failingTests = tests.outcomes.filter { it.status == TestStatus.FAILED || it.status == TestStatus.ERROR }
+            if (!tests.timedOut && !tests.compileFailed && failingTests.isNotEmpty()) {
                 val haltMessage = "existing tests fail on annotated tree"
                 DiscardedAttemptRecorder.record(
                     ctx, StageName.APPLICATION, attempt, attemptStartedMs, effectivePrompt,
@@ -419,11 +451,10 @@ class ApplicationStage(
                     patch = DiscardedAttemptRecorder.patchOrNull(worktree),
                     diagnostics = buildString {
                         append(tests.output)
-                        tests.outcomes.filter { it.status == TestStatus.FAILED || it.status == TestStatus.ERROR }
-                            .forEach { outcome ->
-                                append("\n${outcome.testClass.value}.${outcome.testMethod}: ")
-                                append(outcome.failureMessage ?: outcome.status)
-                            }
+                        failingTests.forEach { outcome ->
+                            append("\n${outcome.testClass.value}.${outcome.testMethod}: ")
+                            append(outcome.failureMessage ?: outcome.status)
+                        }
                     },
                 )
                 throw StageHaltException(haltMessage)
@@ -873,6 +904,7 @@ internal fun coverageTargetsJson(targets: List<CoverageTarget>): JsonArray =
                 put("type", JsonPrimitive(target.typeName))
                 put("member", JsonPrimitive(target.memberName))
                 put("parameter_count", JsonPrimitive(target.parameterCount))
+                put("parameter_types", JsonArray(target.parameterTypes.map { JsonPrimitive(it) }))
             }
         }
     )
@@ -946,34 +978,36 @@ internal fun prepareWorkspace(
 }
 
 /**
- * Compile helper for the application agent. It compiles production and test
- * sources through the harness init script, so the qualifier jar and
- * checker-qual are on the classpath exactly as in the harness compile. It never
- * runs the checker or the tests: placement steering through checker output is
- * the ablation measured by `prompt.tell_non_triviality_error`, so the checker is
- * exposed separately and budget-limited through `run-checker.sh` for
- * self-validation only.
+ * Compile helper shared by the application and repair agents. It compiles the
+ * requested Gradle tasks through the harness init script, so the qualifier jar
+ * and checker-qual are on the classpath exactly as in the harness compile. It
+ * never runs the checker or the tests. Application uses it for placement sanity
+ * (checker output is separately budget-limited through `run-checker.sh`);
+ * repair uses the harness compile-gate task so generated/test-source breakage
+ * is visible inside the session instead of only after it ends.
  */
 internal fun writeRunCompileScript(
     workspace: File,
     checker: CheckerConfig,
     ctx: RunContext,
     layout: AgentLayout = AgentLayout.HOST,
+    tasks: List<String> = listOf(ctx.build.compileTask, "compileTestJava"),
+    role: String = "Application",
 ) {
     val helper = workspace.resolve("run-compile.sh")
-    val tasks = listOf(ctx.build.compileTask, "compileTestJava")
+    val qualifiedTasks = tasks
         .distinct()
         .joinToString(" ") { qualifiedTask(ctx.build, it) }
     helper.writeText(
         """
         #!/usr/bin/env bash
-        # Application compile helper: compiles main and test sources with the qualifier
+        # $role compile helper: compiles the configured source set(s) with the qualifier
         # jar on the classpath. Does not run the checker or tests. Not part of the audited diff.
         set -u
         SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
         cd "${'$'}SCRIPT_DIR"
         $HARNESS_ENV_PLACEHOLDER
-        exec "${ctx.build.wrapperExecutable}" $tasks --init-script "${layout.initScript}" --console=plain --build-cache -Dorg.gradle.daemon.idletimeout=180000${agentGradleArgs(layout)}
+        exec "${ctx.build.wrapperExecutable}" $qualifiedTasks --init-script "${layout.initScript}" --console=plain --build-cache -Dorg.gradle.daemon.idletimeout=180000${agentGradleArgs(layout)}
         """.trimIndent().replace(HARNESS_ENV_PLACEHOLDER, harnessEnvExports(checker, ctx, layout)),
     )
     helper.setExecutable(true)

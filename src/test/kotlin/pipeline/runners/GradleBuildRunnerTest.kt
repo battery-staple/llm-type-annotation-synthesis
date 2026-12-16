@@ -479,6 +479,46 @@ class GradleBuildRunnerTest {
         XML
         exit 0
     """.trimIndent() + "\n"
+
+    @Test
+    fun `excluded tests are passed via LLTAS_EXCLUDED_TESTS only when running unfiltered suite`() = runBlocking {
+        val dir = tempDir("gradle-runner-excluded-tests")
+        try {
+            File(dir, "gradlew").writeText(
+                """
+                #!/usr/bin/env bash
+                printf '%s\n' "${'$'}{LLTAS_EXCLUDED_TESTS:-<empty>}" > "${'$'}PWD/excluded.txt"
+                printf '%s\n' "${'$'}@" > "${'$'}PWD/args.txt"
+                mkdir -p build/test-results/test
+                cat > build/test-results/test/TEST-example.Sample.xml <<'XML'
+                <testsuite name="example.Sample" tests="1" failures="0" errors="0" skipped="0">
+                  <testcase classname="example.Sample" name="works" time="0.01"/>
+                </testsuite>
+                XML
+                exit 0
+                """.trimIndent() + "\n"
+            )
+            val excludedRunner = runner(
+                BuildSection(
+                    excludedTests = listOf(
+                        "com.example.BrokenTest#templatizeBodyFile",
+                        "com.example.FlakyTest.flaky",
+                    )
+                )
+            )
+            excludedRunner.runTests(dir, testFilter = null)
+            assertEquals(
+                listOf("com.example.BrokenTest.templatizeBodyFile", "com.example.FlakyTest.flaky"),
+                File(dir, "excluded.txt").readLines()
+            )
+            assertTrue("--init-script" in FakeGradle.args(dir))
+
+            excludedRunner.runTests(dir, testFilter = TestCoordinate(Fqcn("example.Sample"), "works"))
+            assertEquals(listOf("<empty>"), File(dir, "excluded.txt").readLines())
+        } finally {
+            FileOps.deleteRecursively(dir)
+        }
+    }
 }
 
 /** Installs a fake `./gradlew` that records args and writes one JUnit XML. */

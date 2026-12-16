@@ -103,6 +103,7 @@ enum class StageName {
     @SerialName("ingestion") INGESTION,
     @SerialName("preflight") PREFLIGHT,
     @SerialName("triage") TRIAGE,
+    @SerialName("abstraction") ABSTRACTION,
     @SerialName("synthesis") SYNTHESIS,
     @SerialName("application") APPLICATION,
     @SerialName("repair") REPAIR,
@@ -255,16 +256,23 @@ data class ArtifactsManifest(
 // --- Strongly-Typed Agent Transcript & Event Models ---
 
 /**
- * Token spend for one LLM call. [totalTokens] always includes [reasoningTokens]:
- * providers that expose reasoning separately report it as an addition to the
- * prompt/completion total, so callers must add it when constructing usage.
+ * Token spend for one LLM call.
+ *
+ * [promptTokens] is the uncached input token delta reported by the provider,
+ * while [cacheReadTokens] and [cacheWriteTokens] record prompt-cache reads and
+ * writes. [totalTokens] includes [promptTokens], [completionTokens],
+ * [reasoningTokens], [cacheReadTokens], and [cacheWriteTokens] (providers that
+ * expose reasoning or cache separately are folded into [totalTokens] without
+ * double-counting).
  */
 @Serializable
 data class TokenUsage(
     @SerialName("prompt_tokens") val promptTokens: Int = 0,
     @SerialName("completion_tokens") val completionTokens: Int = 0,
     @SerialName("total_tokens") val totalTokens: Int = 0,
-    @SerialName("reasoning_tokens") val reasoningTokens: Int = 0
+    @SerialName("reasoning_tokens") val reasoningTokens: Int = 0,
+    @SerialName("cache_read_tokens") val cacheReadTokens: Int = 0,
+    @SerialName("cache_write_tokens") val cacheWriteTokens: Int = 0
 )
 
 @Serializable
@@ -279,7 +287,10 @@ data class AgentTranscriptEvent(
     @SerialName("token_usage") val tokenUsage: TokenUsage? = null,
     @SerialName("reasoning_tokens") val reasoningTokens: Int? = null,
     /** Wall-clock time from this call's STEP_START to its STEP_FINISH. Null for non-step events. */
-    @SerialName("latency_ms") val latencyMs: Long? = null
+    @SerialName("latency_ms") val latencyMs: Long? = null,
+    @SerialName("subagent_session_id") val subagentSessionId: String? = null,
+    @SerialName("parent_session_id") val parentSessionId: String? = null,
+    @SerialName("subagent_title") val subagentTitle: String? = null
 )
 
 data class RunContext(
@@ -586,7 +597,15 @@ data class BugContext(
     val bugDescription: String
 )
 
-data class SynthesisInput(val bugContext: BugContext)
+data class AbstractionInput(val bugContext: BugContext)
+
+@Serializable
+data class BugAbstraction(val invariantText: String)
+
+data class SynthesisInput(
+    val bugContext: BugContext,
+    val bugAbstraction: String? = null,
+)
 
 @Serializable
 data class PlacementRule(

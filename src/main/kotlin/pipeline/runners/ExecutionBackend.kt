@@ -129,6 +129,9 @@ class DockerBackend(
             "-Porg.gradle.java.installations.paths=" + image.jdks.values.joinToString(","),
         )
 
+    /** Serializes containers that mount [gradleHomeVolume] read-write so Gradle cache locks do not contend across PID namespaces. */
+    private val gradleHomeLock = java.util.concurrent.locks.ReentrantLock()
+
     /**
      * Like the default, but a container that never started (`docker run`
      * exits 125 and reports a daemon error: the image was removed, a mount
@@ -137,7 +140,16 @@ class DockerBackend(
      * fact about the repository.
      */
     override fun run(spec: ExecSpec, timeoutSeconds: Long, stdin: String?): pipeline.util.ProcResult {
-        val result = Processes.collect(start(spec), timeoutSeconds, stdin)
+        val result = if (spec.container.gradleHomeReadOnlyAt == null) {
+            gradleHomeLock.lock()
+            try {
+                Processes.collect(start(spec), timeoutSeconds, stdin)
+            } finally {
+                gradleHomeLock.unlock()
+            }
+        } else {
+            Processes.collect(start(spec), timeoutSeconds, stdin)
+        }
         if (isInfrastructureFailure(result)) {
             throw ExecutionInfrastructureException(
                 "build container did not start (docker exit ${result.exitCode}): ${result.stderr.trim().take(2000)}"

@@ -100,7 +100,10 @@ object FeatureCatalog {
             group = LATTICE_GROUP,
             ruleText = "- Exactly one qualifier carries @DefaultQualifierInHierarchy.",
             validatorRuleId = "lattice.default",
-            nameHints = listOf("org.checkerframework.framework.qual.DefaultQualifierInHierarchy")
+            nameHints = listOf(
+                "org.checkerframework.framework.qual.DefaultQualifierInHierarchy",
+                "org.checkerframework.framework.qual.DefaultFor"
+            )
         ),
         FeatureSpec(
             id = "default_qualifier_must_be_root",
@@ -110,7 +113,10 @@ object FeatureCatalog {
             group = LATTICE_GROUP,
             ruleText = "- The qualifier marked @DefaultQualifierInHierarchy must also be the lattice root (the one declared @SubtypeOf({})).",
             relaxedRuleText = "- The @DefaultQualifierInHierarchy qualifier may be any qualifier in the lattice (root or child), " +
-                "not necessarily the root. The root is the qualifier declared @SubtypeOf({}).",
+                "not necessarily the root. The root is the qualifier declared @SubtypeOf({}). " +
+                "Think twice before marking the bottom (or any non-root) qualifier as default: unless the bug semantics genuinely require it, " +
+                "making the root the default avoids widespread false positives. If you do use a non-root default, `@DefaultFor` (with `TypeUseLocation`) " +
+                "is allowed on qualifiers — be careful with locations the Checker Framework implicitly defaults to top (such as `EXCEPTION_PARAMETER` in `catch` blocks and implicit upper bounds).",
             validatorRuleId = "lattice.default_must_be_root"
         ),
         FeatureSpec(
@@ -133,13 +139,14 @@ object FeatureCatalog {
             label = "@RequiresQualifier contracts",
             group = CONTRACT_GROUP,
             ruleText = "- @RequiresQualifier preconditions are declarative: do not emit application source or " +
-                "attach contracts to qualifier declarations during synthesis. In `placement_guide.md`, record " +
-                "the target with a generic description (no repository symbols) together with the target method " +
-                "or constructor signature and the exact parameter position the precondition applies to. " +
-                "The application stage applies the recorded contract to that declaration.",
-            applicationRuleText = "- @RequiresQualifier preconditions: the placement policy gives each target " +
-                "method or constructor signature and the parameter position the precondition applies to. " +
-                "Add the contract to that declaration.",
+                "attach contracts to qualifier declarations during synthesis. In `placement_guide.md`, describe " +
+                "the broad semantic category of operations that require the qualifier (no repository symbols, and " +
+                "do not narrow the rule to a single disguised method signature from the diff) along with which " +
+                "semantic role (receiver, parameter role, or field) the precondition applies to. " +
+                "The application stage applies the recorded contract to matching declarations.",
+            applicationRuleText = "- @RequiresQualifier preconditions: the placement policy describes the " +
+                "semantic category of target operations and which receiver, parameter role, or field the " +
+                "precondition applies to. Add the contract to matching declarations.",
             validatorRuleId = "contract.requires_qualifier",
             nameHints = listOf("org.checkerframework.framework.qual.RequiresQualifier")
         ),
@@ -150,13 +157,18 @@ object FeatureCatalog {
             label = "@EnsuresQualifier contracts",
             group = CONTRACT_GROUP,
             ruleText = "- @EnsuresQualifier postconditions are declarative: do not emit application source or " +
-                "attach contracts to qualifier declarations during synthesis. In `placement_guide.md`, record " +
-                "the target with a generic description (no repository symbols) together with the target method " +
-                "or constructor signature and that the contract applies to the return value. " +
-                "The application stage applies the recorded contract to that declaration.",
-            applicationRuleText = "- @EnsuresQualifier postconditions: the placement policy gives each target " +
-                "method or constructor signature, with the contract applying to the return value. " +
-                "Add the contract to that declaration.",
+                "attach contracts to qualifier declarations during synthesis. In `placement_guide.md`, describe " +
+                "the broad semantic category of operations that establish the qualifier (no repository symbols, " +
+                "and do not narrow the rule to a single disguised method signature from the diff) along with which " +
+                "field or parameter role (`this.field`, parameter, ...) the postcondition establishes — NEVER the " +
+                "return value (`result`/`#result` is invalid and causes `flowexpr.parse.error`; return-value " +
+                "qualifiers must be placed directly as type-use annotations on the return type). " +
+                "The application stage applies the recorded contract to matching declarations.",
+            applicationRuleText = "- @EnsuresQualifier postconditions: the placement policy describes the " +
+                "semantic category of target operations and which field or parameter role (`this.field`, `#1`, ...) " +
+                "is established on exit — NEVER the return value (`result`/`#result` causes " +
+                "`flowexpr.parse.error`; return-value qualifiers must be placed directly as type-use annotations on " +
+                "the return type). Add the contract to matching declarations.",
             validatorRuleId = "contract.ensures_qualifier",
             nameHints = listOf("org.checkerframework.framework.qual.EnsuresQualifier")
         ),
@@ -168,13 +180,18 @@ object FeatureCatalog {
             group = CONTRACT_GROUP,
             ruleText = "- @EnsuresQualifierIf conditional postconditions are declarative: do not emit application " +
                 "source or attach contracts to qualifier declarations during synthesis. In `placement_guide.md`, " +
-                "record the target with a generic description (no repository symbols) together with the target " +
-                "method or constructor signature, the return-value position, and the boolean condition and result " +
-                "that determine the conditional outcome. The application stage applies the recorded contract to " +
-                "that declaration.",
-            applicationRuleText = "- @EnsuresQualifierIf conditional postconditions: the placement policy gives " +
-                "each target method or constructor signature, the return-value position, and the boolean result " +
-                "that establishes the qualifier. Add the contract to that declaration.",
+                "describe the broad semantic category of `boolean`-returning predicate operations (valid ONLY on " +
+                "`boolean`-returning methods — NEVER on constructors or non-boolean methods; no repository symbols " +
+                "and do not narrow to a single disguised method signature), the `result` (`true` or `false`, " +
+                "representing the boolean return value), and the field or parameter role (`this.field`, parameter, ...; " +
+                "never the return value) that holds when that boolean result is returned. The application stage " +
+                "applies the recorded contract to matching declarations.",
+            applicationRuleText = "- @EnsuresQualifierIf conditional postconditions: valid ONLY on " +
+                "`boolean`-returning methods (never constructors or non-boolean methods). The placement policy " +
+                "describes the semantic category of `boolean`-returning predicates, the boolean `result` (`true` " +
+                "or `false`), and the field or parameter role (`this.field`, `#1`, ...; never the return value) " +
+                "that holds when that result is returned. Add " +
+                "`@EnsuresQualifierIf(result = ..., expression = ..., qualifier = ...)` to matching declarations.",
             validatorRuleId = "contract.ensures_qualifier_if",
             nameHints = listOf("org.checkerframework.framework.qual.EnsuresQualifierIf")
         ),

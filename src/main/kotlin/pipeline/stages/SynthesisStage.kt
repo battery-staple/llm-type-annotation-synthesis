@@ -108,6 +108,7 @@ internal object StageUnmeteredSteps {
 class SynthesisStage(
     private val agentRunner: AgentRunner,
     private val javac: JavacCompiler,
+    private val startupRetryConfig: AgentStartupRetryConfig = AgentStartupRetryConfig(),
 ) : PipelineStage<SynthesisInput, SynthesizedLattice> {
 
     override val stageName: StageName = StageName.SYNTHESIS
@@ -116,13 +117,14 @@ class SynthesisStage(
         val bug = input.bugContext
         val template = runCatching { PromptTemplates.load("synthesis.md") }.getOrDefault("")
         val policy = ctx.config.effectiveFreedomPolicy()
-        val stageInput = mapOf(
-            "benchmark_id" to bug.benchmarkId.canonical,
-            "commit" to bug.commitHash.toString(),
-            "parent" to bug.parentHash.toString(),
-            "commit_diff_sha" to Hashing.sha256(bug.commitDiff),
-            "description_sha" to Hashing.sha256(bug.bugDescription),
-        )
+        val stageInput = buildMap {
+            put("benchmark_id", bug.benchmarkId.canonical)
+            put("commit", bug.commitHash.toString())
+            put("parent", bug.parentHash.toString())
+            put("commit_diff_sha", Hashing.sha256(bug.commitDiff))
+            put("description_sha", Hashing.sha256(bug.bugDescription))
+            input.bugAbstraction?.let { put("bug_abstraction_sha", Hashing.sha256(it)) }
+        }
         val configSlice = buildStageRetryConfig(ctx) + mapOf(
             "freedom_level" to policy.promptVariables().getValue("freedom_level"),
             "policy_fingerprint" to policy.fingerprint(),
@@ -222,6 +224,38 @@ class SynthesisStage(
         if (coverageMode != CoverageGateMode.OFF) {
             logger.info { "synthesis coverage targets derived: ${coverageTargets.size}" }
         }
+        val fullTranscript = state.fullTranscript
+        val compilationEvents = state.compilationEvents
+        var stepsTaken = 0
+        val timeoutSeconds = ctx.config.agent.timeoutMs / 1000
+
+        // The synthesis agent is deliberately blind to the benchmark identity,
+        // commit hashes, and the human bug description. It sees only the
+        // abstracted bug-class invariant (two-step mode) or the production diff
+        // (single-step mode), plus the checker policy.
+        val bugInputSection = if (input.bugAbstraction != null) {
+            buildString {
+                appendLine("## Abstract bug-class invariant")
+                appendLine()
+                appendLine(input.bugAbstraction)
+                appendLine()
+                append("Design the checker strategy and placement guide strictly for this general bug class. ")
+                append("Do NOT name any concrete repository class, method, variable, file, or test in your output.")
+            }
+        } else {
+            buildString {
+                appendLine("## Production diff (parent vs fixed commit, production paths only)")
+                appendLine()
+                appendLine("```diff")
+                appendLine(bug.commitDiff)
+                appendLine("```")
+                appendLine()
+                appendLine("Read the diff only to understand the *kind* of confusion generically (for example,")
+                appendLine("two identifiers of the same carrier type that must never be conflated). Do NOT name")
+                append("any concrete repository class, method, variable, file, or test in your output.")
+            }
+        }
+
         val builtinChecker = BuiltinCheckerCatalog.require(ctx.config.synthesis.builtinChecker)
         val policy = ctx.config.effectiveFreedomPolicy()
         val policyVars = policy.promptVariables()
@@ -230,11 +264,7 @@ class SynthesisStage(
             template,
             mapOf(
                 "builtin_checker_policy_warning" to builtinQualifierWarning,
-                "benchmark_id" to bug.benchmarkId.canonical,
-                "commit_hash" to bug.commitHash.toString(),
-                "parent_hash" to bug.parentHash.toString(),
-                "description" to bug.bugDescription,
-                "commit_diff" to bug.commitDiff,
+                "bug_input_section" to bugInputSection,
                 "allowed_checkers" to allowedCheckersName(ctx.config.synthesis.allowedCheckers),
                 "custom_processor" to ctx.config.checker.processor,
                 "builtin_checker" to builtinChecker.processor,
@@ -243,9 +273,6 @@ class SynthesisStage(
             ) + policyVars,
         ) + polymorphicRulesSection(policy) + guardTemplateRulesSection(policy) + boundaryRulesSection(policy)
 
-        val fullTranscript = state.fullTranscript
-        val compilationEvents = state.compilationEvents
-        var stepsTaken = 0
         var attempt = 0
         var prompt = basePrompt
         var lastProblems: List<String> = listOf("synthesis agent has not run yet")
@@ -260,31 +287,42 @@ class SynthesisStage(
             customProcessor = ctx.config.checker.processor,
             builtinProcessor = builtinChecker.processor,
         )
-        val timeoutSeconds = ctx.config.agent.timeoutMs / 1000
         while (attempt < ctx.config.synthesis.retrySessions && !accepted) {
             attempt++
             val attemptStartedMs = System.currentTimeMillis()
-            val runResult = agentRunner.runAgent(
-                prompt,
-                workspace,
-                "synthesis-agent",
-                ctx.config.model.synthesisModel,
-                ctx.config.agent.steps.synthesis,
-                timeoutSeconds,
-                ctx.sampleIndex.toLong(),
-                ctx.sampleTemperature,
-                environment,
+            val startupOutcome = runAgentWithStartupRetry(
+                ctx = ctx,
+                stage = StageName.SYNTHESIS,
+                agentRunner = agentRunner,
+                prompt = prompt,
+                cwd = workspace,
+                agentRole = "synthesis-agent",
+                model = ctx.config.model.synthesisModel,
+                maxSteps = ctx.config.agent.steps.synthesis,
+                timeoutSeconds = timeoutSeconds,
+                seed = ctx.sampleIndex.toLong(),
+                temperature = ctx.sampleTemperature,
+                environment = environment,
+                retryConfig = startupRetryConfig,
             )
+            val runResult = startupOutcome.result
             stepsTaken += runResult.stepsCounted
-            state.unmeteredSteps += runResult.unmeteredSteps
-            fullTranscript += runResult.transcript
-            agentStartupFailure(runResult)?.let { failure ->
+            state.unmeteredSteps += startupOutcome.unmeteredSteps
+            fullTranscript += startupOutcome.transcript
+            startupOutcome.startupFailure?.let { failure ->
                 DiscardedAttemptRecorder.record(
                     ctx, StageName.SYNTHESIS, attempt, attemptStartedMs, prompt,
-                    runResult.transcript, runResult, ctx.config.agent.steps.synthesis,
+                    startupOutcome.transcript, runResult, ctx.config.agent.steps.synthesis,
                     DiscardCheck.OTHER, failure,
                     patchOmittedReason = "agent failed to start; no workspace artifacts were produced",
                 )
+                if (startupOutcome.transientExhausted) {
+                    return StageResult.TransientFailure(
+                        RuntimeException(failure),
+                        stepsTaken,
+                        fullTranscript.toList(),
+                    )
+                }
                 throw StageHaltException(failure)
             }
             try {

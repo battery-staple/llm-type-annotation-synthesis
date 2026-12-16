@@ -75,6 +75,185 @@ class AstGuardTest {
     }
 
     @Test
+    fun `comments next to annotated declarations are ignored by the structural comparison`() {
+        val baseline = """
+            package com.example;
+
+            public class Foo {
+                @Override
+                // keeps talking to the old overload
+                public String toString() {
+                    return "foo";
+                }
+
+                // field comment
+                private String value;
+            }
+        """.trimIndent()
+        val dir = repoWith(mapOf(fooPath to baseline))
+        modify(dir, fooPath, """
+            package com.example;
+
+            import com.example.qual.Positive;
+
+            public class Foo {
+                @Override
+                // keeps talking to the old overload
+                public @Positive String toString() {
+                    return "foo";
+                }
+
+                // field comment
+                private @Positive String value;
+            }
+        """.trimIndent())
+
+        val result = AstGuard.validate(
+            dir, listOf(ChangedPath("M", fooPath)), lattice()
+        )
+
+        assertTrue(
+            result.valid,
+            "comments attached to annotated declarations must not look like executable edits, " +
+                "got: ${result.violations}"
+        )
+    }
+
+    @Test
+    fun `adding an annotated receiver parameter passes the structural comparison`() {
+        val baseline = """
+            package com.example;
+
+            public class Foo {
+                public void greet(String name) {
+                }
+            }
+        """.trimIndent()
+        val dir = repoWith(mapOf(fooPath to baseline))
+        modify(dir, fooPath, """
+            package com.example;
+
+            import com.example.qual.Positive;
+
+            public class Foo {
+                public void greet(@Positive Foo this, String name) {
+                }
+            }
+        """.trimIndent())
+
+        val result = AstGuard.validate(
+            dir, listOf(ChangedPath("M", fooPath)), lattice()
+        )
+
+        assertTrue(
+            result.valid,
+            "an annotated explicit receiver parameter must not look like an executable edit, " +
+                "got: ${result.violations}"
+        )
+    }
+
+    @Test
+    fun `adding redundant public to an interface method passes while changing class visibility still fails`() {
+        val interfacePath = "src/main/java/com/example/Greeter.java"
+        val interfaceBaseline = """
+            package com.example;
+
+            public interface Greeter {
+                String greet(String name);
+            }
+        """.trimIndent()
+        val dir = repoWith(mapOf(interfacePath to interfaceBaseline))
+        modify(dir, interfacePath, """
+            package com.example;
+
+            import com.example.qual.Positive;
+
+            public interface Greeter {
+                public @Positive String greet(String name);
+            }
+        """.trimIndent())
+
+        val allowed = AstGuard.validate(
+            dir, listOf(ChangedPath("M", interfacePath)), lattice()
+        )
+        assertTrue(
+            allowed.valid,
+            "redundant public on an interface method must not look like an executable edit, " +
+                "got: ${allowed.violations}"
+        )
+
+        val classBaseline = baselineFoo.replace(
+            "public String greet(String name)",
+            "String greet(String name)"
+        )
+        val classDir = repoWith(mapOf(fooPath to classBaseline))
+        modify(classDir, fooPath, classBaseline.replace(
+            "String greet(String name)",
+            "public String greet(String name)"
+        ))
+        val rejected = AstGuard.validate(
+            classDir, listOf(ChangedPath("M", fooPath)), lattice()
+        )
+        assertTrue(!rejected.valid, "adding public to a package-private class method must still be rejected")
+    }
+
+    @Test
+    fun `annotating type parameter bounds with explicit Object passes while adding a real bound fails`() {
+        val baseline = """
+            package com.example;
+
+            public class Foo<V> {
+                V value;
+
+                public <T> T identity(T value) {
+                    return value;
+                }
+            }
+        """.trimIndent()
+        val dir = repoWith(mapOf(fooPath to baseline))
+        modify(dir, fooPath, """
+            package com.example;
+
+            import com.example.qual.Positive;
+
+            public class Foo<V extends @Positive Object> {
+                V value;
+
+                public <T extends @Positive Object> T identity(T value) {
+                    return value;
+                }
+            }
+        """.trimIndent())
+
+        val allowed = AstGuard.validate(
+            dir, listOf(ChangedPath("M", fooPath)), lattice()
+        )
+        assertTrue(
+            allowed.valid,
+            "an explicit Object type-parameter bound required for an annotation must be normalized, " +
+                "got: ${allowed.violations}"
+        )
+
+        modify(dir, fooPath, """
+            package com.example;
+
+            import com.example.qual.Positive;
+
+            public class Foo<V extends @Positive CharSequence> {
+                V value;
+
+                public <T> T identity(T value) {
+                    return value;
+                }
+            }
+        """.trimIndent())
+        val rejected = AstGuard.validate(
+            dir, listOf(ChangedPath("M", fooPath)), lattice()
+        )
+        assertTrue(!rejected.valid, "adding a non-Object type-parameter bound must still be rejected")
+    }
+
+    @Test
     fun `changing a statement is rejected`() {
         val dir = repoWith(mapOf(fooPath to baselineFoo))
         modify(dir, fooPath, """

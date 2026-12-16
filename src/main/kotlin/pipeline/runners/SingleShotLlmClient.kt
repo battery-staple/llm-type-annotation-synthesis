@@ -79,7 +79,9 @@ class OpenCodeSingleShotLlmClient(
                     promptTokens = usage.promptTokens + u.promptTokens,
                     completionTokens = usage.completionTokens + u.completionTokens,
                     totalTokens = usage.totalTokens + u.totalTokens,
-                    reasoningTokens = usage.reasoningTokens + u.reasoningTokens
+                    reasoningTokens = usage.reasoningTokens + u.reasoningTokens,
+                    cacheReadTokens = usage.cacheReadTokens + u.cacheReadTokens,
+                    cacheWriteTokens = usage.cacheWriteTokens + u.cacheWriteTokens
                 )
             }
         }

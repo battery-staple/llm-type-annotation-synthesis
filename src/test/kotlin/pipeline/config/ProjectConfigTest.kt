@@ -64,6 +64,24 @@ class ProjectConfigTest {
     }
 
     @Test
+    fun `diagnostic redaction defaults on and can be disabled in YAML`() {
+        assertTrue(RepairSection().redactDiagnostics)
+
+        withTempConfig(
+            """
+            repair:
+              redact_diagnostics: false
+            """.trimIndent()
+        ) { file ->
+            val config = ProjectConfig.load(file)
+            assertFalse(config.repair.redactDiagnostics)
+            val snapshot = PipelineJson.compact.encodeToString(ProjectConfig.serializer(), config)
+            val repair = PipelineJson.compact.parseToJsonElement(snapshot).jsonObject.getValue("repair").jsonObject
+            assertEquals("false", repair.getValue("redact_diagnostics").toString())
+        }
+    }
+
+    @Test
     fun `omitted cast and declaration-annotation policies default to frozen`() = withTempConfig(
         """
         repair:

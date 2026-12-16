@@ -13,16 +13,24 @@ import com.github.javaparser.ast.nodeTypes.NodeWithAnnotations
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.delay
 import kotlinx.serialization.builtins.MapSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.JsonElement
+import mu.KotlinLogging
 import pipeline.config.BuildSection
 import pipeline.config.EffectiveFreedomPolicy
 import pipeline.config.GuardTemplateCatalog
 import pipeline.db.AgentTurnRecord
 import pipeline.db.AnnotationPlacementRecord
 import pipeline.db.LlmInvocationRecord
+import pipeline.db.RetryEvent
 import pipeline.ports.AgentRunResult
+import pipeline.ports.AgentRunner
+import pipeline.ports.TestOutcome
+import pipeline.ports.TestRunResult
+import pipeline.ports.TestStatus
+import pipeline.runners.BuildMetrics
 import pipeline.util.Git
 import pipeline.util.PipelineJson
 
@@ -36,14 +44,17 @@ import pipeline.util.PipelineJson
  * the runner must key all of these or it can reuse a bundle produced by a
  * different build configuration.
  */
-internal fun buildConfigSlice(build: BuildSection): Map<String, Any?> = mapOf(
-    "build_tool" to build.tool,
-    "gradle_wrapper" to build.wrapperExecutable,
-    "build_subproject" to build.subproject,
-    "compile_task" to build.compileTask,
-    "test_task" to build.testTask,
-    "checker_task" to build.checkerTask,
-)
+internal fun buildConfigSlice(build: BuildSection): Map<String, Any?> = buildMap {
+    put("build_tool", build.tool)
+    put("gradle_wrapper", build.wrapperExecutable)
+    put("build_subproject", build.subproject)
+    put("compile_task", build.compileTask)
+    put("test_task", build.testTask)
+    put("checker_task", build.checkerTask)
+    if (build.excludedTests.isNotEmpty()) {
+        put("excluded_tests", build.excludedTests)
+    }
+}
 
 /**
  * Cache-key value for the retired `checker.quals` config key. It was always
@@ -244,6 +255,336 @@ fun agentFailureMessage(result: AgentRunResult): String? {
 fun agentStartupFailure(result: AgentRunResult): String? =
     agentFailureMessage(result)?.takeIf { !result.timedOut && result.stepsCounted == 0 }
 
+private val stageSupportLogger = KotlinLogging.logger {}
+
+/**
+ * Retry budget for transient provider/network startup failures (such as
+ * `provider.no-route` / `Model unavailable`, HTTP 429/5xx, or connection resets)
+ * where the agent exited before completing any step.
+ */
+data class AgentStartupRetryConfig(
+    val maxRetries: Int = DEFAULT_STARTUP_RETRIES,
+    val backoffBaseMs: Long = DEFAULT_STARTUP_BACKOFF_MS,
+) {
+    init {
+        require(maxRetries >= 0) { "startup maxRetries must be non-negative" }
+        require(backoffBaseMs >= 0L) { "startup backoffBaseMs must be non-negative" }
+    }
+
+    companion object {
+        const val DEFAULT_STARTUP_RETRIES = 3
+        const val DEFAULT_STARTUP_BACKOFF_MS = 2_000L
+    }
+}
+
+internal data class AgentStartupOutcome(
+    val result: AgentRunResult,
+    val unmeteredSteps: Int,
+    val transcript: List<AgentTranscriptEvent>,
+    val startupFailure: String? = null,
+    val transientExhausted: Boolean = false,
+)
+
+private val permanentStartupMarkers = listOf(
+    "unknown model",
+    "invalid api key",
+    "invalid_api_key",
+    "authentication failed",
+    "unauthorized",
+    "forbidden",
+    "permission denied",
+    "command not found",
+    "no such file or directory",
+)
+
+private val transientStartupMarkers = listOf(
+    "provider.no-route",
+    "model unavailable",
+    "rate limit",
+    "rate_limit",
+    "too many requests",
+    "overloaded",
+    "temporarily unavailable",
+    "service unavailable",
+    "bad gateway",
+    "gateway timeout",
+    "internal server error",
+    "connection reset",
+    "connection refused",
+    "econnreset",
+    "econnrefused",
+    "etimedout",
+    "socket hang up",
+    "network error",
+    "fetch failed",
+    "unable to connect",
+    "unexpected eof",
+    "broken pipe",
+)
+
+private val transientStartupStatusRegex = Regex("""\b(?:429|50[0234]|52[0-4])\b""")
+
+internal fun isTransientStartupFailure(result: AgentRunResult, failureMessage: String): Boolean {
+    val combined = buildString {
+        append(failureMessage)
+        result.transcript.forEach { event ->
+            if (event.eventType == AgentEventType.MESSAGE && !event.content.isNullOrBlank()) {
+                append('\n').append(event.content)
+            }
+        }
+    }.lowercase()
+    if (permanentStartupMarkers.any { it in combined }) return false
+    return transientStartupMarkers.any { it in combined } || transientStartupStatusRegex.containsMatchIn(combined)
+}
+
+/**
+ * Invokes [AgentRunner.runAgent] and retries transient provider/network startup
+ * failures (where `stepsCounted == 0`) with exponential backoff without burning
+ * a normal stage attempt. Permanent startup failures return immediately so the
+ * caller can halt; exhausted transient failures set [AgentStartupOutcome.transientExhausted].
+ */
+internal suspend fun runAgentWithStartupRetry(
+    ctx: RunContext,
+    stage: StageName,
+    agentRunner: AgentRunner,
+    prompt: String,
+    cwd: File,
+    agentRole: String,
+    model: String,
+    maxSteps: Int,
+    timeoutSeconds: Long,
+    seed: Long,
+    temperature: Double,
+    environment: Map<String, String> = emptyMap(),
+    retryConfig: AgentStartupRetryConfig = AgentStartupRetryConfig(),
+    onEvent: (suspend (AgentTranscriptEvent) -> Unit)? = null,
+): AgentStartupOutcome {
+    var totalUnmeteredSteps = 0
+    val combinedTranscript = mutableListOf<AgentTranscriptEvent>()
+    val maxAttempts = retryConfig.maxRetries + 1
+    for (startupAttempt in 0 until maxAttempts) {
+        val runResult = agentRunner.runAgent(
+            prompt,
+            cwd,
+            agentRole,
+            model,
+            maxSteps,
+            timeoutSeconds,
+            seed,
+            temperature,
+            environment,
+            onEvent,
+        )
+        totalUnmeteredSteps += runResult.unmeteredSteps
+        combinedTranscript += runResult.transcript
+        val failure = agentStartupFailure(runResult)
+            ?: return AgentStartupOutcome(
+                result = runResult,
+                unmeteredSteps = totalUnmeteredSteps,
+                transcript = combinedTranscript,
+            )
+        if (!isTransientStartupFailure(runResult, failure)) {
+            return AgentStartupOutcome(
+                result = runResult,
+                unmeteredSteps = totalUnmeteredSteps,
+                transcript = combinedTranscript,
+                startupFailure = failure,
+                transientExhausted = false,
+            )
+        }
+        val willRetry = startupAttempt < retryConfig.maxRetries
+        val delayMs = if (willRetry && retryConfig.backoffBaseMs > 0L) {
+            retryConfig.backoffBaseMs shl startupAttempt
+        } else {
+            0L
+        }
+        runCatching {
+            ctx.database.recordRetry(
+                RetryEvent(
+                    retryId = TelemetryIds.id(),
+                    runId = ctx.runId.value,
+                    stepId = ctx.stepId,
+                    stage = stage.identifier,
+                    attemptNumber = startupAttempt + 1,
+                    maxAttempts = maxAttempts,
+                    willRetry = willRetry,
+                    delayMs = delayMs,
+                    errorClass = "AgentStartupTransientFailure",
+                    errorMessage = failure.take(1000),
+                )
+            )
+        }
+        if (!willRetry) {
+            stageSupportLogger.warn {
+                "Transient agent startup failure in ${stage.identifier} exhausted $maxAttempts attempt(s): $failure"
+            }
+            return AgentStartupOutcome(
+                result = runResult,
+                unmeteredSteps = totalUnmeteredSteps,
+                transcript = combinedTranscript,
+                startupFailure = failure,
+                transientExhausted = true,
+            )
+        }
+        stageSupportLogger.warn {
+            "Transient agent startup failure in ${stage.identifier} (attempt ${startupAttempt + 1}/$maxAttempts), " +
+                "retrying in ${delayMs}ms: $failure"
+        }
+        if (delayMs > 0L) delay(delayMs)
+    }
+    error("unreachable")
+}
+
+internal const val FLAKY_RETRY_MAX_FAILURES = 3
+internal const val FLAKY_RETRY_MIN_EXECUTED = 50
+
+internal fun normalizeExcludedTestPattern(raw: String): String =
+    raw.trim().replace('#', '.')
+
+internal fun normalizeSuiteTestMethodName(raw: String): String {
+    val trimmed = raw.trim()
+    val invocation = Regex("""^([A-Za-z_$][\w$]*)\(.*\)(?:\[\d+])?$""").find(trimmed)
+    if (invocation != null) return invocation.groupValues[1]
+    val indexed = Regex("""^([A-Za-z_$][\w$]*)\[\d+]$""").find(trimmed)
+    return indexed?.groupValues?.get(1) ?: trimmed
+}
+
+internal fun isTestExcludedByConfig(outcome: TestOutcome, excludedTests: List<String>): Boolean {
+    if (excludedTests.isEmpty()) return false
+    val normalizedMethod = normalizeSuiteTestMethodName(outcome.testMethod)
+    val fqcnMethod = "${outcome.testClass.value}.$normalizedMethod"
+    val fqcnRawMethod = "${outcome.testClass.value}.${outcome.testMethod}"
+    val simpleMethod = "${outcome.testClass.simpleName}.$normalizedMethod"
+    val simpleRawMethod = "${outcome.testClass.simpleName}.${outcome.testMethod}"
+    return excludedTests.any { raw ->
+        val pattern = normalizeExcludedTestPattern(raw)
+        if (pattern.isEmpty()) return@any false
+        if ('*' in pattern) {
+            val regex = Regex("^" + pattern.split('*').joinToString(".*") { Regex.escape(it) } + "$")
+            regex.matches(fqcnMethod) || regex.matches(fqcnRawMethod) ||
+                regex.matches(outcome.testClass.value) || regex.matches(simpleMethod)
+        } else {
+            pattern == outcome.testClass.value ||
+                pattern == outcome.testClass.simpleName ||
+                pattern == fqcnMethod ||
+                pattern == fqcnRawMethod ||
+                pattern == simpleMethod ||
+                pattern == simpleRawMethod
+        }
+    }
+}
+
+/**
+ * Filters excluded tests from [initial] and retries up to [FLAKY_RETRY_MAX_FAILURES]
+ * failing tests by class once when at least [FLAKY_RETRY_MIN_EXECUTED] tests
+ * executed cleanly, so single-test flakes do not fail `pre_existing_suite`.
+ */
+internal suspend fun resolvePreExistingSuiteWithFlakeRetry(
+    ctx: RunContext,
+    metrics: BuildMetrics,
+    worktree: File,
+    checker: CheckerConfig,
+    initial: TestRunResult,
+    stageLabel: String,
+    isExcluded: (TestOutcome) -> Boolean,
+    beforeRetry: (() -> File?)? = null,
+): TestRunResult {
+    val nonExcluded = initial.outcomes.filterNot(isExcluded)
+    val excludedCount = initial.outcomes.size - nonExcluded.size
+    val executed = nonExcluded.count { it.status != TestStatus.SKIPPED }
+    val failing = nonExcluded.filter { it.status == TestStatus.FAILED || it.status == TestStatus.ERROR }
+    if (initial.timedOut || initial.compileFailed || initial.outcomes.isEmpty()) {
+        return if (excludedCount == 0) initial else initial.copy(outcomes = nonExcluded, testsFound = nonExcluded.size)
+    }
+    if (failing.isEmpty()) {
+        val resolvedSuccess = initial.success || (excludedCount > 0 && nonExcluded.isNotEmpty())
+        return if (excludedCount == 0 && resolvedSuccess == initial.success) {
+            initial
+        } else {
+            initial.copy(
+                success = resolvedSuccess,
+                exitCode = if (resolvedSuccess) 0 else initial.exitCode,
+                outcomes = nonExcluded,
+                testsFound = nonExcluded.size,
+            )
+        }
+    }
+    val failingClasses = failing.map { it.testClass }.distinct()
+    if (failing.size > FLAKY_RETRY_MAX_FAILURES || executed < FLAKY_RETRY_MIN_EXECUTED) {
+        return if (excludedCount == 0) initial else initial.copy(outcomes = nonExcluded, testsFound = nonExcluded.size)
+    }
+
+    val preservedXml = beforeRetry?.invoke()
+    val retriedByClass = linkedMapOf<Fqcn, List<TestOutcome>>()
+    val retryXmls = mutableListOf<File>()
+    var allRetriedPassed = true
+    for (testClass in failingClasses) {
+        val retry = metrics.tests(
+            "$stageLabel suite flake retry (${testClass.simpleName})",
+            worktree,
+            TestCoordinate(testClass, "*"),
+            checker,
+        )
+        retryXmls += retry.xmlPaths
+        val retryOutcomes = retry.outcomes.filterNot(isExcluded)
+        val retryExecuted = retryOutcomes.count { it.status != TestStatus.SKIPPED }
+        val retryFailed = retryOutcomes.filter { it.status == TestStatus.FAILED || it.status == TestStatus.ERROR }
+        val classPassed = !retry.timedOut && !retry.compileFailed && retry.success && retryExecuted > 0 && retryFailed.isEmpty()
+        if (classPassed) {
+            retriedByClass[testClass] = retryOutcomes
+        } else {
+            allRetriedPassed = false
+        }
+    }
+    runCatching {
+        ctx.database.recordRetry(
+            RetryEvent(
+                retryId = TelemetryIds.id(),
+                runId = ctx.runId.value,
+                stepId = ctx.stepId,
+                stage = stageLabel,
+                attemptNumber = 1,
+                maxAttempts = 2,
+                willRetry = true,
+                delayMs = 0L,
+                errorClass = if (allRetriedPassed) "FlakyTestAbsorbed" else "FlakyTestRetryFailed",
+                errorMessage = failing.joinToString("; ") { "${it.testClass.value}.${it.testMethod}" }.take(1000),
+            )
+        )
+    }
+    val survivingXmls = (listOfNotNull(preservedXml) + initial.xmlPaths + retryXmls).filter { it.isFile }.distinct()
+    if (!allRetriedPassed) {
+        return initial.copy(
+            outcomes = nonExcluded,
+            testsFound = nonExcluded.size,
+            xmlPaths = survivingXmls.ifEmpty { initial.xmlPaths },
+        )
+    }
+    stageSupportLogger.info {
+        "$stageLabel pre-existing suite absorbed ${failing.size} flaky failure(s) across ${failingClasses.size} class(es) on retry"
+    }
+    val merged = buildList {
+        val emittedClasses = mutableSetOf<Fqcn>()
+        for (outcome in nonExcluded) {
+            val replacement = retriedByClass[outcome.testClass]
+            if (replacement != null) {
+                if (emittedClasses.add(outcome.testClass)) {
+                    addAll(replacement)
+                }
+            } else {
+                add(outcome)
+            }
+        }
+    }
+    return initial.copy(
+        success = true,
+        exitCode = 0,
+        outcomes = merged,
+        testsFound = merged.size,
+        xmlPaths = survivingXmls.ifEmpty { initial.xmlPaths },
+    )
+}
+
 /** Contamination state is shared by every run using the same local checkout. */
 internal fun contaminationScopeFor(repoDir: File): String =
     runCatching { repoDir.canonicalPath }.getOrDefault(repoDir.absolutePath)
@@ -364,6 +705,11 @@ object QualifierDiscovery {
 
     private fun discoverInFile(file: File): List<QualifierInfo> {
         val cu: CompilationUnit = StaticJavaParser.parse(file)
+        // Meta-annotation arguments are read through Node.toString(). A comment
+        // attached to the annotation would participate in those strings, so a
+        // comment mentioning TYPE_USE could masquerade as an annotation target.
+        cu.allComments.forEach { it.remove() }
+        cu.removeComment()
         val pkg = cu.packageDeclaration.map { it.nameAsString }.orElse("")
         return cu.findAll(AnnotationDeclaration::class.java).mapNotNull { declaration ->
             val target = declaration.annotations.firstOrNull { it.nameAsString.endsWith("Target") }
@@ -927,11 +1273,11 @@ object AnnotationScanner {
 }
 
 object AgentTelemetry {
-    /** One INITIAL_PROMPT seeds each runAgent() call, so its ordinal is the session index. */
+    /** One top-level INITIAL_PROMPT seeds each runAgent() call, so its ordinal is the session index. */
     private fun sessionIndexes(transcript: List<AgentTranscriptEvent>): List<Int> {
         var session = 0
         return transcript.map { event ->
-            if (event.eventType == AgentEventType.INITIAL_PROMPT) session++
+            if (event.eventType == AgentEventType.INITIAL_PROMPT && event.subagentSessionId == null) session++
             maxOf(1, session)
         }
     }
@@ -939,7 +1285,10 @@ object AgentTelemetry {
     fun turns(ctx: RunContext, stage: StageName, transcript: List<AgentTranscriptEvent>): List<AgentTurnRecord> {
         val indexes = sessionIndexes(transcript)
         return transcript.withIndex()
-            .filter { (_, event) -> event.eventType == AgentEventType.TOOL_CALL || event.eventType == AgentEventType.MESSAGE }
+            .filter { (_, event) ->
+                event.subagentSessionId == null &&
+                    (event.eventType == AgentEventType.TOOL_CALL || event.eventType == AgentEventType.MESSAGE)
+            }
             .map { (i, event) ->
                 AgentTurnRecord(
                     turnId = TelemetryIds.id(),
@@ -1008,8 +1357,11 @@ object AgentTelemetry {
                 completionTokens = usage.completionTokens,
                 totalTokens = usage.totalTokens,
                 reasoningTokens = usage.reasoningTokens,
+                cacheReadTokens = usage.cacheReadTokens,
+                cacheWriteTokens = usage.cacheWriteTokens,
                 latencyMs = event.latencyMs ?: 0L,
-                sessionIndex = indexes[i]
+                sessionIndex = indexes[i],
+                subagentSessionId = event.subagentSessionId
             )
         }
     }
@@ -1035,6 +1387,8 @@ object AgentTelemetry {
         completionTokens = usage.completionTokens,
         totalTokens = usage.totalTokens,
         reasoningTokens = usage.reasoningTokens,
+        cacheReadTokens = usage.cacheReadTokens,
+        cacheWriteTokens = usage.cacheWriteTokens,
         latencyMs = latencyMs,
         sessionIndex = sessionIndex
     )

@@ -5,6 +5,7 @@ import com.github.javaparser.ast.CompilationUnit
 import com.github.javaparser.ast.Node
 import com.github.javaparser.ast.body.ConstructorDeclaration
 import com.github.javaparser.ast.body.MethodDeclaration
+import com.github.javaparser.ast.body.Parameter
 import com.github.javaparser.ast.body.TypeDeclaration
 import com.github.javaparser.ast.expr.AnnotationExpr
 import java.io.File
@@ -14,9 +15,9 @@ import kotlinx.serialization.Serializable
  * A production member whose body the defect-fix commit modified.
  *
  * [typeName] is the nested type path (`Outer.Inner`); [memberName] is the
- * method or constructor name; [parameterCount] disambiguates overloads.
- * [oldStartLine] records the C-1 hunk for forensics and never participates in
- * equality checks.
+ * method or constructor name; [parameterCount] and [parameterTypes] identify
+ * one overload. [oldStartLine] records the C-1 hunk for forensics and never
+ * participates in equality checks.
  */
 @Serializable
 data class CoverageTarget(
@@ -25,10 +26,20 @@ data class CoverageTarget(
     val memberName: String,
     val parameterCount: Int,
     val oldStartLine: Int = 0,
+    val parameterTypes: List<String> = emptyList(),
 ) {
     /** Stable identity used to match a target across line shifts. */
-    val key: String get() = "$filePath:$typeName:$memberName:$parameterCount"
-    val display: String get() = "$typeName.$memberName($parameterCount params) in $filePath"
+    val key: String
+        get() = buildString {
+            append("$filePath:$typeName:$memberName:$parameterCount")
+            if (parameterTypes.isNotEmpty()) append("(${parameterTypes.joinToString(",")})")
+        }
+    val display: String
+        get() = if (parameterTypes.isEmpty()) {
+            "$typeName.$memberName($parameterCount params) in $filePath"
+        } else {
+            "$typeName.$memberName(${parameterTypes.joinToString(", ")}) in $filePath"
+        }
 }
 
 @Serializable
@@ -40,9 +51,10 @@ data class CoverageTargetsFile(
         /**
          * Bumped when target derivation changes. The synthesis cache key
          * includes it, so a bundle produced before the coverage gate existed
-         * cannot be restored into a run that expects targets.
+         * or before targets carried parameter types cannot be restored into a
+         * run that expects overload-accurate targets.
          */
-        const val CURRENT_VERSION: Int = 1
+        const val CURRENT_VERSION: Int = 2
     }
 }
 
@@ -144,8 +156,14 @@ object PlacementCoverage {
             val file = File(worktree, target.filePath)
             if (!file.isFile) continue
             val cu = runCatching { StaticJavaParser.parse(file) }.getOrNull() ?: continue
+            // Comments are not qualifier placements, but JavaParser can attach
+            // a leading comment to an annotation and include it in the
+            // annotation's text. Strip comments before scanning so a comment
+            // mentioning `SomeQualifier.class` cannot satisfy coverage.
+            cu.allComments.forEach { it.remove() }
+            cu.removeComment()
             val type = findType(cu, target.typeName) ?: continue
-            val member = findMember(type, target.memberName, target.parameterCount) ?: continue
+            val member = findMember(type, target) ?: continue
             if (hasQualifier(member, qualifierSimpleNames)) covered += target
         }
         val coveredKeys = covered.mapTo(mutableSetOf()) { it.key }
@@ -180,22 +198,22 @@ object PlacementCoverage {
     ): List<CoverageTarget> {
         val out = LinkedHashMap<String, CoverageTarget>()
 
-        fun add(owner: Node?, name: String, arity: Int) {
+        fun add(owner: Node?, name: String, arity: Int, parameterTypes: List<String>) {
             val typeName = enclosingTypeName(owner) ?: return
-            val target = CoverageTarget(filePath, typeName, name, arity, start)
+            val target = CoverageTarget(filePath, typeName, name, arity, start, parameterTypes)
             out.putIfAbsent(target.key, target)
         }
 
         cu.findAll(MethodDeclaration::class.java).forEach { method ->
             val range = method.range.orElse(null) ?: return@forEach
             if (range.begin.line <= end && range.end.line >= start) {
-                add(method, method.nameAsString, method.parameters.size)
+                add(method, method.nameAsString, method.parameters.size, normalizedParameterTypes(method.parameters))
             }
         }
         cu.findAll(ConstructorDeclaration::class.java).forEach { ctor ->
             val range = ctor.range.orElse(null) ?: return@forEach
             if (range.begin.line <= end && range.end.line >= start) {
-                add(ctor, ctor.nameAsString, ctor.parameters.size)
+                add(ctor, ctor.nameAsString, ctor.parameters.size, normalizedParameterTypes(ctor.parameters))
             }
         }
         return out.values.toList()
@@ -223,17 +241,38 @@ object PlacementCoverage {
 
     private fun findMember(
         type: TypeDeclaration<*>,
-        name: String,
-        arity: Int,
+        target: CoverageTarget,
     ): Node? {
-        type.members.filterIsInstance<MethodDeclaration>()
-            .firstOrNull { it.nameAsString == name && it.parameters.size == arity }
-            ?.let { return it }
-        type.members.filterIsInstance<ConstructorDeclaration>()
-            .firstOrNull { it.nameAsString == name && it.parameters.size == arity }
-            ?.let { return it }
-        return null
+        val methods = type.members.filterIsInstance<MethodDeclaration>()
+            .filter { it.nameAsString == target.memberName && it.parameters.size == target.parameterCount }
+        val constructors = type.members.filterIsInstance<ConstructorDeclaration>()
+            .filter { it.nameAsString == target.memberName && it.parameters.size == target.parameterCount }
+        val candidates: List<Node> = methods + constructors
+        if (target.parameterTypes.isEmpty()) return candidates.firstOrNull()
+        return candidates.firstOrNull { node ->
+            val parameters = when (node) {
+                is MethodDeclaration -> node.parameters
+                is ConstructorDeclaration -> node.parameters
+                else -> emptyList()
+            }
+            normalizedParameterTypes(parameters) == target.parameterTypes
+        }
     }
+
+    /**
+     * Erases type-use annotations and formatting whitespace so the C-1
+     * signature still matches the annotated tree, while keeping generic
+     * arguments and varargs distinguishable across overloads.
+     */
+    private fun normalizedParameterTypes(parameters: List<Parameter>): List<String> =
+        parameters.map { parameter ->
+            val type = parameter.type.clone()
+            type.findAll(AnnotationExpr::class.java).forEach { it.remove() }
+            val text = type.asString().replace(WHITESPACE, "")
+            if (parameter.isVarArgs) "$text..." else text
+        }
+
+    private val WHITESPACE = Regex("\\s+")
 
     private fun hasQualifier(node: Node, qualifierSimpleNames: Set<String>): Boolean =
         node.findAll(AnnotationExpr::class.java).any { annotation ->

@@ -27,6 +27,12 @@ pre-extension form.
 
 ### Synthesis (`synthesis.md`, `SynthesisStage`)
 
+- The synthesis agent is blind to benchmark identity, commit/parent hashes, and
+  the human bug description. The template renders only the checker policy and
+  either the two-step abstract bug-class invariant or the single-step production
+  diff. The abstractor prompt (`synthesis_abstract.md`, `AbstractionStage`)
+  receives only the production diff; a blank abstraction is a transient failure
+  rather than a fallback to the benchmark description.
 - Capability/restriction lists are rendered from the policy. Enabled-only
   capability lists may carry a suffix naming late features actually enabled by
   ceiling or override:
@@ -102,7 +108,9 @@ pre-extension form.
 
 - Diagnostics arriving through tooling channels are sanitized by
   `CheckerLogRedactor` on the pipeline side and by `redact-checker-output.py`
-  inside `run-checker.sh`. Sensitive annotation arguments (`@IntRange`/`@MinLen`
+  inside `run-checker.sh` unless `repair.redact_diagnostics` is `false` (default
+  `true`), which disables both paths for repair and omits the sanitization
+  clause from the prompt. Sensitive annotation arguments (`@IntRange`/`@MinLen`
   bounds, `@Regex` patterns, `@KeyFor` map names, contract expressions), quoted
   `found:`/`required:` values, and literal comparison arguments are replaced with
   `[REDACTED]`, `<contract redacted>`, or `<bound redacted>`.
@@ -113,10 +121,18 @@ pre-extension form.
 - Annotation and qualifier names — including polymorphic qualifier FQCNs —
   severities, paths, and line/column numbers remain public and are preserved.
 - Qualifier names in the prompt are **public**; the repair stage does not hide
-  them. The annotated baseline is frozen by default: declarations, signatures,
-  type annotations, tests, build scripts, `package-info.java`, and `.astub`
-  files may not change. Any `CertifiedGuards` call in the tree is part of that
-  frozen baseline: never add, remove, rename, or change its literals.
+  them. Editable code is limited to statements and expressions inside method,
+  constructor, compact-constructor, and static/instance-initializer bodies plus
+  field initializer expressions; declarations, signatures, headers, `throws`
+  clauses, type parameters, field declarations, type annotations, tests, build
+  scripts, `package-info.java`, and `.astub` files stay frozen by default. Any
+  `CertifiedGuards` call in the tree is part of that frozen baseline: never
+  add, remove, rename, or change its literals.
+- The repair prompt documents `./run-compile.sh` (the same `testCompileTask`
+  compile gate used for acceptance), `./run-checker.sh` (which also runs
+  configured pre-checker production/generated compile tasks before checking),
+  and that generated sources under `build/` must be changed by editing and
+  regenerating their real source.
 - `repair.declaration_annotations: application_added` is the one exception. It
   lets repair remove or rewrite declaration annotations that application added,
   but never annotations present in clean C-1, and never a new declaration-
@@ -162,7 +178,8 @@ thresholds, or a bounded ablation; it must never become an off-switch for them.
 | :--- | :--- |
 | `src/test/kotlin/pipeline/stages/PromptTemplatesTest.kt` | Strict substitution, unknown/value-introduced placeholder errors, lenient `render()`. |
 | `src/test/kotlin/pipeline/config/FreedomPolicyTest.kt` | Ceiling/feature enablement, byte-identical L0–L2 lists and enabled-only late suffix, declarative contract/dependent rules, `requiredProcessor` hints, strict source-shape rule without guards, config-only overrides. |
-| `src/test/kotlin/pipeline/stages/SynthesisPromptTest.kt` | Level-specific rule rendering, feature promotion without template edits, strict source shape unless guards enabled, empty guard section below L4 and ids/signatures only at L4 (`guard-decision.json` reference). |
+| `src/test/kotlin/pipeline/stages/SynthesisPromptTest.kt` | Level-specific rule rendering, feature promotion without template edits, strict source shape unless guards enabled, empty guard section below L4 and ids/signatures only at L4 (`guard-decision.json` reference), no benchmark identity/commit/description. |
+| `src/test/kotlin/pipeline/stages/AbstractionPromptTest.kt` | The abstractor prompt renders only the production diff; no benchmark identity, commit hashes, or bug description. |
 | `src/test/kotlin/pipeline/stages/ApplicationPromptTest.kt` | Legacy mutation strings at L0–L2, policy-driven poly/guard rules, no unresolved placeholders, exactly-one literal-only call wording and helper ban, no `CertifiedGuards` reference when disabled, budgeted checker self-check and contract-expression rules, semantic (not merely provable) field qualifiers and the narrowed self-check. |
 | `src/test/kotlin/pipeline/stages/BoundaryRulesSectionTest.kt` | Boundary section empty below L3 or when explicitly disabled; pre-supplied stub rules in both prompts; no new rule text. |
 | `src/test/kotlin/pipeline/stages/GuardTemplatesTest.kt` | Deterministic emission, id/signature catalog, literal-only arguments, source/catalog digests, harness-emitted source round-trip, feature-gated helper validation. |
