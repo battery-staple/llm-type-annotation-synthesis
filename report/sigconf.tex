@@ -333,7 +333,7 @@ We collected 13 bug families, comprising 44 bugs, that we believed could have be
 \end{table*}
 
 \subsection{Cost}
-We observed that runs typically used between 1M and 20M tokens, with token usage approximately evenly distributed between Abstraction and Repair. Runs of both sections took 40 minutes on average, with some hitting our full hour timeout. Over all runs done for testing, we used approximately 6B tokens; this large expenditure and run duration was a primary impediment to running further experiments.
+We observed that runs typically used between 1M and 20M tokens, with token usage approximately evenly distributed between Abstraction and Repair. Runs of both sections took 40 minutes on average (including retries on failures like guardrail violations), with some hitting our full timeout. Over all runs done for testing, we used approximately 6B tokens; this large expenditure and run duration was a primary impediment to running further experiments.
 
 \section{Conclusion and Future Work}
 
