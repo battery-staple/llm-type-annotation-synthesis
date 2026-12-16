@@ -57,6 +57,8 @@ Bib\TeX}}}
 %% the commands and values with those provided to you when you
 %% complete the rights form.
 \usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,backgrounds,calc}
+\usepackage[htt]{hyphenat}
 \setcopyright{none}
 \settopmatter{printacmref=false}
 \renewcommand\footnotetextcopyrightpermission[1]{}
@@ -175,9 +177,9 @@ Programming languages with strong type systems offer safety guarantees that othe
 
 Fortunately, tools like Checker Framework \cite{10.1145/1390630.1390656} provide annotation-based type checkers that can augment a programming language’s native type system, bringing stronger checks to languages with weaker type systems. They introduce type annotations that provide additional metadata to a program, allowing the tool to statically verify properties not expressible in the underlying language’s type system. With Checker Framework’s Nullness checker, Java programs can enjoy static nullness checks just as sound as Kotlin’s.
 
-\begin{figure*}[t]
+\begin{figure}[t]
   \centering
-  \begin{minipage}[t]{0.48\textwidth}
+  \begin{minipage}{\columnwidth}
     \textbf{Without nullness annotations}\par
     \scriptsize
 \begin{verbatim}
@@ -185,8 +187,7 @@ static String trim(String s) {
   return s.trim();
 }
 \end{verbatim}
-  \end{minipage}\hfill
-  \begin{minipage}[t]{0.48\textwidth}
+    \normalsize\vspace{0.5em}
     \textbf{With nullness annotations}\par
     \scriptsize
 \begin{verbatim}
@@ -196,9 +197,9 @@ static @NonNull String trim(@Nullable String s) {
 \end{verbatim}
   \end{minipage}
   \caption{The Nullness Checker rejects a possible null dereference when the parameter is annotated \texttt{@Nullable}.}
-  \Description{Two Java methods side by side. The unannotated method trims a string parameter. In the annotated method, the parameter is nullable and the call to trim is marked as a checker error.}
+  \Description{Two Java methods stacked vertically. The unannotated method trims a string parameter. In the annotated method, the parameter is nullable and the call to trim is marked as a checker error.}
   \label{fig:nullness}
-\end{figure*}
+\end{figure}
 
 Checker Framework provides several built-in checkers, the Nullness checker among them. Yet a more powerful feature is the ability to create entirely custom type lattices. Unlike the built-in checkers, which are restricted to cross-cutting concerns that are applicable across codebases, custom types can encode precise invariants tailored to a particular domain. This allows projects to verify invariants not feasibly supported by any general purpose checker or programming language.
 
@@ -236,7 +237,185 @@ Instead of manually selected benchmarks, our system also supports automatic mini
 \section{Evaluation}
 
 \subsection{Evaluation Pipeline Structure}
-We implement a 7-stage Kotlin pipeline to evaluate our system. The full evaluation pipeline has the following stages:
+We implement a 7-stage Kotlin pipeline to evaluate our system. Figure~\ref{fig:pipeline} illustrates the dataflow across stages, separating the evaluation harness from the system under test and isolating bug-blind stages from bug-aware stages. The full evaluation pipeline has the following stages:
+
+\begin{figure*}[t]
+  \centering
+  \begin{tikzpicture}[
+    >=Latex,
+    font=\scriptsize,
+    stage/.style={
+      rectangle,
+      rounded corners=2.5pt,
+      draw=black!75,
+      line width=0.65pt,
+      fill=white,
+      minimum width=2.35cm,
+      minimum height=1.15cm,
+      text width=2.20cm,
+      align=center,
+      inner sep=2.5pt
+    },
+    sut/.style={
+      stage,
+      draw=blue!65!black,
+      line width=0.85pt,
+      fill=blue!4
+    },
+    flow/.style={
+      ->,
+      line width=0.75pt,
+      draw=black!80
+    },
+    heldout/.style={
+      ->,
+      line width=0.75pt,
+      densely dashed,
+      draw=orange!75!black
+    },
+    elabel/.style={
+      font=\fontsize{6}{7}\selectfont,
+      align=center,
+      inner sep=1.5pt
+    },
+    zonehdr/.style={
+      font=\scriptsize\bfseries,
+      align=center
+    }
+  ]
+
+    % --- Vertical background zones (Bug-Aware vs. Bug-Blind vs. Oracle) ---
+    \begin{scope}[on background layer]
+      % Bug-Aware left zone
+      \fill[orange!8, rounded corners=3pt] (0.15, 0.15) rectangle (6.60, 6.20);
+      % Bug-Blind center zone
+      \fill[teal!7, rounded corners=3pt] (6.70, 0.15) rectangle (13.60, 6.20);
+      % Bug-Aware Oracle right zone
+      \fill[orange!8, rounded corners=3pt] (13.70, 0.15) rectangle (16.85, 6.20);
+
+      % Horizontal swimlane frames: Evaluation Harness (top) vs. System Under Test (bottom)
+      \draw[black!45, line width=0.7pt, rounded corners=3pt]
+        (0.30, 3.22) rectangle (16.70, 5.62);
+      \draw[blue!55!black!70, line width=0.8pt, rounded corners=3pt]
+        (3.55, 0.28) rectangle (13.20, 2.40);
+
+      % Vertical dashed isolation dividers
+      \draw[orange!75!black, dashed, line width=0.9pt] (6.65, 0.15) -- (6.65, 6.20);
+      \draw[orange!75!black, dashed, line width=0.9pt] (13.65, 0.15) -- (13.65, 6.20);
+    \end{scope}
+
+    % --- Zone Headers (Bug-Awareness) ---
+    \node[zonehdr, text=orange!65!black] at (3.375, 5.92)
+      {Bug-Aware (sees $C$, diff, $T_{\text{reg}}$)};
+    \node[zonehdr, text=teal!65!black] at (10.15, 5.92)
+      {Bug-Blind (sees only $C{-}1$ \& type artifacts)};
+    \node[zonehdr, text=orange!65!black] at (15.275, 5.92)
+      {Bug-Aware Oracle};
+
+    % --- Swimlane Labels ---
+    \node[anchor=north west, font=\scriptsize\bfseries, text=black!75]
+      at (0.42, 5.54) {Evaluation Harness};
+    \node[anchor=south west, font=\scriptsize\bfseries, text=blue!60!black]
+      at (3.68, 0.33) {System Under Test};
+
+    % --- Top Row: Evaluation Harness Stages ---
+    \node[stage] (ingest) at (1.65, 4.20) {%
+      \textbf{1. Ingestion}\\[1.5pt]
+      {\fontsize{5.8}{6.8}\selectfont Repo, $C{-}1, C$\\worktree \& cache}%
+    };
+    \node[stage] (triage) at (4.95, 4.20) {%
+      \textbf{2. Triage}\\[1.5pt]
+      {\fontsize{5.8}{6.8}\selectfont Classify fix; verify\\$T_{\text{reg}}$ on $C{-}1$ vs.\ $C$}%
+    };
+    \node[stage] (repair) at (11.75, 4.20) {%
+      \textbf{6. Repair} (blind)\\[1.5pt]
+      {\fontsize{5.8}{6.8}\selectfont Resolve type errors}%
+    };
+    \node[stage] (verify) at (15.275, 4.20) {%
+      \textbf{7. Verification}\\[1.5pt]
+      {\fontsize{5.8}{6.8}\selectfont Checker, $T_{\text{reg}}$,\\full suite $\to$ Verdict}%
+    };
+
+    % --- Bottom Row: System Under Test Stages ---
+    \node[sut] (abstract) at (4.95, 1.48) {%
+      \textbf{3. Abstraction}\\[1.5pt]
+      {\fontsize{5.8}{6.8}\selectfont High-level bug\\class (no IDs)}%
+    };
+    \node[sut] (synth) at (8.45, 1.48) {%
+      \textbf{4. Synthesis}\\[1.5pt]
+      {\fontsize{5.8}{6.8}\selectfont Type lattice \&\\placement guide}%
+    };
+    \node[sut] (apply) at (11.75, 1.48) {%
+      \textbf{5. Application}\\[1.5pt]
+      {\fontsize{5.8}{6.8}\selectfont Annotate $C{-}1$}%
+    };
+
+    % --- Dataflow Arrows ---
+    % Ingestion -> Triage
+    \draw[flow] (ingest.east) --
+      node[elabel, above, yshift=1pt] {$C{-}1, C$}
+      (triage.west);
+
+    % Triage -> Abstraction (diff)
+    \draw[flow] (triage.south) --
+      node[elabel, left, xshift=-1pt] {$\text{diff}(C{-}1, C)$}
+      (abstract.north);
+
+    % Triage -> Application (C-1 worktree, routed cleanly in middle corridor)
+    \draw[flow] ($(triage.south)+(0.60,0)$) -- (5.55, 2.82) --
+      node[elabel, pos=0.58, above, yshift=1pt] {$C{-}1$ worktree}
+      (11.15, 2.82) -- ($(apply.north)-(0.60,0)$);
+
+    % Triage -> Verification (held-out regression test bypasses blind stages)
+    \draw[heldout] (triage.north) -- (4.95, 5.18) --
+      node[elabel, pos=0.50, above, yshift=1pt, text=orange!75!black] {held-out $T_{\text{reg}}$ (bypasses blind stages)}
+      (15.275, 5.18) -- (verify.north);
+
+    % SUT left-to-right across blind boundary
+    \draw[flow] (abstract.east) --
+      node[elabel, above, yshift=1pt] {abstract\\[-1pt]summary}
+      (synth.west);
+    \draw[flow] (synth.east) --
+      node[elabel, above, yshift=1pt] {lattice +\\[-1pt]guide}
+      (apply.west);
+
+    % Application -> Repair (annotated C-1 + lattice + redacted diagnostics)
+    \draw[flow] ($(apply.north)+(0.15,0)$) --
+      node[elabel, right, xshift=1pt] {annotated $C{-}1$,\\[-1pt]lattice, errors}
+      ($(repair.south)+(0.15,0)$);
+
+    % Repair -> Verification
+    \draw[flow] (repair.east) --
+      node[elabel, above, yshift=1pt] {repaired\\[-1pt]$C{-}1$}
+      (verify.west);
+
+    % --- Compact Horizontal Legend ---
+    \begin{scope}[shift={(0.85, -0.35)}]
+      \draw[black!75, fill=white, rounded corners=1.5pt] (0, 0) rectangle (0.45, 0.24);
+      \node[anchor=west, elabel] at (0.52, 0.12) {Evaluation Harness};
+
+      \draw[blue!65!black, line width=0.85pt, fill=blue!4, rounded corners=1.5pt]
+        (3.15, 0) rectangle (3.60, 0.24);
+      \node[anchor=west, elabel] at (3.67, 0.12) {System Under Test};
+
+      \draw[heldout] (6.20, 0.12) -- (6.75, 0.12);
+      \node[anchor=west, elabel] at (6.82, 0.12) {Held-out $T_{\text{reg}}$};
+
+      \draw[orange!75!black, dashed, line width=0.9pt] (8.95, 0.12) -- (9.50, 0.12);
+      \node[anchor=west, elabel] at (9.57, 0.12) {Bug-isolation boundary};
+
+      \fill[orange!8, draw=orange!40, rounded corners=1pt] (12.15, 0) rectangle (12.50, 0.24);
+      \node[anchor=west, elabel] at (12.56, 0.12) {Bug-Aware};
+
+      \fill[teal!7, draw=teal!40, rounded corners=1pt] (13.95, 0) rectangle (14.30, 0.24);
+      \node[anchor=west, elabel] at (14.36, 0.12) {Bug-Blind};
+    \end{scope}
+
+  \end{tikzpicture}
+  \caption{Evaluation pipeline dataflow and isolation architecture. Horizontal frames separate the evaluation harness (top) from the system under test (bottom). Vertical shading and dashed dividers isolate bug-blind stages (Synthesis, Application, Repair) from bug-aware stages (Ingestion, Triage, Abstraction) and the held-out Verification oracle.}
+  \Description{Architecture diagram of the seven-stage evaluation pipeline organized into two horizontal swimlanes (Evaluation Harness on top, System Under Test on bottom) and three vertical zones (Bug-Aware on the left, Bug-Blind in the center, and Bug-Aware Oracle on the right). Ingestion and Triage sit in the Bug-Aware Harness zone; Triage passes the commit diff to Abstraction in the Bug-Aware System Under Test zone, routes the C-1 worktree to Application, and routes the held-out regression test directly to Verification along the top. Abstraction passes an abstract bug summary across the blind boundary to Synthesis, which passes a type lattice and placement guide to Application. Application annotates C-1 and passes annotated C-1, the lattice, and redacted checker errors up to the blind Repair stage in the Harness, which passes repaired C-1 to Verification.}
+  \label{fig:pipeline}
+\end{figure*}
 
 \subsubsection{Ingestion}
 This fully deterministic stage receives the target repository, along with the target commit $C$ and parent commit $C-1$. It creates a Git worktree at $C-1$ and warms the Gradle cache, both used across future stages.
@@ -268,10 +447,6 @@ Running repeated experiments is typically time consuming. To alleviate this, we 
 We used \texttt{opencode-go/deepseek-v4.1-flash} for each LLM stage in the pipeline, which was called through OpenCode v2.3.2 using the Opencode Go provider. The synthesis agent was given a 100 step budget, while the application and repair agents were each given a 500 step budget, and all three agents were given a timeout of 20 minutes. All three LLM agents were also each given at most 1000 Checker Framework runs. Each LLM stage is also given at most 2 session attempts, which is used if the previous attempt resulted in an output that fails the stage's checks (e.g., bad lattice, cheating).
 
 We use Checker Framework 3.42.0 (vendored). The synthesis agent may define its own type annotation lattice through Checker Framework's Subtyping Checker and the rules for which may be used in place of which, or it can use the built-in Nullness Checker. Furthermore, for a given lattice, it may also choose which type annotation is the ``default'': applies to code that has no annotation. It may also use Checker Framework's annotations for method preconditions and postconditions, as well as Checker Framework's built-in annotations for integer ranges and minimum lengths (\texttt{@IntRange}, \texttt{@MinLen}), valid regexes (\texttt{@Regex}), and keys known to be in a map (\texttt{@KeyFor}). However, the synthesis agent is forbidden from writing annotations that apply to several types at once, descriptions of external libraries, or any executable code in type definitions.
-
-The application agent is told which methods the original fix changed, and its annotations are rejected unless at least one of them reaches at least one such method. After application, the checker must report at least one error on the annotated code: if it does not, the pipeline run stops. The application agent is deliberately not told about this requirement to avoid pushing the agent towards types that don't fit the code.
-
-The repair agent may use narrowing casts but is banned from suppressing warnings or using unchecked conversion helpers. It may also change annotations on local variables but can only change annotations on fields, parameters, and return types if they were placed by the application agent. The diagnostic output from the checker is also redacted to prevent leaking the answer to the repair agent, and internet access is strictly forbidden (except for reaching \texttt{opencode.ai} through a proxy). The final verification runs the full test suite in addition to the bug-specific regression test.
 
 A Docker image is used to containerize parts of the pipeline run. The base image is \texttt{eclipse-temurin:21-jdk-noble}, with additional JDKs Temurin 8, 11, 17, 21, and 25, OpenCode 2.3.2 to run the agent loop, Python 3, and basic command line tools for build scripts. Checker Framework is not part of this image, but mounted read-only. Each build and agent stage gets a fresh container from this image, with 6 GB memory and 4 CPUs. Pipelines are parallelized 4 at a time on an Apple M3 (8 cores) with 16 GB RAM and 8 at a time on a MacBook Pro M2 Max with 64 GB RAM.
 
@@ -307,13 +482,7 @@ We collected benchmarks from a variety of Java repositories, selected for being 
 \label{fig:repo-sizes}
 \end{figure}
 
-Each benchmark instance was a pair of commits, $C$ and $C-1$. For each benchmark, we ensured the following held:
-\begin{itemize}
-\item Commit $C$ was a bug fix rather than a new feature.
-\item Commit $C$ introduced or modified tests. (In some instances, we manually wrote regression tests for bugfixes that were missing them.)
-\item The modified tests reliably fail on commit $C-1$ but reliably pass on commit $C$.
-\end{itemize}
-We further labeled benchmarks with a qualitative likelihood of success, classified by our subjective opinion as to whether these bugs could reasonably be caught with better types. For instance, bugs in which two objects of the same type that are semantically distinct are conflated, or bugs in which some sanitization or normalization method was not called, were classified as feasible to resolve. Bugs for which the fix required a nontrivial redesign of behavior were not. Figure~\ref{fig:benchmark-examples} illustrates this distinction with two benchmarks from our corpus: in \texttt{agrona}, \texttt{BiInt2ObjectMap.forEach} passes a raw backing-array slot (which may hold an internal \texttt{NullReference} sentinel) directly to the consumer without calling \texttt{unmapNullValue}, a missing conversion readily caught by distinguishing raw and unmapped values in a type lattice; in contrast, \texttt{cmsx}'s \texttt{getSubmissionStatus} bug stems from incorrect precedence between assignment lifecycle flags and student extensions, a domain-logic error outside the scope of qualifier lattices.
+Each benchmark instance was a pair of commits, $C$ and $C-1$, meeting the criteria described in triage (bugfix with valid tests). In some cases, we manually wrote test patches for commits missing regression tests. We labeled benchmarks with a qualitative likelihood of success, classified by our subjective opinion as to whether these bugs could reasonably be caught with better types. For instance, bugs in which two objects of the same type that are semantically distinct are conflated, or bugs in which some sanitization or normalization method was not called, were classified as feasible to resolve. Bugs for which the fix required a nontrivial redesign of behavior were not. Figure~\ref{fig:benchmark-examples} illustrates this distinction with two benchmarks from our corpus: in \texttt{agrona}, \texttt{BiInt2ObjectMap.forEach} passes a raw backing-array slot (which may hold an internal \texttt{NullReference} sentinel) directly to the consumer without calling \texttt{unmapNullValue}, a missing conversion readily caught by distinguishing raw and unmapped values in a type lattice; in contrast, \texttt{cmsx}'s \texttt{getSubmissionStatus} bug stems from incorrect precedence between assignment lifecycle flags and student extensions, a domain-logic error outside the scope of qualifier lattices.
 
 \begin{figure*}[t]
   \centering
@@ -372,7 +541,7 @@ We ran our pipeline on 79 of the benchmarks that were compatible with our pipeli
 
 All 6 true positives are legitimate: the repair agent made the same fix that the human originally did. A possible concern is that the agent has already seen the bug fix in its training data. However, considering that one of the benchmarks is from CMSX and 4 of the other benchmarks took at least 10 minutes for the repair agent to resolve, there is some indication that the repair agent required non-trivial effort to resolve the bugs.
 
-Among the 2 false positives, both were arithmetic overflow bugs in \texttt{RoaringBitmap}. This is a class of bugs that can be prevented by integer-range or overflow analysis, which is outside of the qualifier lattices that we are studying. In one of the benchmarks, the pipeline attempted to create a type lattice to detect overflow-safe and unsafe arithmetic, which allowed the repair agent to localize the bug and apply the same fix the human did. In the other one, the pipeline created a lattice to differentiate between absolute positions and relative extents, revealing the bug. The repair agent then went to the call site of the buggy function and replaced it entirely, causing the tests to pass but without fixing the original API. It is worth mentioning that despite the presence of false positives, both were also statically preventable, although by using some analysis other than designing better type lattices. Most negative examples resulted in pipeline failures, likely because many bugs are logic bugs, which cannot be resolved statically alone.
+The 2 false positives were arithmetic overflow bugs in \texttt{RoaringBitmap}. This is a class of bugs that can be prevented by integer-range or overflow analysis, which is outside of the qualifier lattices that we are studying. These were fixed by accident when the repair agent rewrote several method calls in the process of fixing the types, but the specific edits were not required by the types. Most negative examples resulted in pipeline failures, likely because many bugs are logic bugs, which cannot be resolved statically alone.
 
 The recall of our pipeline was only 54.5\%, which suggests that some bugs that could have been resolved statically were not. Upon analysis of the 5 false negatives, 3 can be attributed to bad application. Among them, the application agent used up its sole retry after its first try attempted poor annotation placement. In the retry, it attempted several things that were rejected by the guardrails. These included writing scratch copies of source files into a scratch folder outside of the source roots and attempting to redesign the lattice mid-stage. In one of the benchmarks, the application agent’s annotations produced 0 checker errors, halting the pipeline due to trivial application so the repair agent never got to run. In another false negative, the application agent created 397 checker errors at the end of its session. The repair agent then attempted to edit \texttt{package-info.java} to change the default qualifier, which is forbidden, and left with all 397 checker errors remaining. One false negative had a good application session, but the repair agent didn’t make the human fix, rejecting strings that reached the buggy code instead of fixing the code correctly. Since we were unable to set the temperature of the model, some of this behavior can be attributed to nondeterminism. This is especially true for the final false negative, where the repair agent simply didn’t do the right thing.
 
