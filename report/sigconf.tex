@@ -323,6 +323,17 @@ When multiple bugs were caused by the same type of error, we grouped them into a
 
 \section{Results}
 
+\subsection{Token Cost}
+Figure~\ref{fig:token-cost} shows the LLM token usage of each pipeline run across our 79 benchmarks, summed over every agent turn in the run. A median run consumed 384k input tokens and 23k output tokens; across all runs the pipeline consumed 35.0M input and 2.2M output tokens. The distribution has a long tail, with two runs exceeding 1.9M input tokens.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{figures/token_cost_histogram}
+  \caption{Input and output tokens per pipeline run (78 of 79 benchmarks). Tokens of stages served from the cache are not counted; one run was served entirely from the cache and is omitted.}
+  \Description{Two stacked histograms. Input tokens per run are concentrated below 0.6 million, with a median of 0.38 million and two outliers near 2 and 2.5 million. Output tokens per run range from about 7 thousand to 86 thousand, with a median of 23 thousand.}
+  \label{fig:token-cost}
+\end{figure}
+
 \section{Conclusion and Future Work}
 
 \section{Template Overview}
