@@ -147,12 +147,7 @@ conference title from your rights confirmation email}{June 03--05,
 %% The abstract is a short summary of the work to be presented in the
 %% article.
 \begin{abstract}
-  A clear and well-documented \LaTeX\ document is presented as an
-  article formatted for publication by ACM in a conference proceedings
-  or journal publication. Based on the ``acmart'' document class, this
-  article presents and explains many of the common variations, as well
-  as many of the formatting elements an author may use in the
-  preparation of the documentation of their work.
+  Well-designed type systems prevent many classes of bugs from ever being compiled, which only allows code that fulfills some notion of safety to ever be written. However, due to annotation burden, developers often find it tedious to design or use good types. Conversely, LLMs excel in handling tedious tasks, but are prone to making mistakes without guidance. We narrow our focus to domain-specific custom types and naturally explore whether an LLM can design good type systems using Checker Framework's Subtyping Checker and apply them to Java codebases effectively. To investigate this question, we build a multi-stage pipeline with separate agents for type annotation synthesis and application, and another agent for codebase repair given the newly applied types. To evaluate our pipeline, we curate benchmarks from a variety of Java repositories, collecting bug fix commits with varying levels of expected success. We also identify bugs with a similar root cause to evaluate the generalizability of LLM-generated type lattices.
 \end{abstract}
 
 %%
@@ -208,13 +203,115 @@ Your, Paper}
 \maketitle
 
 \section{Introduction}
-Programming languages with strong type systems offer safety guarantees that others cannot, preventing a wide class of errors from ever being raised at runtime \cite{10.1145/1390630.1390656}. A well-known example is Kotlin's null-safety, a simple type system feature that statically prevents null pointer exceptions \cite{Kotlin_Help}, often dubbed "The Billion-Dollar Mistake" for its pervasiveness and destructiveness in Java codebases. Another example is Rust, whose type system is designed to enforce memory safety; an improvement from other low-level languages such as C/C++. Languages with well-designed type systems that can prevent bugs from ever being run draw many developers towards them; Google favors Kotlin over Java for android development \cite{Android_Developers} and recently launched an initiative to migrate legacy C/C++ codebases to Rust \cite{Kavukcuoglu_2026}.
+Programming languages with strong type systems offer safety guarantees that others cannot, preventing a wide class of errors from ever being raised at runtime \cite{10.1145/1390630.1390656}. These guarantees exist to varying degrees across programming languages. For instance, Java’s strong static type system provides no defense against null pointer exceptions, a design choice often labeled “The Billion-Dollar Mistake” for its pernicious effects across billions of lines of Java code \cite{Hoare_2009_BillionDollarMistake,Oracle_JLS17}. In contrast, languages like Kotlin encode nullability into their type systems, statically eliminating entire classes of bugs \cite{Kotlin_Help}.
 
-However, some developers may find languages with strong type systems difficult or tedious to use \cite{10.1145/3428200,10.1145/3238147.3238173} due to the (perceived) boilerplate that type annotations introduce. Annotating even a single variable by hand can take a long time, and human developers often make mistakes in applying annotations, which is detrimental to code accuracy \cite{10.1145/3238147.3238173}. Given that the gap between the benefits of well-designed type systems and annotation burden places on human developers, automating type annotations is an open line of research \cite{10.1145/3238147.3238173}.
+Fortunately, tools like Checker Framework \cite{10.1145/1390630.1390656} provide annotation-based type checkers that can augment a programming language’s native type system, bringing stronger checks to languages with weaker type systems. They introduce type annotations that provide additional metadata to a program, allowing the tool to statically verify properties not expressible in the underlying language’s type system. With Checker Framework’s Nullness checker, Java programs can enjoy static nullity checks just as sound as Kotlin’s.
+
+
+\begin{figure*}[t]
+  \centering
+  \begin{minipage}[t]{0.48\textwidth}
+    \textbf{Without nullness annotations}\par
+    \scriptsize
+\begin{verbatim}
+static String trim(String s) {
+  return s.trim();
+}
+\end{verbatim}
+  \end{minipage}\hfill
+  \begin{minipage}[t]{0.48\textwidth}
+    \textbf{With nullness annotations}\par
+    \scriptsize
+\begin{verbatim}
+static @NotNull String trim(@Nullable String s) {
+  return s.trim(); // checker error!
+}
+\end{verbatim}
+  \end{minipage}
+  \caption{The Nullness Checker rejects a possible null dereference when the parameter is annotated \texttt{@Nullable}.}
+  \Description{Two Java methods side by side. The unannotated method trims a string parameter. In the annotated method, the parameter is nullable and the call to trim is marked as a checker error.}
+  \label{fig:nullness}
+\end{figure*}
+
+
+Checker Framework provides several built-in checkers, the Nullness checker among them. Yet a more powerful feature is the ability to create entirely custom type lattices. Unlike the built-in checkers, which are restricted to cross-cutting concerns that are applicable across codebases, custom types can encode precise invariants tailored to a particular domain. This allows projects to verify invariants not feasibly supported by any general purpose checker or programming language.
+
+
+Languages like Kotlin and Rust, with their stronger type systems, have seen widespread adoption. Google favors Kotlin over Java for android development \cite{Android_Developers} and recently launched an initiative to migrate legacy C/C++ codebases to Rust \cite{Kavukcuoglu_2026}. Yet tools like Checker Framework—and their custom lattices in particular—are much less popular, despite their empirical efficacy in preventing bugs \cite{10.1145/2660267.2660343,10.1145/3377811.3380341,10.1145/3428200,Dietl_2011_PluggableTypeCheckers,Gordon_2013_JavaUI,Johnson_2004_UserKernel}.
+
+
+Developers’ distaste for these features owe to several factors. One is the annotation burden: like standard types, domain-specific type annotations typically must be applied across large swaths of the codebase for maximum efficacy \cite{10.1145/3238147.3238173,10.1145/1390630.1390656,Dietl_2011_PluggableTypeCheckers}. Annotating a large legacy codebase with a new annotation takes significant effort when done by hand. Developers also frequently make mistakes in choosing correct annotations at each declaration, which is detrimental to code accuracy \cite{10.1145/3238147.3238173}. Another primary issue is type lattice synthesis. Unlike built-in types already present in a programming language, domain-specific types must be created by the developer, adding additional friction and making such approaches unappealing to developers \cite{Christakis_2016_ProgramAnalysis}. Given these challenges, simplifying type annotation application and synthesis are both open lines of research \cite{10.1145/3238147.3238173,Kellogg_2022_Thesis,Banerjee_2019_NullAway}. Often, these approaches compromise either soundness or flexibility in pursuit of ease of use.
+
+
+Our work takes an alternative approach. Instead of making it easier for developers to create and apply type annotations, we seek to automate the entire process. LLM agents have shown promise in type annotation application and static analyzer synthesis \cite{Karimipour_2025_NullRepair,Yang_2025_KNighter}, which suggests they may be equipped to this task. We thus pose the following research questions:
+
+\textbf{RQ1:} Can an LLM synthesize useful domain-specific type annotations that prevent real bugs?
+
+\textbf{RQ2:} Can an LLM apply domain-specific annotations precisely across a codebase?
+
+\textbf{RQ3:} Can type lattices generated to fix one bug generalize to resolve unseen bugs?
 
 \section{Approach}
 
+Autonomous generation of domain-specific type annotations across a codebase takes two primary steps. First, domain-specific type lattices must be generated; then, they must be applied across the codebase.
+
+\subsection{Synthesis}
+To ground synthesized lattices in the codebase, we first curate a set of bugfix commits whose bugs we believe could have been statically prevented with a well-defined type annotation lattice. Then, for each bug, we try to synthesize a lattice that would do just that.
+
+To ensure generalizability across different bugs in the same class, it is essential that the lattices produced by our system do not encode any detailed information about the bug, such as its location, relevant identifiers, particular syntax patterns, etc. An ideal lattice would capture the underlying type of bug, not its particular instantiation.
+
+We enforce this with a two-agent synthesis pipeline. First, we give the diff of the fix to an ``Abstraction'' agent, which extracts from the bug the underlying invariant that was violated. This agent produces a few-sentence summary, which is passed to the next agent, the ``Synthesis'' agent. The Synthesis agent is tasked with creating the lattice and accompanying documentation. Using just the abstract summary, it creates a general lattice targeting the underlying invariant, not the specific bug.
+
+\subsection{Application}
+Once the lattice is produced, we must annotate the codebase. For large codebases and certain annotations, this task may require introducing hundreds of annotations, so we use a new agent with fresh context for the Application stage. This also ensures that the Application agent receives no information about the bug beyond the lattice and its documentation.
+
+\subsection{Triage}
+Instead of manually selected benchmarks, our system also supports automatic mining of bugfix commits. This works relatively simply: it loops over recent commits in a repository and, for each one, uses an LLM as a classifier over the diff to determine whether the commit is a pure bug fix. This LLM also outputs any regression tests introduced by the commit. It then verifies that the regression test passes after the commit but fails on the previous commit. This can be used to streamline benchmark selection or to produce sample benchmarks.
+
 \section{Evaluation}
+
+\subsection{Evaluation Pipeline Structure}
+We use a 6--7 stage (one optional) Kotlin pipeline to evaluate our system. The full evaluation pipeline has the following stages:
+\begin{enumerate}
+  \item \textbf{Ingestion.} This fully deterministic stage receives the target repository, along with the target commit $C$ and parent commit $C-1$. It creates a Git worktree at $C-1$ and warms the Gradle cache, both used across future stages.
+  \item \textbf{Preflight (optional).} This fully deterministic stage checks that the system can set up the environment needed so $C-1$ is supported by the pipeline. It ensures that there is a Gradle wrapper, that the code compiles both normally and with the pipeline's Checker Framework integration, and that the tests and regression tests are able to run. Importantly, this stage runs before any LLM calls and stops the pipeline prematurely if it finds that $C-1$ is incompatible.
+  \item \textbf{Triage.} There are two possible modes: manifest and crawler. In manifest mode---when running with a predefined benchmark---the stage receives the worktree at $C-1$ from Ingestion and the regression test $T_{\text{reg}}$ at $C$. The stage then verifies that $T_{\text{reg}}$ fails on $C-1$ and passes on $C$ in order to verify that $C$ is a bug-fix commit. $T_{\text{reg}}$ and its test changes are then hidden from the LLM stages and used only during final verification. In crawler mode, the stage also receives the Ingestion worktree, but this time receives a depth $d$. It then analyzes the $d$ most recent commits on the codebase and uses an LLM to determine whether or not each commit is a bugfix with a regression test (with at least 75\% confidence).
+  \item \textbf{Synthesis.} This stage receives commits $C$ and $C-1$, along with the production-only diff (i.e., no tests) between $C-1$ and $C$. Using the known bug description and fix (but without the regression test), an LLM agent (the synthesis agent) then synthesizes a Checker Framework type annotation lattice that it believes could have statically prevented the bug. It then writes the new type qualifiers to a JAR file, and generates a markdown guide for placing the type annotations to be used by the application agent. To mitigate the risk of overfitting the type lattice to the codebase or exposing the bug to subsequent stages, the synthesis agent is instructed to not name any repository-specific identifiers in the placement guide. A validation loop also ensures that the proposed lattice is compatible with Checker Framework and that the lattice shape is valid.
+  \item \textbf{Application.} This stage only receives commit $C - 1$, along with the qualifier JAR and placement guide from the previous synthesis stage. A separate LLM agent (the application agent) is instructed to modify the codebase at $C - 1$ only by adding type annotations and imports. The purpose of this stage is to insert the type annotations in the correct places across the codebase in order to 1) make the software more robust overall and 2) expose the bug in $C - 1$. Therefore, if the application agent inserts the type annotations correctly without yet fixing the bug, then compilation with Checker Framework must fail if the type lattice was designed well enough to statically prevent (or mitigate) the bug. A static analyzer enforces that the only changes are type annotations and related imports, and also catches and prevents cheating, such as casts, warning suppressions, and unrelated imports.
+  \item \textbf{Repair.} This stage receives $C - 1$ with the type application patch, as well as the qualifier JAR and the Checker Framework error log from the previous stage. Importantly, the repair agent never receives the commit $C$, the regression test, a bug description, or anything that directly says what the bug is and how to fix it. Its primary goal is to resolve type check errors in compilation, rather than fix the bug in $C - 1$. We hypothesize that if the synthesis agent designs a suitable type system and the application agent uses the new type system correctly, then the repair agent should naturally produce the bug fix as a side effect of type error resolution. Anti-cheat guards prevent warning suppressions and changing method signatures, and warn whenever the repair agent adds a type cast or changes local variable annotations.
+  \item \textbf{Verification.} This fully deterministic stage receives $C - 1$ with both patches from the application and repair agents applied. It runs the held-out regression test from the bug-fix $C$ and then the entire test suite. Finally, it gives a verdict for the pipeline run: success is determined if no Checker Framework errors remain and all tests pass, and failure is analyzed and labeled with a specific failure mode.
+\end{enumerate}
+
+\subsection{Caching}
+Running repeated experiments is typically time consuming. To alleviate this, we use a configuration-addressed cache for each stage. Once a stage completes in a given configuration with a given set of inputs, it is cached, keyed by the hash of its configuration and input values. Because each stage is a pure function of its inputs (treating the workspace state as a cached output), a cached hit is indistinguishable from a miss except for being much quicker. When a stage is rerun in the future---e.g., for an experiment that does not modify that stage or its inputs---the cached value is automatically used. This configuration cache key includes the hash of the pipeline's own Java \texttt{.class} files, so modifying the pipeline automatically invalidates stale runs' caches.
+
+\subsection{Experimental Configuration}
+We used \texttt{opencode-go/deepseek-v4.1-flash} for each LLM stage in the pipeline, which was called through OpenCode v2.3.2 using the Opencode Go provider. The synthesis agent was given a 100 step budget, while the application and repair agents were each given a 500 step budget, and all three agents are given a timeout of 20 minutes. All three LLM agents are also each given at most 1000 Checker Framework runs. Each LLM stage is also given at most 2 session attempts, which is used if the previous attempt resulted in an output that fails the stage's checks (e.g., bad lattice, cheating). If the pipeline fails due to a transient error, no retries are made.
+
+We use Checker Framework 3.42.0 (vendored). The synthesis agent may define its own type annotation lattice through Checker Framework's Subtyping Checker and the rules for which may be used in place of which, or it can use the built-in Nullness Checker. Furthermore, for a given lattice, it may also choose which type annotation is the ``default'': applies to code that has no annotation. It may also use Checker Framework's annotations for method preconditions and postconditions, as well as Checker Framework's built-in annotations for integer ranges and minimum lengths (\texttt{@IntRange}, \texttt{@MinLen}), valid regexes (\texttt{@Regex}), and keys known to be in a map (\texttt{@KeyFor}). However, the synthesis agent is forbidden from writing annotations that apply to several types at once, descriptions of external libraries, or any executable code in type definitions.
+
+The application agent is told which methods the original fix changed, and its annotations are rejected unless at least one of them reaches at least one such method. After application, the checker must report at least one error on the annotated code: if it does not, the pipeline run stops. The application agent is deliberately not told about this requirement to avoid pushing the agent towards types that don't fit the code.
+
+The repair agent may use narrowing casts but is banned from suppressing warnings or using unchecked conversion helpers. It may also change annotations on local variables but can only change annotations on fields, parameters, and return types if it was placed by the application agent. The diagnostic output from the checker is also redacted to prevent leaking the answer to the repair agent, and internet access is strictly forbidden (except for reaching \texttt{opencode.ai} through a proxy). The final verification runs the full test suite in addition to the bug-specific regression test.
+
+A Docker image is used to containerize parts of the pipeline run. The base image is \texttt{eclipse-temurin:21-jdk-noble}, with additional JDKs Temurin 8, 11, 17, 21, and 25, OpenCode 2.3.2 to run the agent loop, Python 3, and basic command line tools for build scripts. Checker Framework is not part of this image, but mounted read-only. Each build and agent stage gets a fresh container from this image, with 6 GB memory and 4 CPUs. Pipelines are parallelized 4 at a time on an Apple M3 (8 cores) with 16 GB RAM and 8 at a time on [TODO: Rohen's specs]. % TODO: Fill in Rohen's machine specs
+
+\subsection{Benchmark Corpus}
+We collected benchmarks from a variety of Java repositories, selected for being mature codebases with reasonable complexity, solid test suites, at least 3,000 stars on GitHub, and a Gradle wrapper. We avoided repositories greater than 100kLoC due to cost constraints. One repository, CMSX, is private, which eliminates the possibility models have seen its patches during training.
+
+% TODO: Add figure for size of each benchmark repository (bar chart)
+
+Each benchmark instance was a pair of commits, $C$ and $C-1$. For each benchmark, we ensured the following held:
+\begin{itemize}
+  \item Commit $C$ was a bug fix rather than a new feature.
+  \item Commit $C$ introduced or modified tests. (In some instances, we manually wrote regression tests for bugfixes that were missing them.)
+  \item The modified tests reliably fail on commit $C-1$ but reliably pass on commit $C$.
+\end{itemize}
+We further labeled benchmarks with a qualitative likelihood of success, classified by our subjective opinion as to whether these bugs could reasonably be caught with better types. For instance, bugs in which two objects of the same type that are semantically distinct are conflated, or bugs in which some sanitization or normalization method was not called, were classified as feasible to resolve. Bugs for which the fix required a nontrivial redesign of behavior were not.
+% TODO: Add example of bug feasible to catch (e.g. forgetting to call unmap or whatever)
+% TODO: Add example of bug difficult to catch (e.g. CMSX getSubmissionStatus) (might not need this)
+When multiple bugs were caused by the same type of error, we grouped them into a bug family. We hypothesized that sufficiently general lattices that work for one error in a family should automatically apply to all others.
+
 
 \section{Results}
 
@@ -403,9 +500,10 @@ two-page articles (or abstracts).
 
 \section{Sectioning Commands}
 
-Your work should use standard \LaTeX\ sectioning commands:
-\verb|\section|, \verb|\subsection|, \verb|\subsubsection|,
-\verb|\paragraph|, and \verb|\subparagraph|. The sectioning levels up to
+Your work should use standard \LaTeX\ sectioning commands, such as
+\verb|\section| and \verb|\subsection|. Use
+\verb|\subsubsection|, \verb|\paragraph|, and
+\verb|\subparagraph| as needed. The sectioning levels up to
 \verb|\subsubsection| should be numbered; do not remove the numbering
 from the commands.
 
@@ -556,13 +654,12 @@ who cannot see it. They are also used by search engine crawlers for
 indexing images, and when images cannot be loaded.
 
 A figure description must be unformatted plain text less than 2000
-characters long (including spaces).  {\bfseries Figure descriptions
-  should not repeat the figure caption – their purpose is to capture
-  important information that is not already provided in the caption or
-the main text of the paper.} For figures that convey important and
-complex new information, a short text description may not be
-adequate. More complex alternative descriptions can be placed in an
-appendix and referenced in a short figure description. For example,
+characters long (including spaces). Figure descriptions should not
+repeat the caption; they should capture important information that is
+not already provided in the caption or the main text. For figures that
+convey important and complex new information, a short text description
+may not be adequate. More complex alternative descriptions can be
+placed in an appendix and referenced in a short figure description. For example,
 provide a data table capturing the information in a bar chart, or a
 structured list representing a graph.  For additional information
 regarding how best to write figure descriptions and why doing this is
@@ -656,8 +753,12 @@ main language of the paper.  For example, a French paper with
 additional titles and abstracts in English and German may start with
 the following command
 \begin{verbatim}
-\documentclass[sigconf, language=english, language=german,
-               language=french]{acmart}
+\documentclass[
+  sigconf,
+  language=english,
+  language=german,
+  language=french
+]{acmart}
 \end{verbatim}
 
 The title, subtitle, keywords and abstract will be typeset in the main
