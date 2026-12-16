@@ -514,7 +514,7 @@ Each benchmark instance was a pair of commits, $C$ and $C-1$, meeting the criter
  }
 \end{verbatim}
   \end{minipage}
-  \caption{Two contrasting benchmarks from our corpus. Left: forgetting to call unmap to sanitize a sentinel valueis statically preventable with a domain-specific type lattice. Right: misordered business-logic conditions on assignment status and extensions cannot be captured by type qualifiers alone.}
+  \caption{Two contrasting benchmarks from our corpus. Left: forgetting to call unmap to sanitize a sentinel value is statically preventable with a domain-specific type lattice. Right: misordered business-logic conditions on assignment status and extensions cannot be captured by type qualifiers alone.}
   \Description{Two Java diff snippets side by side. On the left, an Agrona diff replaces consumer.accept((V) value) with consumer.accept(unmapNullValue(value)). On the right, a CMSX diff restructures conditional checks on assignment hidden, graded, and closed statuses alongside student extensions.}
   \label{fig:benchmark-examples}
 \end{figure*}
