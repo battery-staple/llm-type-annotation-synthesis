@@ -137,7 +137,7 @@ Bib\TeX}}}
 %% The abstract is a short summary of the work to be presented in the
 %% article.
 \begin{abstract}
-  Well-designed type systems prevent many classes of bugs from ever being compiled, which only allows code that fulfills some notion of safety to ever be written. However, due to annotation burden, developers often find it tedious to design or use good types. Conversely, LLMs excel in handling tedious tasks, but are prone to making mistakes without guidance. We narrow our focus to domain-specific custom types and naturally explore whether an LLM can design good type systems using Checker Framework's Subtyping Checker and apply them to Java codebases effectively. To investigate this question, we build a multi-stage pipeline with separate agents for type annotation synthesis and application, and another agent for codebase repair given the newly applied types. To evaluate our pipeline, we curate benchmarks from a variety of Java repositories, collecting bug fix commits with varying levels of expected success. We also identify bugs with a similar root cause to evaluate the generalizability of LLM-generated type lattices. Out of 79 curated benchmarks, with 11 identified as likely statically preventable, our pipeline succeeded on 6 of them, with overall results suggesting that LLMs perform well on type system design but less so on type system application. TODO: generalizability results
+  Well-designed type systems prevent many classes of bugs from ever being compiled, which only allows code that fulfills some notion of safety to ever be written. However, due to annotation burden, developers often find it tedious to design or use good types. Conversely, LLMs excel in handling tedious tasks, but are prone to making mistakes without guidance. We narrow our focus to domain-specific custom types and naturally explore whether an LLM can design good type systems using Checker Framework's Subtyping Checker and apply them to Java codebases effectively. To investigate this question, we build a multi-stage pipeline with separate agents for type annotation synthesis and application, and another agent for codebase repair given the newly applied types. To evaluate our pipeline, we curate benchmarks from a variety of Java repositories, collecting bug fix commits with varying levels of expected success. We also identify bugs with a similar root cause to evaluate the generalizability of LLM-generated type lattices. Out of 79 curated benchmarks, with 11 identified as likely statically preventable, our pipeline succeeded on 6 of them, with overall results suggesting that LLMs perform well on type system design but less so on type system application. In our generalizability evaluation across 4 multi-bug families (10 bugs), lattices synthesized from a single source bug generalized to at least one unseen bug in all 3 families where the source bug passed, resolving 6 of 10 bugs overall.
 \end{abstract}
 
 %%
@@ -212,6 +212,8 @@ Our work takes an alternative approach. Instead of making it easier for develope
 \textbf{RQ2:} Can an LLM apply domain-specific annotations precisely across a codebase?
 
 \textbf{RQ3:} Can type lattices generated to fix one bug generalize to resolve unseen bugs?
+
+Our pipeline implementation and benchmark corpus are publicly available at \url{https://github.com/battery-staple/llm-type-annotation-synthesis}.
 
 \section{Approach}
 
@@ -298,9 +300,43 @@ Each benchmark instance was a pair of commits, $C$ and $C-1$. For each benchmark
 \item Commit $C$ introduced or modified tests. (In some instances, we manually wrote regression tests for bugfixes that were missing them.)
 \item The modified tests reliably fail on commit $C-1$ but reliably pass on commit $C$.
 \end{itemize}
-We further labeled benchmarks with a qualitative likelihood of success, classified by our subjective opinion as to whether these bugs could reasonably be caught with better types. For instance, bugs in which two objects of the same type that are semantically distinct are conflated, or bugs in which some sanitization or normalization method was not called, were classified as feasible to resolve. Bugs for which the fix required a nontrivial redesign of behavior were not.
-% TODO: Add example of bug feasible to catch (e.g. forgetting to call unmap or whatever)
-% TODO: Add example of bug difficult to catch (e.g. CMSX getSubmissionStatus) (might not need this)
+We further labeled benchmarks with a qualitative likelihood of success, classified by our subjective opinion as to whether these bugs could reasonably be caught with better types. For instance, bugs in which two objects of the same type that are semantically distinct are conflated, or bugs in which some sanitization or normalization method was not called, were classified as feasible to resolve. Bugs for which the fix required a nontrivial redesign of behavior were not. Figure~\ref{fig:benchmark-examples} illustrates this distinction with two benchmarks from our corpus: in \texttt{agrona}, \texttt{BiInt2ObjectMap.forEach} passes a raw backing-array slot (which may hold an internal \texttt{NullReference} sentinel) directly to the consumer without calling \texttt{unmapNullValue}, a missing conversion readily caught by distinguishing raw and unmapped values in a type lattice; in contrast, \texttt{cmsx}'s \texttt{getSubmissionStatus} bug stems from incorrect precedence between assignment lifecycle flags and student extensions, a domain-logic error outside the scope of qualifier lattices.
+
+\begin{figure*}[t]
+  \centering
+  \begin{minipage}[t]{0.47\textwidth}
+    \textbf{Feasible to catch (\texttt{agrona}, \texttt{BiInt2ObjectMap.forEach})}\par
+    \scriptsize
+\begin{verbatim}
+ final Object value = values[i];
+ if (null != value) {
+-  consumer.accept((V) value);
++  consumer.accept(unmapNullValue(value));
+   --remaining;
+ }
+\end{verbatim}
+  \end{minipage}\hfill
+  \begin{minipage}[t]{0.50\textwidth}
+    \textbf{Not feasible to catch (\texttt{cmsx}, \texttt{getSubmissionStatus})}\par
+    \scriptsize
+\begin{verbatim}
+-if (assignment.isHiddenStatus() || assignment.isGradedStatus()) {
++if (assignment.isHiddenStatus()) {
+   return REJECT;
+ }
+ ...
+-if (!assignment.isAfterDueDate() || extensionApplies) {
++if (extensionApplies || (!assignment.isAfterDueDate()
++    && !assignment.isClosedStatus() && !assignment.isGradedStatus())) {
+   return ACCEPT;
+ }
+\end{verbatim}
+  \end{minipage}
+  \caption{Two contrasting benchmarks from our corpus. Left: forgetting to call unmap to sanitize a sentinel valueis statically preventable with a domain-specific type lattice. Right: misordered business-logic conditions on assignment status and extensions cannot be captured by type qualifiers alone.}
+  \Description{Two Java diff snippets side by side. On the left, an Agrona diff replaces consumer.accept((V) value) with consumer.accept(unmapNullValue(value)). On the right, a CMSX diff restructures conditional checks on assignment hidden, graded, and closed statuses alongside student extensions.}
+  \label{fig:benchmark-examples}
+\end{figure*}
+
 When multiple bugs were caused by the same type of error, we grouped them into a bug family. We hypothesized that sufficiently general lattices that work for one error in a family should automatically apply to all others.
 
 \section{Results}
@@ -425,7 +461,7 @@ Another line of future work is ablation studies on the pipeline, which we were u
 Finally, we believe that improving the efficiency and scalability of our pipeline is worthwhile. The application agent currently receives the entire codebase as context during its loop, so a smarter context management system may be worth investigating. While our pipeline may still be faster than a human developer manually making the same changes, reducing its token and time cost would make it practical on larger codebases.
 
 \section{Conclusion}
-We built a multi-stage pipeline to investigate how well LLM agents can design and apply domain-specific type annotations using Checker Framework to Java codebases. We separate the synthesis and application agents to exercise them separately, and we create an additional separate repair agent tasked solely with resolving the checker errors left by the application agent. The purpose of this is to evaluate the strength of the type lattice design—a sufficiently well-designed type lattice should resolve its target bug class by construction. Among 11 bugs that we believe are statically preventable by a type lattice, 6 of them were fixed by the pipeline, while 5 of them did not. Out of 68 bugs that were not statically preventable, 2 of them still managed to get fixed by the pipeline. [TODO: generalizability]. Our main takeaway is that LLMs are capable of designing good type lattices to prevent certain classes of bugs, but may have some trouble in applying them. More importantly, an incorrect application of type annotations leads to further defects downstream. Nonetheless, LLMs show promise in domain-specific type lattice design, with a possibility of either aiding human developers in this process or automating it entirely. We also note that although statically preventable bugs are an important class, they appear to constitute a small percentage of all bugs: most bugs are an error in logic that cannot be resolved by type systems alone.
+We built a multi-stage pipeline to investigate how well LLM agents can design and apply domain-specific type annotations using Checker Framework to Java codebases. We separate the synthesis and application agents to exercise them separately, and we create an additional separate repair agent tasked solely with resolving the checker errors left by the application agent. The purpose of this is to evaluate the strength of the type lattice design—a sufficiently well-designed type lattice should resolve its target bug class by construction. Among 11 bugs that we believe are statically preventable by a type lattice, 6 of them were fixed by the pipeline, while 5 of them did not. Out of 68 bugs that were not statically preventable, 2 of them still managed to get fixed by the pipeline. In our generalizability study across 4 multi-bug families (10 bugs), lattices synthesized from a single source bug transferred to resolve at least one unseen bug in all 3 families where the source bug succeeded, fixing 6 of 10 bugs overall, with non-transfer failures largely attributable to downstream application and repair issues rather than overfit lattices. Our main takeaway is that LLMs are capable of designing good type lattices to prevent certain classes of bugs, but may have some trouble in applying them. More importantly, an incorrect application of type annotations leads to further defects downstream. Nonetheless, LLMs show promise in domain-specific type lattice design, with a possibility of either aiding human developers in this process or automating it entirely. We also note that although statically preventable bugs are an important class, they appear to constitute a small percentage of all bugs: most bugs are an error in logic that cannot be resolved by type systems alone.
 
 \nocite{Kavukcuoglu_2026}
 \bibliographystyle{ACM-Reference-Format}
