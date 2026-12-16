@@ -145,18 +145,18 @@ Bib\TeX}}}
 %% Please copy and paste the code instead of the example below.
 %%
 \begin{CCSXML}
-<ccs2012>
-<concept>
-<concept_id>10011007.10011006.10011008.10011024</concept_id>
-<concept_desc>Software and its engineering~Software verification and validation</concept_desc>
-<concept_significance>500</concept_significance>
-</concept>
-<concept>
-<concept_id>10011007.10011006.10011008.10011009</concept_id>
-<concept_desc>Software and its engineering~Automated static analysis</concept_desc>
-<concept_significance>300</concept_significance>
-</concept>
-</ccs2012>
+  <ccs2012>
+  <concept>
+  <concept_id>10011007.10011006.10011008.10011024</concept_id>
+  <concept_desc>Software and its engineering~Software verification and validation</concept_desc>
+  <concept_significance>500</concept_significance>
+  </concept>
+  <concept>
+  <concept_id>10011007.10011006.10011008.10011009</concept_id>
+  <concept_desc>Software and its engineering~Automated static analysis</concept_desc>
+  <concept_significance>300</concept_significance>
+  </concept>
+  </ccs2012>
 \end{CCSXML}
 
 \ccsdesc[500]{Software and its engineering~Software verification and validation}
@@ -244,8 +244,7 @@ Instead of manually selected benchmarks, our system also supports automatic mini
 We use a 6--7 stage (one optional) Kotlin pipeline to evaluate our system. The full evaluation pipeline has the following stages:
 \begin{enumerate}
   \item \textbf{Ingestion.} This fully deterministic stage receives the target repository, along with the target commit $C$ and parent commit $C-1$. It creates a Git worktree at $C-1$ and warms the Gradle cache, both used across future stages.
-  \item \textbf{Preflight (optional).} This fully deterministic stage checks that the system can set up the environment needed so $C-1$ is supported by the pipeline. It ensures that there is a Gradle wrapper, that the code compiles both normally and with the pipeline's Checker Framework integration, and that the tests and regression tests are able to run. Importantly, this stage runs before any LLM calls and stops the pipeline prematurely if it finds that $C-1$ is incompatible.
-  \item \textbf{Triage.} There are two possible modes: manifest and crawler. In manifest mode---when running with a predefined benchmark---the stage receives the worktree at $C-1$ from Ingestion and the regression test $T_{\text{reg}}$ at $C$. The stage then verifies that $T_{\text{reg}}$ fails on $C-1$ and passes on $C$ in order to verify that $C$ is a bug-fix commit. $T_{\text{reg}}$ and its test changes are then hidden from the LLM stages and used only during final verification. In crawler mode, the stage also receives the Ingestion worktree, but this time receives a depth $d$. It then analyzes the $d$ most recent commits on the codebase and uses an LLM to determine whether or not each commit is a bugfix with a regression test (with at least 75\% confidence).
+  \item \textbf{Triage.} This stage receives the worktree at $C-1$ from Ingestion and the regression test $T_{\text{reg}}$ at $C$. The stage then verifies that $T_{\text{reg}}$ fails on $C-1$ and passes on $C$ in order to verify that $C$ is a bug-fix commit. $T_{\text{reg}}$ and its test changes are then hidden from the LLM stages and used only during final verification.
   \item \textbf{Abstraction.} An LLM receives the $C - 1$ and $C$ diff, and is prompted to describe the bug class at a high level. The prompt forbids naming any concrete class, method, field, file or package, and any signatures or helper details.
   \item \textbf{Synthesis.} This is the first stage that we are interested in evaluating in our study. Using the high-level general bug description from the previous stage, an LLM agent (the synthesis agent) then synthesizes a Checker Framework type annotation lattice that it believes could have statically prevented the bug. It also generates a markdown guide for placing the type annotations to be used by the application agent. To mitigate the risk of overfitting the type lattice to the codebase or exposing the bug to subsequent stages, the synthesis agent is instructed to not name any repository-specific identifiers in the placement guide. A validation loop also ensures that the proposed lattice is compatible with Checker Framework and that the lattice shape is valid.
 \item \textbf{Application.} This is the second stage that we are evaluating. This stage only receives commit $C - 1$, along with the type lattice and placement guide from the previous synthesis stage. A separate LLM agent (the application agent) is instructed to modify the codebase at $C - 1$ only by adding type annotations and imports. The purpose of this stage is to insert the type annotations in the correct places across the codebase in order to 1) make the software more robust overall and 2) expose the bug in $C - 1$. Therefore, if the application agent inserts the type annotations correctly without yet fixing the bug, then compilation with Checker Framework must fail if the type lattice was designed well enough to statically prevent (or mitigate) the bug. A static analyzer enforces that the only changes are type annotations and related imports, and also catches and prevents cheating, such as casts, warning suppressions, and unrelated imports.
@@ -271,32 +270,32 @@ A Docker image is used to containerize parts of the pipeline run. The base image
 We collected benchmarks from a variety of Java repositories, selected for being mature codebases with reasonable complexity, solid test suites, at least 3,000 stars on GitHub, and a Gradle wrapper. We avoided repositories greater than about 200kLoC due to cost constraints. One repository, CMSX, is private, which eliminates the possibility models have seen its patches during training.
 
 \begin{figure}[t]
-  \centering
-  \begin{tikzpicture}[xscale=0.018, yscale=0.38]
-    \foreach \name/\loc/\y in {
-      jobrunr/73.5/8,
-      agrona/77.2/7,
-      picocli/98.6/6,
-      cmsx/108.7/5,
-      RoaringBitmap/122.9/4,
-      resilience4j/131.7/3,
-      wiremock/170.2/2,
-      JSqlParser/219.0/1
-    } {
-      \node[anchor=east, font=\scriptsize] at (0, \y) {\texttt{\name}};
-      \fill[blue!55!black!70] (0, \y-0.32) rectangle (\loc, \y+0.32);
-      \node[anchor=west, font=\scriptsize] at (\loc+2, \y) {\loc k};
-    }
-    \draw[->] (0, 0.2) -- (250, 0.2);
-    \foreach \x in {0, 50, 100, 150, 200} {
-      \draw (\x, 0.1) -- (\x, 0.3);
-      \node[anchor=north, font=\scriptsize] at (\x, 0.1) {\x k};
-    }
-    \node[anchor=north, font=\scriptsize] at (125, -0.8) {Java Lines of Code};
-  \end{tikzpicture}
-  \caption{Java lines of code (in thousands) for each repository in the benchmark corpus.}
-  \Description{Horizontal bar chart showing the Java lines of code for each benchmark repository, ranging from 73.5k in jobrunr to 219.0k in JSqlParser.}
-  \label{fig:repo-sizes}
+\centering
+\begin{tikzpicture}[xscale=0.018, yscale=0.38]
+\foreach \name/\loc/\y in {
+  jobrunr/73.5/8,
+  agrona/77.2/7,
+  picocli/98.6/6,
+  cmsx/108.7/5,
+  RoaringBitmap/122.9/4,
+  resilience4j/131.7/3,
+  wiremock/170.2/2,
+  JSqlParser/219.0/1
+} {
+  \node[anchor=east, font=\scriptsize] at (0, \y) {\texttt{\name}};
+  \fill[blue!55!black!70] (0, \y-0.32) rectangle (\loc, \y+0.32);
+  \node[anchor=west, font=\scriptsize] at (\loc+2, \y) {\loc k};
+}
+\draw[->] (0, 0.2) -- (250, 0.2);
+\foreach \x in {0, 50, 100, 150, 200} {
+  \draw (\x, 0.1) -- (\x, 0.3);
+  \node[anchor=north, font=\scriptsize] at (\x, 0.1) {\x k};
+}
+\node[anchor=north, font=\scriptsize] at (125, -0.8) {Java Lines of Code};
+\end{tikzpicture}
+\caption{Java lines of code (in thousands) for each repository in the benchmark corpus.}
+\Description{Horizontal bar chart showing the Java lines of code for each benchmark repository, ranging from 73.5k in jobrunr to 219.0k in JSqlParser.}
+\label{fig:repo-sizes}
 \end{figure}
 
 Each benchmark instance was a pair of commits, $C$ and $C-1$. For each benchmark, we ensured the following held:
