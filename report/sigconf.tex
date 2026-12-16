@@ -139,7 +139,7 @@ Bib\TeX}}}
 %% The abstract is a short summary of the work to be presented in the
 %% article.
 \begin{abstract}
-  
+
   Tools such as Checker Framework introduce the concept of a domain-specific type: a type lattice that is tailored to a particular project's invariants. The specificity of these types allows static prevention of bugs that would not otherwise be caught by a general-purpose type checker. However, domain-specific types have not seen widespread adoption due to complexity of use and large annotation burden. We explore whether LLMs can effectively bridge this gap, both designing domain-specific type systems and applying them to Java codebases fully autonomously. To investigate this question, we build a multi-stage pipeline with separate agents for type annotation synthesis and application. To evaluate our pipeline, we curate benchmarks from a variety of Java repositories, each benchmark comprising a real bug fix commit. For each commit, we synthesize and apply domain-specific types, then evaluate whether the type diagnostics are sufficient to guide a new agent to repair the bug without being informed of its presence. We also identify bugs with a similar root cause to evaluate the generalizability of LLM-generated type lattices. Out of 79 curated benchmarks, with 11 identified as likely statically preventable, our pipeline succeeded on 6 of them, with overall results suggesting that LLMs perform well on type system design but less so on type system application. In our generalizability evaluation across 4 multi-bug families (10 bugs), lattices synthesized from a single source bug generalized to at least one unseen bug in all 3 families where the source bug passed, resolving 6 of 10 bugs overall.
 \end{abstract}
 
@@ -242,47 +242,47 @@ We implement a 7-stage Kotlin pipeline to evaluate our system. Figure~\ref{fig:p
 \begin{figure*}[t]
   \centering
   \begin{tikzpicture}[
-    >=Latex,
-    font=\scriptsize,
-    stage/.style={
-      rectangle,
-      rounded corners=2.5pt,
-      draw=black!75,
-      line width=0.65pt,
-      fill=white,
-      minimum width=2.35cm,
-      minimum height=1.15cm,
-      text width=2.20cm,
-      align=center,
-      inner sep=2.5pt
-    },
-    sut/.style={
-      stage,
-      draw=blue!65!black,
-      line width=0.85pt,
-      fill=blue!4
-    },
-    flow/.style={
-      ->,
-      line width=0.75pt,
-      draw=black!80
-    },
-    heldout/.style={
-      ->,
-      line width=0.75pt,
-      densely dashed,
-      draw=orange!75!black
-    },
-    elabel/.style={
-      font=\fontsize{6}{7}\selectfont,
-      align=center,
-      inner sep=1.5pt
-    },
-    zonehdr/.style={
-      font=\scriptsize\bfseries,
-      align=center
-    }
-  ]
+      >=Latex,
+      font=\scriptsize,
+      stage/.style={
+        rectangle,
+        rounded corners=2.5pt,
+        draw=black!75,
+        line width=0.65pt,
+        fill=white,
+        minimum width=2.35cm,
+        minimum height=1.15cm,
+        text width=2.20cm,
+        align=center,
+        inner sep=2.5pt
+      },
+      sut/.style={
+        stage,
+        draw=blue!65!black,
+        line width=0.85pt,
+        fill=blue!4
+      },
+      flow/.style={
+        ->,
+        line width=0.75pt,
+        draw=black!80
+      },
+      heldout/.style={
+        ->,
+        line width=0.75pt,
+        densely dashed,
+        draw=orange!75!black
+      },
+      elabel/.style={
+        font=\fontsize{6}{7}\selectfont,
+        align=center,
+        inner sep=1.5pt
+      },
+      zonehdr/.style={
+        font=\scriptsize\bfseries,
+        align=center
+      }
+    ]
 
     % --- Vertical background zones (Bug-Aware vs. Bug-Blind vs. Oracle) ---
     \begin{scope}[on background layer]
@@ -295,9 +295,9 @@ We implement a 7-stage Kotlin pipeline to evaluate our system. Figure~\ref{fig:p
 
       % Horizontal swimlane frames: Evaluation Harness (top) vs. System Under Test (bottom)
       \draw[black!45, line width=0.7pt, rounded corners=3pt]
-        (0.30, 3.22) rectangle (16.70, 5.62);
+      (0.30, 3.22) rectangle (16.70, 5.62);
       \draw[blue!55!black!70, line width=0.8pt, rounded corners=3pt]
-        (3.55, 0.28) rectangle (13.20, 2.40);
+      (3.55, 0.28) rectangle (13.20, 2.40);
 
       % Vertical dashed isolation dividers
       \draw[orange!75!black, dashed, line width=0.9pt] (6.65, 0.15) -- (6.65, 6.20);
@@ -306,17 +306,17 @@ We implement a 7-stage Kotlin pipeline to evaluate our system. Figure~\ref{fig:p
 
     % --- Zone Headers (Bug-Awareness) ---
     \node[zonehdr, text=orange!65!black] at (3.375, 5.92)
-      {Bug-Aware (sees $C$, diff, $T_{\text{reg}}$)};
+    {Bug-Aware (sees $C$, diff, $T_{\text{reg}}$)};
     \node[zonehdr, text=teal!65!black] at (10.15, 5.92)
-      {Bug-Blind (sees only $C{-}1$ \& type artifacts)};
+    {Bug-Blind (sees only $C{-}1$ \& type artifacts)};
     \node[zonehdr, text=orange!65!black] at (15.275, 5.92)
-      {Bug-Aware Oracle};
+    {Bug-Aware Oracle};
 
     % --- Swimlane Labels ---
     \node[anchor=north west, font=\scriptsize\bfseries, text=black!75]
-      at (0.42, 5.54) {Evaluation Harness};
+    at (0.42, 5.54) {Evaluation Harness};
     \node[anchor=south west, font=\scriptsize\bfseries, text=blue!60!black]
-      at (3.68, 0.33) {System Under Test};
+    at (3.68, 0.33) {System Under Test};
 
     % --- Top Row: Evaluation Harness Stages ---
     \node[stage] (ingest) at (1.65, 4.20) {%
@@ -353,41 +353,41 @@ We implement a 7-stage Kotlin pipeline to evaluate our system. Figure~\ref{fig:p
     % --- Dataflow Arrows ---
     % Ingestion -> Triage
     \draw[flow] (ingest.east) --
-      node[elabel, above, yshift=1pt] {$C{-}1, C$}
-      (triage.west);
+    node[elabel, above, yshift=1pt] {$C{-}1, C$}
+    (triage.west);
 
     % Triage -> Abstraction (diff)
     \draw[flow] (triage.south) --
-      node[elabel, left, xshift=-1pt] {$\text{diff}(C{-}1, C)$}
-      (abstract.north);
+    node[elabel, left, xshift=-1pt] {$\text{diff}(C{-}1, C)$}
+    (abstract.north);
 
     % Triage -> Application (C-1 worktree, routed cleanly in middle corridor)
     \draw[flow] ($(triage.south)+(0.60,0)$) -- (5.55, 2.82) --
-      node[elabel, pos=0.58, above, yshift=1pt] {$C{-}1$ worktree}
-      (11.15, 2.82) -- ($(apply.north)-(0.60,0)$);
+    node[elabel, pos=0.58, above, yshift=1pt] {$C{-}1$ worktree}
+    (11.15, 2.82) -- ($(apply.north)-(0.60,0)$);
 
     % Triage -> Verification (held-out regression test bypasses blind stages)
     \draw[heldout] (triage.north) -- (4.95, 5.18) --
-      node[elabel, pos=0.50, above, yshift=1pt, text=orange!75!black] {held-out $T_{\text{reg}}$ (bypasses blind stages)}
-      (15.275, 5.18) -- (verify.north);
+    node[elabel, pos=0.50, above, yshift=1pt, text=orange!75!black] {held-out $T_{\text{reg}}$ (bypasses blind stages)}
+    (15.275, 5.18) -- (verify.north);
 
     % SUT left-to-right across blind boundary
     \draw[flow] (abstract.east) --
-      node[elabel, above, yshift=1pt] {abstract\\[-1pt]summary}
-      (synth.west);
+    node[elabel, above, yshift=1pt] {abstract\\[-1pt]summary}
+    (synth.west);
     \draw[flow] (synth.east) --
-      node[elabel, above, yshift=1pt] {lattice +\\[-1pt]guide}
-      (apply.west);
+    node[elabel, above, yshift=1pt] {lattice +\\[-1pt]guide}
+    (apply.west);
 
     % Application -> Repair (annotated C-1 + lattice + redacted diagnostics)
     \draw[flow] ($(apply.north)+(0.15,0)$) --
-      node[elabel, right, xshift=1pt] {annotated $C{-}1$,\\[-1pt]lattice, errors}
-      ($(repair.south)+(0.15,0)$);
+    node[elabel, right, xshift=1pt] {annotated $C{-}1$,\\[-1pt]lattice, errors}
+    ($(repair.south)+(0.15,0)$);
 
     % Repair -> Verification
     \draw[flow] (repair.east) --
-      node[elabel, above, yshift=1pt] {repaired\\[-1pt]$C{-}1$}
-      (verify.west);
+    node[elabel, above, yshift=1pt] {repaired\\[-1pt]$C{-}1$}
+    (verify.west);
 
     % --- Compact Horizontal Legend ---
     \begin{scope}[shift={(0.85, -0.35)}]
@@ -395,7 +395,7 @@ We implement a 7-stage Kotlin pipeline to evaluate our system. Figure~\ref{fig:p
       \node[anchor=west, elabel] at (0.52, 0.12) {Evaluation Harness};
 
       \draw[blue!65!black, line width=0.85pt, fill=blue!4, rounded corners=1.5pt]
-        (3.15, 0) rectangle (3.60, 0.24);
+      (3.15, 0) rectangle (3.60, 0.24);
       \node[anchor=west, elabel] at (3.67, 0.12) {System Under Test};
 
       \draw[heldout] (6.20, 0.12) -- (6.75, 0.12);
@@ -454,32 +454,32 @@ A Docker image is used to containerize parts of the pipeline run. The base image
 We collected benchmarks from a variety of Java repositories, selected for being mature codebases with reasonable complexity, solid test suites, at least 3,000 stars on GitHub (except CMSX), and a Gradle wrapper. We avoided repositories greater than about 200k LoC due to cost constraints. One repository, CMSX, is private, which eliminates the possibility models have seen its patches during training.
 
 \begin{figure}[t]
-\centering
-\begin{tikzpicture}[xscale=0.018, yscale=0.38]
-\foreach \name/\loc/\y in {
-  jobrunr/73.5/8,
-  agrona/77.2/7,
-  picocli/98.6/6,
-  cmsx/108.7/5,
-  RoaringBitmap/122.9/4,
-  resilience4j/131.7/3,
-  wiremock/170.2/2,
-  JSqlParser/219.0/1
-} {
-  \node[anchor=east, font=\scriptsize] at (0, \y) {\texttt{\name}};
-  \fill[blue!55!black!70] (0, \y-0.32) rectangle (\loc, \y+0.32);
-  \node[anchor=west, font=\scriptsize] at (\loc+2, \y) {\loc k};
-}
-\draw[->] (0, 0.2) -- (250, 0.2);
-\foreach \x in {0, 50, 100, 150, 200} {
-  \draw (\x, 0.1) -- (\x, 0.3);
-  \node[anchor=north, font=\scriptsize] at (\x, 0.1) {\x k};
-}
-\node[anchor=north, font=\scriptsize] at (125, -0.8) {Java Lines of Code};
-\end{tikzpicture}
-\caption{Java lines of code (in thousands) for each repository in the benchmark corpus.}
-\Description{Horizontal bar chart showing the Java lines of code for each benchmark repository, ranging from 73.5k in jobrunr to 219.0k in JSqlParser.}
-\label{fig:repo-sizes}
+  \centering
+  \begin{tikzpicture}[xscale=0.018, yscale=0.38]
+    \foreach \name/\loc/\y in {
+      jobrunr/73.5/8,
+      agrona/77.2/7,
+      picocli/98.6/6,
+      cmsx/108.7/5,
+      RoaringBitmap/122.9/4,
+      resilience4j/131.7/3,
+      wiremock/170.2/2,
+      JSqlParser/219.0/1
+    } {
+      \node[anchor=east, font=\scriptsize] at (0, \y) {\texttt{\name}};
+      \fill[blue!55!black!70] (0, \y-0.32) rectangle (\loc, \y+0.32);
+      \node[anchor=west, font=\scriptsize] at (\loc+2, \y) {\loc k};
+    }
+    \draw[->] (0, 0.2) -- (250, 0.2);
+    \foreach \x in {0, 50, 100, 150, 200} {
+      \draw (\x, 0.1) -- (\x, 0.3);
+      \node[anchor=north, font=\scriptsize] at (\x, 0.1) {\x k};
+    }
+    \node[anchor=north, font=\scriptsize] at (125, -0.8) {Java Lines of Code};
+  \end{tikzpicture}
+  \caption{Java lines of code (in thousands) for each repository in the benchmark corpus.}
+  \Description{Horizontal bar chart showing the Java lines of code for each benchmark repository, ranging from 73.5k in jobrunr to 219.0k in JSqlParser.}
+  \label{fig:repo-sizes}
 \end{figure}
 
 Each benchmark instance was a pair of commits, $C$ and $C-1$, meeting the criteria described in triage (bugfix with valid tests). In some cases, we manually wrote test patches for commits missing regression tests. We labeled benchmarks with a qualitative likelihood of success, classified by our subjective opinion as to whether these bugs could reasonably be caught with better types. For instance, bugs in which two objects of the same type that are semantically distinct are conflated, or bugs in which some sanitization or normalization method was not called, were classified as feasible to resolve. Bugs for which the fix required a nontrivial redesign of behavior were not. Figure~\ref{fig:benchmark-examples} illustrates this distinction with two benchmarks from our corpus: in \texttt{agrona}, \texttt{BiInt2ObjectMap.forEach} passes a raw backing-array slot (which may hold an internal \texttt{NullReference} sentinel) directly to the consumer without calling \texttt{unmapNullValue}, a missing conversion readily caught by distinguishing raw and unmapped values in a type lattice; in contrast, \texttt{cmsx}'s \texttt{getSubmissionStatus} bug stems from incorrect precedence between assignment lifecycle flags and student extensions, a domain-logic error outside the scope of qualifier lattices.
@@ -526,17 +526,17 @@ When multiple bugs were caused by the same type of error, we grouped them into a
 We ran our pipeline on 79 of the benchmarks that were compatible with our pipeline. A positive indicates that the pipeline succeeded with full success (i.e., all tests pass); a true positive is a bug that should be able to be fixed with a well-designed type lattice, while a false positive should not have been resolved by better types alone. A negative indicates that the pipeline did not successfully resolve the bug; a true negative could not have been resolved by just type annotations anyway, while a false negative is something that the pipeline should have been able to fix but didn’t (Table~\ref{tab:confusion-matrix}).
 
 \begin{table}[t]
-\centering
-\caption{Confusion matrix of pipeline outcomes across the 79 supported benchmarks ($\text{Precision} = 0.75$, $\text{Recall} = 0.55$).}
-\label{tab:confusion-matrix}
-\begin{tabular}{lcc}
-\toprule
-& \textbf{Fixable by Types} & \textbf{Not Fixable by Types} \\
-\midrule
-\textbf{Positive (Success)} & 6 (TP) & 2 (FP) \\
-\textbf{Negative (Failure)} & 5 (FN) & 66 (TN) \\
-\bottomrule
-\end{tabular}
+  \centering
+  \caption{Confusion matrix of pipeline outcomes across the 79 supported benchmarks ($\text{Precision} = 0.75$, $\text{Recall} = 0.55$).}
+  \label{tab:confusion-matrix}
+  \begin{tabular}{lcc}
+    \toprule
+    & \textbf{Fixable by Types} & \textbf{Not Fixable by Types} \\
+    \midrule
+    \textbf{Positive (Success)} & 6 (TP) & 2 (FP) \\
+    \textbf{Negative (Failure)} & 5 (FN) & 66 (TN) \\
+    \bottomrule
+  \end{tabular}
 \end{table}
 
 All 6 true positives are legitimate: the repair agent made the same fix that the human originally did. A possible concern is that the agent has already seen the bug fix in its training data. However, considering that one of the benchmarks is from CMSX and 4 of the other benchmarks took at least 10 minutes for the repair agent to resolve, there is some indication that the repair agent required non-trivial effort to resolve the bugs.
@@ -552,51 +552,51 @@ Out of 11 high fits, 6 passed the pipeline, 3 were determined to have a good lat
 In \texttt{CMSX}, a course management software, the application supports a feature known as ``View As''. This feature allows a course staff member to temporarily assume the principal of a student. This implies that a user may have multiple principals at a given time, which must be kept separate and used at different times. For instance, an action like viewing an assignment page as a student must use the student principal, whereas an action like creating an access token must use the course staff's principal (as course staff should not be able to create access tokens on behalf of a student). In several instances, these two were conflated. When run on the access token bug, the Abstraction agent summarized the underlying issue accurately (Figure~\ref{fig:cmsx-abstraction}) without saying anything about the specific bug instantiation---there is no mention of access tokens, for instance, despite that code being a large part of the bugfix diff. This let the Synthesis agent produce a correct and general lattice (Figure~\ref{fig:cmsx-lattice}).
 
 \begin{figure}[t]
-\centering
-\fcolorbox{gray!40}{gray!6}{%
-\begin{minipage}{\dimexpr\linewidth-2\fboxsep-2\fboxrule\relax}
-\small\textit{Authorization decisions that confer elevated privileges were being evaluated against an impersonated or delegated identity rather than the verified, authenticated principal, conflating the real actor with the identity they are merely viewing or acting as. Privilege-level checks and administrative gating must be grounded in the authenticated account, whose role derives from a trusted authentication boundary. Impersonation or ``act-as'' contexts may legitimately shape data visibility or per-target behavior, but they must never legitimize or grant security authority; only a value validated at the authentication boundary should determine access rights.}
-\end{minipage}%
-}
-\caption{Abstraction agent's description of the access token bug.}
-\Description{Boxed quote of the Abstraction agent's summary of the CMSX access token bug, describing the conflation of impersonated and authenticated identities without mentioning access tokens.}
-\label{fig:cmsx-abstraction}
+  \centering
+  \fcolorbox{gray!40}{gray!6}{%
+    \begin{minipage}{\dimexpr\linewidth-2\fboxsep-2\fboxrule\relax}
+      \small\textit{Authorization decisions that confer elevated privileges were being evaluated against an impersonated or delegated identity rather than the verified, authenticated principal, conflating the real actor with the identity they are merely viewing or acting as. Privilege-level checks and administrative gating must be grounded in the authenticated account, whose role derives from a trusted authentication boundary. Impersonation or ``act-as'' contexts may legitimately shape data visibility or per-target behavior, but they must never legitimize or grant security authority; only a value validated at the authentication boundary should determine access rights.}
+    \end{minipage}%
+  }
+  \caption{Abstraction agent's description of the access token bug.}
+  \Description{Boxed quote of the Abstraction agent's summary of the CMSX access token bug, describing the conflation of impersonated and authenticated identities without mentioning access tokens.}
+  \label{fig:cmsx-abstraction}
 \end{figure}
 
 \begin{figure}[t]
-\centering
-\begin{tikzpicture}[
-  qual/.style={draw=gray!60, rounded corners=2pt, fill=gray!6, inner sep=3.5pt, font=\footnotesize\ttfamily},
-  edge/.style={-, thick, gray!75!black}
-]
-  \node[qual] (top)   at (0, 2.0)   {@Identity};
-  \node[qual] (auth)  at (-1.75, 1.0) {@AuthenticatedIdentity};
-  \node[qual] (authz) at (1.75, 1.0)  {@AuthorizedIdentity};
-  \node[qual] (bot)   at (0, 0.0)   {@IdentityBottom};
+  \centering
+  \begin{tikzpicture}[
+      qual/.style={draw=gray!60, rounded corners=2pt, fill=gray!6, inner sep=3.5pt, font=\footnotesize\ttfamily},
+      edge/.style={-, thick, gray!75!black}
+    ]
+    \node[qual] (top)   at (0, 2.0)   {@Identity};
+    \node[qual] (auth)  at (-1.75, 1.0) {@AuthenticatedIdentity};
+    \node[qual] (authz) at (1.75, 1.0)  {@AuthorizedIdentity};
+    \node[qual] (bot)   at (0, 0.0)   {@IdentityBottom};
 
-  \draw[edge] (top) -- (auth);
-  \draw[edge] (top) -- (authz);
-  \draw[edge] (auth) -- (bot);
-  \draw[edge] (authz) -- (bot);
-\end{tikzpicture}
-\caption{Hasse diagram of the identity provenance lattice synthesized for the \texttt{CMSX} ``View As'' bug family.}
-\Description{Hasse diagram of a four-element diamond lattice. At the top is @Identity, with edges down to two incomparable middle elements @AuthenticatedIdentity and @AuthorizedIdentity, both of which have edges down to the bottom element @IdentityBottom.}
-\label{fig:cmsx-lattice}
+    \draw[edge] (top) -- (auth);
+    \draw[edge] (top) -- (authz);
+    \draw[edge] (auth) -- (bot);
+    \draw[edge] (authz) -- (bot);
+  \end{tikzpicture}
+  \caption{Hasse diagram of the identity provenance lattice synthesized for the \texttt{CMSX} ``View As'' bug family.}
+  \Description{Hasse diagram of a four-element diamond lattice. At the top is @Identity, with edges down to two incomparable middle elements @AuthenticatedIdentity and @AuthorizedIdentity, both of which have edges down to the bottom element @IdentityBottom.}
+  \label{fig:cmsx-lattice}
 \end{figure}
 
 In this lattice, \texttt{@AuthorizedIdentity} represents the user that the course staff is ``viewing as'', whereas \texttt{@AuthenticatedIdentity} represents the course staff's underlying principal. The ``authenticated'' and ``authorized'' terminology is the exact domain language used in the \texttt{CMSX} application, making this annotation instantly understandable to a developer. The Synthesis agent's placement guide described the lattice as follows:
 
 \smallskip
 \noindent\fcolorbox{gray!40}{gray!6}{%
-\begin{minipage}{\dimexpr\linewidth-2\fboxsep-2\fboxrule\relax}
-\small
-\begin{itemize}
-  \item \texttt{@Identity} --- root (top) of the hierarchy; the undifferentiated identity carrier carrying no provenance guarantee, and the supertype of both provenance markers.
-  \item \texttt{@AuthenticatedIdentity} --- child of \texttt{@Identity}; values denoting the account that actually completed authentication. It is incomparable with \texttt{@AuthorizedIdentity}, so it cannot accept an assumed identity.
-  \item \texttt{@AuthorizedIdentity} --- child of \texttt{@Identity}; values denoting the effective or assumed identity granted for the current interaction. It is incomparable with \texttt{@AuthenticatedIdentity}, so it cannot be used where genuine authentication is required.
-  \item \texttt{@IdentityBottom} --- the unique bottom marker; subtype of both \texttt{@AuthenticatedIdentity} and \texttt{@AuthorizedIdentity}, existing only as the least element of the lattice.
-\end{itemize}
-\end{minipage}%
+  \begin{minipage}{\dimexpr\linewidth-2\fboxsep-2\fboxrule\relax}
+    \small
+    \begin{itemize}
+      \item \texttt{@Identity} --- root (top) of the hierarchy; the undifferentiated identity carrier carrying no provenance guarantee, and the supertype of both provenance markers.
+      \item \texttt{@AuthenticatedIdentity} --- child of \texttt{@Identity}; values denoting the account that actually completed authentication. It is incomparable with \texttt{@AuthorizedIdentity}, so it cannot accept an assumed identity.
+      \item \texttt{@AuthorizedIdentity} --- child of \texttt{@Identity}; values denoting the effective or assumed identity granted for the current interaction. It is incomparable with \texttt{@AuthenticatedIdentity}, so it cannot be used where genuine authentication is required.
+      \item \texttt{@IdentityBottom} --- the unique bottom marker; subtype of both \texttt{@AuthenticatedIdentity} and \texttt{@AuthorizedIdentity}, existing only as the least element of the lattice.
+    \end{itemize}
+  \end{minipage}%
 }
 \smallskip
 
@@ -612,21 +612,21 @@ Several runs successfully synthesized reasonable lattices and applied them corre
 We collected 13 bug families, comprising 44 bugs, that we believed could have been resolved by better type annotations. After filtering out all bugs that failed individually (and removing singleton families left with only one bug), we were left with 4 families and 10 bugs (including one semantic success where the repair fixed all production call sites rather than the helper method directly tested by the unit test). For each family, we synthesized a lattice based on the oldest commit in the family, which we called the source commit. Then, we ran Application and Repair on every bug in the family. Among the families for which the bug passed on the source commit, we found that 3/3 of them successfully generalized to at least one other bug in the family (Table~\ref{tab:generalizability}). Among those that did not generalize, manual inspection found that the underlying cause was often not an overfit lattice, but instead a nondeterministic appearance of the failure modes previously discussed (e.g., the repair agent stripping transferred annotations or silencing checker errors with casts). Thus, we conclude that the answer to RQ3 is yes: when lattices are successfully generated, they frequently do generalize.
 
 \begin{table*}[t]
-\centering
-\caption{Best-of-runs generalizability outcomes across filtered multi-bug families (4 families, 10 bugs).}
-\label{tab:generalizability}
-\begin{tabular}{lcccc}
-\toprule
-\textbf{Bug Family} & \textbf{Bugs} & \textbf{Success} & \textbf{Non-Transfer Failure} & \textbf{Overfitting Failure} \\
-\midrule
-\texttt{agrona-nullreference-unmap} & 3 & 3 & 0 & 0 \\
-\texttt{cmsx-authenticated-vs-authorized-user} & 3 & 2 & 1 & 0 \\
-\texttt{owned-vs-shared-mutation} & 2 & 1 & 1 & 0 \\
-\texttt{agrona-directbuffer-encoding} & 2 & 0 & 0 & 2 \\
-\midrule
-\textbf{Total} & \textbf{10} & \textbf{6} & \textbf{2} & \textbf{2} \\
-\bottomrule
-\end{tabular}
+  \centering
+  \caption{Best-of-runs generalizability outcomes across filtered multi-bug families (4 families, 10 bugs).}
+  \label{tab:generalizability}
+  \begin{tabular}{lcccc}
+    \toprule
+    \textbf{Bug Family} & \textbf{Bugs} & \textbf{Success} & \textbf{Non-Transfer Failure} & \textbf{Overfitting Failure} \\
+    \midrule
+    \texttt{agrona-nullreference-unmap} & 3 & 3 & 0 & 0 \\
+    \texttt{cmsx-authenticated-vs-authorized-user} & 3 & 2 & 1 & 0 \\
+    \texttt{owned-vs-shared-mutation} & 2 & 1 & 1 & 0 \\
+    \texttt{agrona-directbuffer-encoding} & 2 & 0 & 0 & 2 \\
+    \midrule
+    \textbf{Total} & \textbf{10} & \textbf{6} & \textbf{2} & \textbf{2} \\
+    \bottomrule
+  \end{tabular}
 \end{table*}
 
 \subsection{Cost}
